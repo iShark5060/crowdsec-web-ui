@@ -897,6 +897,11 @@ describe('Statistics page', () => {
           row('anomaly score block: lfi: 5, anomaly: 5', 4),
           row('crowdsecurity/vpatch-CVE-2025-29927', 10),
           row('crowdsecurity/crs-942100', 0),
+          // WAF alerts titled with a CRS rule message, not a namespaced scenario id.
+          row('Enabling body inspection', 5),
+          row('crowdsecurity/generic-wordpress-uploads-php', 0),
+          // IPs already banned by another scenario are not a profile gap.
+          row('crowdsecurity/http-probing', 5),
           // The scenario that should ban AppSec offenders is a profile gap when it does not.
           row('crowdsecurity/appsec-native', 0),
         ],
@@ -916,12 +921,28 @@ describe('Statistics page', () => {
       expect.stringMatching(
         /crowdsecurity\/crs-942100 \(AppSec\) blocked 120 requests from 10 IPs in-band; no scenario remediated any of these IPs/,
       ),
+      expect.stringMatching(
+        /Enabling body inspection \(AppSec\) blocked 120 requests from 10 IPs in-band; another scenario remediated 5 of these IPs/,
+      ),
+      expect.stringMatching(
+        /crowdsecurity\/generic-wordpress-uploads-php \(AppSec\) blocked 120 requests from 10 IPs in-band; no scenario remediated any of these IPs/,
+      ),
     ]);
     // Every IP of the virtual patch was banned by another scenario.
     expect(within(findings).queryByText(/vpatch-CVE-2025-29927/)).not.toBeInTheDocument();
+    // A log scenario with no decisions of its own is not a profile gap when other scenarios already banned the IPs.
+    expect(within(findings).queryByText(/http-probing raised/)).not.toBeInTheDocument();
     // The scenario table shows that share below the rule's own coverage, without the warning colour.
     const rule = screen.getByRole('row', { name: 'anomaly score block: lfi: 5, anomaly: 5' });
     expect(within(rule).getByText('40% by any scenario').closest('td')).not.toHaveClass('text-red-600');
+    expect(
+      within(screen.getByRole('row', { name: 'Enabling body inspection' }))
+        .getByText('50% by any scenario')
+        .closest('td'),
+    ).not.toHaveClass('text-red-600');
+    expect(within(screen.getByRole('row', { name: 'crowdsecurity/http-probing' })).getByText('0%')).not.toHaveClass(
+      'text-red-600',
+    );
     expect(within(screen.getByRole('row', { name: 'crowdsecurity/appsec-native' })).getByText('0%')).toHaveClass(
       'text-red-600',
     );

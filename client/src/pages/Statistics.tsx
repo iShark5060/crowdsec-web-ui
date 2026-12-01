@@ -73,6 +73,7 @@ import {
   useDateTime,
 } from '../lib/dateTime';
 import { useI18n } from '../lib/i18n';
+import { isInBandScenario } from '../lib/inBandScenario';
 import { pendingBanValues } from '../lib/pendingBans';
 import { usePeriodChange } from '../lib/periodChange';
 import {
@@ -216,10 +217,6 @@ const FINDINGS = {
 } as const;
 // AppSec (WAF) rules block the request itself; remediations only follow from scenarios
 // such as appsec-native or appsec-vpatch, which count the rules an IP triggered.
-const REMEDIATING_APPSEC_SCENARIO = /(^|\/)appsec-(native|vpatch)$/i;
-const isInBandScenario = (label: string) =>
-  !REMEDIATING_APPSEC_SCENARIO.test(label) &&
-  (/(^|\/)(vpatch-|appsec|crs-)/i.test(label) || /^anomaly score block\b/i.test(label));
 const PROFILE_DOCS = 'https://docs.crowdsec.net/docs/local_api/profiles/format';
 
 // Shared with the Settings page so form controls look the same everywhere.
@@ -1177,7 +1174,11 @@ export function Statistics() {
     const unremediated = attackScenarios.filter((row) => row.remediations === 0);
     unremediated
       .filter(
-        (row) => !isInBandScenario(row.label) && row.count >= FINDINGS.unremediatedScenarioAlerts,
+        (row) =>
+          !isInBandScenario(row.label) &&
+          row.count >= FINDINGS.unremediatedScenarioAlerts &&
+          // Another scenario may already have banned these IPs even if this one issued no decision.
+          row.remediatedIPsAnyScenario === 0,
       )
       .forEach((row) =>
         findings.push({
@@ -1446,7 +1447,7 @@ export function Statistics() {
                     <RemediationPills types={row.remediationTypes} />
                   </td>
                   <td
-                    className={`${cell} text-right font-medium tabular-nums ${share === 0 && !inBand && row.count >= FINDINGS.unremediatedScenarioAlerts ? 'text-red-600 dark:text-red-400' : 'text-gray-900 dark:text-gray-100'}`}
+                    className={`${cell} text-right font-medium tabular-nums ${share === 0 && !inBand && row.remediatedIPsAnyScenario === 0 && row.count >= FINDINGS.unremediatedScenarioAlerts ? 'text-red-600 dark:text-red-400' : 'text-gray-900 dark:text-gray-100'}`}
                   >
                     {share === null ? '—' : `${share}%`}
                     {anyShare !== null && (
