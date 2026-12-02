@@ -55,7 +55,7 @@
     "react-i18next": "^18.0.3",
     "sortablejs": "^1.15.7",
     "undici": "8.14.0",
-    "ws": "8.23.0",
+    "ws": "8.23.1",
     "yaml": "^2.9.1"
   },
   "devDependencies": {
