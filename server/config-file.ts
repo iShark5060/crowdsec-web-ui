@@ -587,6 +587,8 @@ export function parseApplicationConfig(
       'manualRefreshEnabled',
       'reconcileWindowsPerRefresh',
       'bootstrapRetryEnabled',
+      'fullResyncOnStartup',
+      'reconcileDecisionsBeyondLookback',
     ],
     'crowdsec.sync',
   );
@@ -615,6 +617,14 @@ export function parseApplicationConfig(
     sync,
     'bootstrapRetryEnabled',
     'CROWDSEC_BOOTSTRAP_RETRY_ENABLED',
+    'crowdsec.sync',
+  );
+  setBoolean(env, sync, 'fullResyncOnStartup', 'CROWDSEC_FULL_RESYNC_ON_STARTUP', 'crowdsec.sync');
+  setBoolean(
+    env,
+    sync,
+    'reconcileDecisionsBeyondLookback',
+    'CROWDSEC_RECONCILE_DECISIONS_BEYOND_LOOKBACK',
     'crowdsec.sync',
   );
 
@@ -780,6 +790,8 @@ export const CONFIG_KEY_ORDER = new Map<string, readonly string[]>([
       'reconcileWindowsPerRefresh',
       'bootstrapRetryDelay',
       'bootstrapRetryEnabled',
+      'fullResyncOnStartup',
+      'reconcileDecisionsBeyondLookback',
     ],
   ],
   ['instances[]', ['id', 'name', 'icon', 'lapi', 'metrics', 'manualDecisions', 'sync']],
@@ -1124,6 +1136,8 @@ export function generateApplicationConfig(
         reconcileWindowsPerRefresh: config.reconcileWindowsPerRefresh,
         bootstrapRetryDelay: duration(config.bootstrapRetryDelayMs),
         bootstrapRetryEnabled: config.bootstrapRetryEnabled,
+        fullResyncOnStartup: config.fullResyncOnStartup,
+        reconcileDecisionsBeyondLookback: config.reconcileDecisionsBeyondLookback,
       },
     },
     instances: generatedInstances(env, config),
@@ -1239,6 +1253,11 @@ const CONFIG_VALUE_ENV = [
   ],
   ['CONFIG_CROWDSEC_SYNC_BOOTSTRAP_RETRY_DELAY', ['crowdsec', 'sync', 'bootstrapRetryDelay']],
   ['CONFIG_CROWDSEC_SYNC_BOOTSTRAP_RETRY_ENABLED', ['crowdsec', 'sync', 'bootstrapRetryEnabled']],
+  ['CONFIG_CROWDSEC_SYNC_FULL_RESYNC_ON_STARTUP', ['crowdsec', 'sync', 'fullResyncOnStartup']],
+  [
+    'CONFIG_CROWDSEC_SYNC_RECONCILE_DECISIONS_BEYOND_LOOKBACK',
+    ['crowdsec', 'sync', 'reconcileDecisionsBeyondLookback'],
+  ],
 ] as const;
 
 const CONFIG_SECRET_ENV = [

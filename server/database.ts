@@ -55,6 +55,9 @@ export const OIDC_END_SESSION_LEGACY_DEFAULT_KEY = 'auth_oidc_end_session_legacy
 // meta key is cache bookkeeping that stays in cache.db.
 /** Per-instance allowlist sync state: `<prefix><instance id>` holds JSON with the status and snapshot hash. */
 export const ALLOWLIST_SYNC_META_PREFIX = 'allowlist_sync:';
+// Marks how far each instance's cached history is known to be complete. A
+// restart resumes from it instead of re-importing the whole lookback window.
+export const SYNC_WATERMARK_META_KEY = 'sync_watermark';
 
 const STATE_SETTING_KEYS = new Set([
   'statistics_settings',
@@ -364,11 +367,15 @@ export interface AuthUserRow {
   oidc_session_version: number;
   // Keeps automatic linking by username away from this account.
   oidc_auto_link_blocked: number;
+  // The most recent completed sign-in, and the method it used. Session refreshes do not count.
+  last_login_at: string | null;
+  last_login_method: AuthUserLoginMethod | null;
   created_at: string;
   updated_at: string;
 }
 
 export type OidcLinkMethod = 'verified' | 'username';
+export type AuthUserLoginMethod = 'password' | 'passkey' | 'oidc';
 
 export interface AuthUserListRow extends AuthUserRow {
   passkey_count: number;
@@ -1096,6 +1103,9 @@ export class CrowdsecDatabase {
       this.db.exec('DELETE FROM allowlists');
       this.db.exec('DELETE FROM allowlist_items');
       this.db.exec(`DELETE FROM meta WHERE key LIKE '${ALLOWLIST_SYNC_META_PREFIX}%'`);
+      this.db
+        .prepare('DELETE FROM meta WHERE key = ? OR key LIKE ?')
+        .run(SYNC_WATERMARK_META_KEY, `${SYNC_WATERMARK_META_KEY}:%`);
       this.decisionDuplicateFlagsDirty = true;
       this.decisionDuplicateFlagsInitialized = false;
       this.lastDecisionDuplicateRefreshAt = null;
@@ -1514,13 +1524,23 @@ export class CrowdsecDatabase {
     return (this.countDecisionsStatement.get() as CountRow).count;
   }
 
-  deleteOldAlerts(cutoff: string, limit = Infinity): number {
+  deleteOldAlerts(cutoff: string, limit = Infinity, now = new Date().toISOString()): number {
     let changes = 0;
     let remaining = limit;
-    const selectOldAlerts = this.db.prepare('SELECT id FROM alerts WHERE created_at < ? LIMIT ?');
+    // Alerts whose decisions are still active stay cached past the lookback,
+    // so those decisions keep their alert. They are removed once they expire.
+    const selectOldAlerts = this.db.prepare(`
+      SELECT id FROM alerts
+      WHERE created_at < ?
+        AND NOT EXISTS (
+          SELECT 1 FROM decisions
+          WHERE decisions.alert_id = alerts.id AND decisions.stop_at > ?
+        )
+      LIMIT ?
+    `);
     while (remaining > 0) {
-      const ids = (selectOldAlerts.all(cutoff, Math.min(900, remaining)) as IdRow[]).map((row) =>
-        String(row.id),
+      const ids = (selectOldAlerts.all(cutoff, now, Math.min(900, remaining)) as IdRow[]).map(
+        (row) => String(row.id),
       );
       if (ids.length === 0) break;
       remaining -= ids.length;
@@ -2566,6 +2586,13 @@ export class CrowdsecDatabase {
         .prepare('UPDATE auth_users SET role = ?, updated_at = ? WHERE id = ?')
         .run(role, new Date().toISOString(), id).changes > 0
     );
+  }
+
+  /** Notes a completed sign-in. It is not a change to the account, so `updated_at` stays as it is. */
+  recordAuthUserLogin(id: number, method: AuthUserLoginMethod): void {
+    this.db
+      .prepare('UPDATE auth_users SET last_login_at = ?, last_login_method = ? WHERE id = ?')
+      .run(new Date().toISOString(), method, id);
   }
 
   /** Disabling an account also ends its sessions. */
@@ -3698,6 +3725,8 @@ function createStateSchema(db: Database, schema: string, fresh: boolean): void {
       oidc_role TEXT,
       oidc_session_version INTEGER NOT NULL DEFAULT 0,
       oidc_auto_link_blocked INTEGER NOT NULL DEFAULT 0,
+      last_login_at TEXT,
+      last_login_method TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -3853,7 +3882,14 @@ function createStateSchema(db: Database, schema: string, fresh: boolean): void {
       db.exec(`ALTER TABLE ${schema}.auth_users ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
     }
   }
-  for (const column of ['oidc_linked_at', 'oidc_link_method', 'oidc_username', 'oidc_role']) {
+  for (const column of [
+    'oidc_linked_at',
+    'oidc_link_method',
+    'oidc_username',
+    'oidc_role',
+    'last_login_at',
+    'last_login_method',
+  ]) {
     if (!authUserColumns.includes(column)) {
       db.exec(`ALTER TABLE ${schema}.auth_users ADD COLUMN ${column} TEXT`);
     }

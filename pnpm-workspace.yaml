@@ -3,5 +3,5 @@ allowBuilds:
   esbuild: true
   local-reverse-geocoder: false
 overrides:
-  ip-address: 10.7.5
+  ip-address: 10.7.7
   ws: 8.23.1

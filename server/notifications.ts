@@ -29,6 +29,7 @@ import type {
   UpsertNotificationChannelRequest,
   UpsertNotificationRuleRequest,
 } from '../shared/contracts';
+import { isUnspecifiedSourceAddress } from '../shared/source';
 import { getAppName } from './branding';
 import type { DateFormat, TimeFormat } from './config';
 import type { CrowdsecUpdateChecker, CrowdsecUpdateObservation } from './crowdsec-update-check';
@@ -1052,6 +1053,11 @@ export function createNotificationService(
           (alert as AlertRecord & { instance_id?: string }).instance_id || 'default',
         );
         const source = getAlertSourceValue(alert);
+        // Blocklist alerts carry a placeholder source (0.0.0.0), not an attacker
+        // IP. The message says so; the metadata keeps the stored value.
+        const sourceLabel = isUnspecifiedSourceAddress(source)
+          ? t('server.notifications.newEvent.aggregateSource')
+          : source;
         const scenario = String(alert.scenario || alert.reason || '—');
         const target = String(alert.target || '—');
         const description = String(alert.message || '—');
@@ -1064,7 +1070,7 @@ export function createNotificationService(
               message: t('server.notifications.newEvent.alertMessage', {
                 id: alertId,
                 scenario,
-                source,
+                source: sourceLabel,
                 target,
                 createdAt: alert.created_at,
                 description,

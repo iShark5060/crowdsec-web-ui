@@ -3,8 +3,19 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { fetchConfig } from '../lib/api';
 import { apiUrl } from '../lib/basePath';
 import { sessionFetch } from '../lib/sessionFetch';
-import type { ManualRefreshMode, SyncStatus, WithChildren } from '../types';
+import type { ManualRefreshMode, RefreshContextValue, SyncStatus, WithChildren } from '../types';
 import { RefreshContext } from './refresh-context';
+import { SyncStatusContext } from './sync-status-context';
+
+function sameTime(a: Date | null, b: Date | null): boolean {
+  return a === b || (a !== null && b !== null && a.getTime() === b.getTime());
+}
+
+// Polls return a fresh object every time; keep the previous one when nothing
+// changed so an unchanged poll does not re-render the app.
+function sameSyncStatus(a: SyncStatus | null, b: SyncStatus | null): boolean {
+  return a === b || (a !== null && b !== null && JSON.stringify(a) === JSON.stringify(b));
+}
 
 export function RefreshProvider({ children }: WithChildren) {
   const [intervalMs, setIntervalMsState] = useState(0);
@@ -26,17 +37,23 @@ export function RefreshProvider({ children }: WithChildren) {
           setIntervalMsState(config.refresh_interval);
         }
         if (config.sync_status !== undefined) {
-          setSyncStatus(config.sync_status);
+          const nextSyncStatus = config.sync_status;
+          setSyncStatus((current) =>
+            sameSyncStatus(current, nextSyncStatus) ? current : nextSyncStatus,
+          );
         }
         if (config.cache_last_update) {
           const cacheUpdatedAt = new Date(config.cache_last_update);
-          if (Number.isFinite(cacheUpdatedAt.getTime())) setLastUpdated(cacheUpdatedAt);
+          if (Number.isFinite(cacheUpdatedAt.getTime())) {
+            setLastUpdated((current) =>
+              sameTime(current, cacheUpdatedAt) ? current : cacheUpdatedAt,
+            );
+          }
         }
         if (config.next_refresh_at !== undefined) {
-          const nextRefresh = config.next_refresh_at ? new Date(config.next_refresh_at) : null;
-          setNextRefreshAt(
-            nextRefresh && Number.isFinite(nextRefresh.getTime()) ? nextRefresh : null,
-          );
+          const parsed = config.next_refresh_at ? new Date(config.next_refresh_at) : null;
+          const nextRefresh = parsed && Number.isFinite(parsed.getTime()) ? parsed : null;
+          setNextRefreshAt((current) => (sameTime(current, nextRefresh) ? current : nextRefresh));
         }
       }
     } catch (err) {
@@ -298,7 +315,8 @@ export function RefreshProvider({ children }: WithChildren) {
     };
   }, []);
 
-  const value = useMemo(
+  const isSyncing = Boolean(syncStatus?.isSyncing);
+  const value = useMemo<RefreshContextValue>(
     () => ({
       lastUpdated,
       setLastUpdated,
@@ -306,11 +324,15 @@ export function RefreshProvider({ children }: WithChildren) {
       nextRefreshAt,
       setIntervalMs,
       refreshSignal,
-      syncStatus,
+      isSyncing,
       refreshNow,
     }),
-    [lastUpdated, intervalMs, nextRefreshAt, setIntervalMs, refreshSignal, syncStatus, refreshNow],
+    [lastUpdated, intervalMs, nextRefreshAt, setIntervalMs, refreshSignal, isSyncing, refreshNow],
   );
 
-  return <RefreshContext.Provider value={value}>{children}</RefreshContext.Provider>;
+  return (
+    <RefreshContext.Provider value={value}>
+      <SyncStatusContext.Provider value={syncStatus}>{children}</SyncStatusContext.Provider>
+    </RefreshContext.Provider>
+  );
 }
