@@ -2,6 +2,7 @@
  * Statistics utility functions for dashboard analytics
  */
 
+import { isUnspecifiedSourceAddress } from '../../../shared/source';
 import type {
   AggregatedChartPoint,
   DateRangeSelection,
@@ -48,7 +49,8 @@ export function getTopIPs(alerts: StatsAlert[], limit = 10): StatListItem[] {
 
   alerts.forEach((alert) => {
     const ip = alert.source?.ip || alert.source?.value;
-    if (ip) {
+    // Blocklist alerts carry a placeholder source, which is not an attacker.
+    if (ip && !isUnspecifiedSourceAddress(ip)) {
       ipCounts[ip] = (ipCounts[ip] || 0) + 1;
     }
   });

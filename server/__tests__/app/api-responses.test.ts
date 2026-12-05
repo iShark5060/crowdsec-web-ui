@@ -283,7 +283,11 @@ describe('createApp API responses', () => {
       },
     });
     const { controller, database, lapiClient } = createController({
-      initialCacheState: { isInitialized: true, isComplete: true, lastUpdate: new Date().toISOString() },
+      initialCacheState: {
+        isInitialized: true,
+        isComplete: true,
+        lastUpdate: new Date().toISOString(),
+      },
       attackLocationResolver: {
         resolve: async (locations) =>
           locations.map((location) => ({
@@ -369,15 +373,39 @@ describe('createApp API responses', () => {
       id: 77,
       uuid: 'alert-77',
       decisions: [
-        { id: 7701, stop_at: new Date(now + 60_000).toISOString(), origin: 'lists', simulated: false },
-        { id: 7702, stop_at: new Date(now + 60_000).toISOString(), origin: 'CAPI', simulated: true },
-        { id: 7703, stop_at: new Date(now - 60_000).toISOString(), origin: 'lists', simulated: false },
-        { id: 7704, stop_at: new Date(now - 60_000).toISOString(), origin: 'CAPI', simulated: true },
+        {
+          id: 7701,
+          stop_at: new Date(now + 60_000).toISOString(),
+          origin: 'lists',
+          simulated: false,
+        },
+        {
+          id: 7702,
+          stop_at: new Date(now + 60_000).toISOString(),
+          origin: 'CAPI',
+          simulated: true,
+        },
+        {
+          id: 7703,
+          stop_at: new Date(now - 60_000).toISOString(),
+          origin: 'lists',
+          simulated: false,
+        },
+        {
+          id: 7704,
+          stop_at: new Date(now - 60_000).toISOString(),
+          origin: 'CAPI',
+          simulated: true,
+        },
       ],
       simulated: false,
     });
     const { controller, database } = createController({
-      initialCacheState: { isInitialized: true, isComplete: true, lastUpdate: new Date().toISOString() },
+      initialCacheState: {
+        isInitialized: true,
+        isComplete: true,
+        lastUpdate: new Date().toISOString(),
+      },
       alertDetailPayload: alert,
     });
     seedAlert(database, alert);
@@ -503,7 +531,25 @@ describe('createApp API responses', () => {
     await lapiClient.login();
 
     const health = await controller.fetch(new Request('http://localhost/api/health'));
-    expect(await health.json()).toEqual({ status: 'ok' });
+    expect(await health.json()).toEqual({
+      status: 'ok',
+      lapi: { status: 'healthy', connected: true },
+    });
+    const lapiHealth = await controller.fetch(new Request('http://localhost/crowdsec/api/health/lapi'));
+    expect(lapiHealth.status).toBe(200);
+    expect(await lapiHealth.json()).toEqual({
+      status: 'healthy',
+      connected: true,
+      instances: [
+        {
+          id: 'default',
+          name: 'CrowdSec',
+          connected: true,
+          last_check: expect.any(String),
+          offline_since: null,
+        },
+      ],
+    });
 
     const configResponse = await controller.fetch(new Request('http://localhost/crowdsec/api/config'));
     expect(configResponse.status).toBe(200);
@@ -515,7 +561,11 @@ describe('createApp API responses', () => {
         origin_features_enabled: boolean;
         metrics_enabled: boolean;
         metrics_sidebar_visible: boolean;
-        permissions: { mode: string; can_manage_enforcement: boolean; can_manage_settings: boolean };
+        permissions: {
+          mode: string;
+          can_manage_enforcement: boolean;
+          can_manage_settings: boolean;
+        };
       },
     ).toEqual(
       expect.objectContaining({
@@ -599,11 +649,26 @@ describe('createApp API responses', () => {
     expect(dashboardStats.status).toBe(200);
     expect(
       (await dashboardStats.json()) as {
-        totals: { alerts: number; decisions: number; simulatedAlerts: number; simulatedDecisions: number };
-        filteredTotals: { alerts: number; decisions: number; simulatedAlerts: number; simulatedDecisions: number };
+        totals: {
+          alerts: number;
+          decisions: number;
+          simulatedAlerts: number;
+          simulatedDecisions: number;
+        };
+        filteredTotals: {
+          alerts: number;
+          decisions: number;
+          simulatedAlerts: number;
+          simulatedDecisions: number;
+        };
         series: { simulatedAlertsHistory: Array<{ count: number }> };
         allCountries: Array<{ simulatedCount?: number }>;
-        attackLocations: Array<{ latitude: number; longitude: number; count: number; simulatedCount: number }>;
+        attackLocations: Array<{
+          latitude: number;
+          longitude: number;
+          count: number;
+          simulatedCount: number;
+        }>;
       },
     ).toEqual(
       expect.objectContaining({
@@ -615,7 +680,12 @@ describe('createApp API responses', () => {
         allCountries: expect.arrayContaining([expect.objectContaining({ countryCode: 'US', simulatedCount: 1 })]),
         attackLocations: expect.arrayContaining([
           expect.objectContaining({ latitude: 52.52, longitude: 13.405, count: 1 }),
-          expect.objectContaining({ latitude: 37.7749, longitude: -122.4194, count: 1, simulatedCount: 1 }),
+          expect.objectContaining({
+            latitude: 37.7749,
+            longitude: -122.4194,
+            count: 1,
+            simulatedCount: 1,
+          }),
         ]),
       }),
     );
@@ -707,8 +777,10 @@ describe('createApp API responses', () => {
   });
 
   test('looks up active manual decisions per value and instance without an on-demand refresh', async () => {
+    // The seeded decisions have no alerts; keep them inside the lookback so the
+    // sync does not reconcile them against LAPI's active decisions.
     const { controller, database, lapiClient, fetchCalls } = createController({
-      env: { CROWDSEC_REFRESH_INTERVAL: '0' },
+      env: { CROWDSEC_REFRESH_INTERVAL: '0', CROWDSEC_LOOKBACK_PERIOD: '1h' },
     });
     try {
       const now = Date.now();
@@ -805,8 +877,14 @@ describe('createApp API responses', () => {
 
       expect((await postDecision({ ip: '5.6.7.8', duration: '4h' })).status).toBe(200);
       expect(
-        (await postDecision({ ip: '5.6.7.9', duration: '1h', type: 'captcha', scenario: '  custom/other-process  ' }))
-          .status,
+        (
+          await postDecision({
+            ip: '5.6.7.9',
+            duration: '1h',
+            type: 'captcha',
+            scenario: '  custom/other-process  ',
+          })
+        ).status,
       ).toBe(200);
       expect(postedAlerts()).toEqual([
         expect.objectContaining({
@@ -817,7 +895,13 @@ describe('createApp API responses', () => {
         expect.objectContaining({
           scenario: 'custom/other-process',
           campaign_name: 'custom/other-process',
-          decisions: [expect.objectContaining({ type: 'captcha', scenario: 'custom/other-process', value: '5.6.7.9' })],
+          decisions: [
+            expect.objectContaining({
+              type: 'captcha',
+              scenario: 'custom/other-process',
+              value: '5.6.7.9',
+            }),
+          ],
         }),
       ]);
 
@@ -830,7 +914,9 @@ describe('createApp API responses', () => {
       ]) {
         const response = await postDecision({ ip: '5.6.7.10', scenario });
         expect(response.status).toBe(400);
-        expect(await response.json()).toEqual({ error: 'Invalid scenario format. Use e.g. "manual/web-ui"' });
+        expect(await response.json()).toEqual({
+          error: 'Invalid scenario format. Use e.g. "manual/web-ui"',
+        });
       }
       expect(postedAlerts()).toHaveLength(2);
     } finally {
@@ -926,7 +1012,11 @@ describe('createApp API responses', () => {
     expect(configResponse.status).toBe(200);
     expect(
       (await configResponse.json()) as {
-        permissions?: { mode: string; can_manage_enforcement: boolean; can_manage_settings: boolean };
+        permissions?: {
+          mode: string;
+          can_manage_enforcement: boolean;
+          can_manage_settings: boolean;
+        };
       },
     ).toEqual(
       expect.objectContaining({
@@ -994,8 +1084,12 @@ describe('createApp API responses', () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({}),
       }),
-      new Request('http://localhost/crowdsec/api/notification-channels/channel-1', { method: 'DELETE' }),
-      new Request('http://localhost/crowdsec/api/notification-channels/channel-1/test', { method: 'POST' }),
+      new Request('http://localhost/crowdsec/api/notification-channels/channel-1', {
+        method: 'DELETE',
+      }),
+      new Request('http://localhost/crowdsec/api/notification-channels/channel-1/test', {
+        method: 'POST',
+      }),
       new Request('http://localhost/crowdsec/api/notification-rules', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1007,7 +1101,9 @@ describe('createApp API responses', () => {
         body: JSON.stringify({}),
       }),
       new Request('http://localhost/crowdsec/api/notification-rules/rule-1', { method: 'DELETE' }),
-      new Request('http://localhost/crowdsec/api/notification-rules/rule-1/test', { method: 'POST' }),
+      new Request('http://localhost/crowdsec/api/notification-rules/rule-1/test', {
+        method: 'POST',
+      }),
     ];
 
     for (const request of guardedRequests) {

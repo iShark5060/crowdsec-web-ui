@@ -1,6 +1,7 @@
 import type { DecisionListItem, SlimAlert } from './contracts';
 import { resolveMachineName } from './machine';
 import { collectDistinctOrigins } from './origin';
+import { isUnspecifiedSourceAddress } from './source';
 
 export type SearchPage = 'alerts' | 'decisions';
 export type SearchBooleanOperator = 'AND' | 'OR';
@@ -728,11 +729,12 @@ function getAlertTargetOrScenarioTerm(alert: SlimAlert): string | null {
 }
 
 function getAlertSourceExampleValue(alert: SlimAlert): string | null {
-  return (
+  const value =
     sanitizeExampleValue(alert.source?.ip) ||
     sanitizeExampleValue(alert.source?.value) ||
-    sanitizeExampleValue(alert.source?.range)
-  );
+    sanitizeExampleValue(alert.source?.range);
+  // Blocklist placeholders (0.0.0.0) make a misleading example.
+  return value && !isUnspecifiedSourceAddress(value) ? value : null;
 }
 
 function uniqueTerms(...groups: string[][]): string[] {
@@ -959,7 +961,11 @@ const alertFieldEmptyMatchers: AlertFieldEmptyMatcherMap = {
   scenario: (alert) => isEmptyValue(alert.scenario),
   kind: (alert) => isEmptyValue(alert.kind),
   message: (alert) => isEmptyValue(alert.message),
-  ip: (alert) => [alert.source?.ip, alert.source?.value, alert.source?.range].every(isEmptyValue),
+  // Blocklist placeholders (0.0.0.0) name no source, like a missing one.
+  ip: (alert) =>
+    [alert.source?.ip, alert.source?.value, alert.source?.range].every(
+      (value) => isEmptyValue(value) || isUnspecifiedSourceAddress(value),
+    ),
   country: (alert) => isEmptyValue(alert.source?.cn),
   region: (alert) => isEmptyValue(alert.source?.region),
   city: (alert) => isEmptyValue(alert.source?.city),

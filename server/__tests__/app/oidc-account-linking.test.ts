@@ -1,6 +1,6 @@
 import { SignJWT, exportJWK, generateKeyPair, type JWK, type JWTPayload } from 'jose';
 import { generate, generateSecret } from 'otplib';
-import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, test, vi, type MockInstance } from 'vitest';
 
 import { hashPassword } from '../../app-auth';
 import { createAuthSessionCookie, createController } from './harness';
@@ -73,7 +73,10 @@ function stubProvider(getClaims: () => Claims): void {
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input instanceof Request ? input.url : String(input);
       const json = (body: unknown) =>
-        new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
       if (url === `${ISSUER}.well-known/openid-configuration`) {
         return json({
           issuer: ISSUER,
@@ -134,7 +137,10 @@ describe('linking local and SSO sign-in', () => {
 
   async function signedIn(username = 'admin', password = PASSWORD): Promise<Browser> {
     const client = browser();
-    const response = await client.request('/api/auth/login', { method: 'POST', body: { username, password } });
+    const response = await client.request('/api/auth/login', {
+      method: 'POST',
+      body: { username, password },
+    });
     expect(response.status).toBe(200);
     return client;
   }
@@ -188,7 +194,12 @@ describe('linking local and SSO sign-in', () => {
   }
 
   function addLinkedUser(username: string, issuer = ISSUER): number {
-    const id = database.createAuthUser({ username, passwordHash, role: 'read-only', authProvider: 'password' });
+    const id = database.createAuthUser({
+      username,
+      passwordHash,
+      role: 'read-only',
+      authProvider: 'password',
+    });
     database.linkOidcIdentity(
       id,
       { username: `${username}-sso`, role: 'admin', issuer, subject: `${username}-sub` },
@@ -227,7 +238,12 @@ describe('linking local and SSO sign-in', () => {
   beforeAll(async () => {
     const keyPair = await generateKeyPair('RS256');
     signingKey = keyPair.privateKey;
-    publicJwk = { ...(await exportJWK(keyPair.publicKey)), kid: 'test-key', alg: 'RS256', use: 'sig' };
+    publicJwk = {
+      ...(await exportJWK(keyPair.publicKey)),
+      kid: 'test-key',
+      alg: 'RS256',
+      use: 'sig',
+    };
     passwordHash = await hashPassword(PASSWORD);
   });
 
@@ -237,7 +253,12 @@ describe('linking local and SSO sign-in', () => {
     claims = identity();
     stubProvider(() => claims);
     ({ controller, database } = createOidcController());
-    adminId = database.createAuthUser({ username: 'admin', passwordHash, role: 'admin', authProvider: 'password' });
+    adminId = database.createAuthUser({
+      username: 'admin',
+      passwordHash,
+      role: 'admin',
+      authProvider: 'password',
+    });
   });
 
   afterEach(() => {
@@ -281,7 +302,10 @@ describe('linking local and SSO sign-in', () => {
         await reachConfirmation(client, bob());
 
         // Before the credentials are checked, so the attempt does not use up an authenticator code.
-        const response = await confirm(client, { confirmationId: shownInFirstTab, password: 'Wrong-password1' });
+        const response = await confirm(client, {
+          confirmationId: shownInFirstTab,
+          password: 'Wrong-password1',
+        });
         expect(response.status).toBe(409);
         expect(await response.json()).toMatchObject({ code: 'OIDC_LINK_CHANGED' });
         expect((await confirm(client, { confirmationId: shownInFirstTab })).status).toBe(409);
@@ -333,7 +357,9 @@ describe('linking local and SSO sign-in', () => {
         expect((await confirm(client, { confirmationId: shown })).status).toBe(409);
         expect(database.getAuthUserById(ssoId)).not.toBeNull();
 
-        const status = (await (await client.linkStatus()).json()) as { pending: { merge: unknown } };
+        const status = (await (await client.linkStatus()).json()) as {
+          pending: { merge: unknown };
+        };
         expect(status.pending.merge).toEqual({ username: 'admin#oidc-1a2b3c4d5e' });
         expect((await confirm(client)).status).toBe(200);
         expect(database.getAuthUserById(ssoId)).toBeNull();
@@ -432,7 +458,12 @@ describe('linking local and SSO sign-in', () => {
       expect(missing.status).toBe(400);
       expect(await missing.json()).toMatchObject({ error: 'Authenticator code required' });
       expect(
-        (await confirm(client, { password: PASSWORD, totpCode: await generate({ secret: generateSecret() }) })).status,
+        (
+          await confirm(client, {
+            password: PASSWORD,
+            totpCode: await generate({ secret: generateSecret() }),
+          })
+        ).status,
       ).toBe(400);
       expect(database.getAuthUserById(adminId)?.oidc_subject).toBeNull();
 
@@ -540,8 +571,17 @@ describe('linking local and SSO sign-in', () => {
         oidc_role: 'read-only',
         oidc_username: 'renamed',
       });
-      expect(await sso.me()).toMatchObject({ userId: adminId, role: 'read-only', authMethod: 'oidc', linkedSso: true });
-      expect(await local.me()).toMatchObject({ userId: adminId, role: 'admin', authMethod: 'password' });
+      expect(await sso.me()).toMatchObject({
+        userId: adminId,
+        role: 'read-only',
+        authMethod: 'oidc',
+        linkedSso: true,
+      });
+      expect(await local.me()).toMatchObject({
+        userId: adminId,
+        role: 'admin',
+        authMethod: 'password',
+      });
     });
 
     test('a local read-only account gets the SSO role only through SSO', async () => {
@@ -584,7 +624,9 @@ describe('linking local and SSO sign-in', () => {
         oidc_role: null,
         oidc_subject: 'alice-sub',
       });
-      expect(await (await local.linkStatus()).json()).toMatchObject({ link: { username: 'alice', role: null } });
+      expect(await (await local.linkStatus()).json()).toMatchObject({
+        link: { username: 'alice', role: null },
+      });
     });
 
     test('the next allowed sign-in restores the SSO role of a denied identity', async () => {
@@ -641,7 +683,11 @@ describe('linking local and SSO sign-in', () => {
       await ssoSignIn(sso);
 
       const settings = (await (await sso.request('/api/auth/settings')).json()) as Record<string, unknown>;
-      expect(settings).toMatchObject({ passkeysAvailable: false, totpEnabled: false, authMethod: 'oidc' });
+      expect(settings).toMatchObject({
+        passkeysAvailable: false,
+        totpEnabled: false,
+        authMethod: 'oidc',
+      });
 
       const refused = [
         await sso.request('/api/auth/change-password', {
@@ -659,7 +705,10 @@ describe('linking local and SSO sign-in', () => {
       expect(refused.map((response) => response.status)).toEqual([403, 403, 403, 403, 403, 403, 403, 403]);
 
       const status = (await (await sso.linkStatus()).json()) as Record<string, unknown>;
-      expect(status).toMatchObject({ canManage: false, link: { username: 'alice', provider: 'current' } });
+      expect(status).toMatchObject({
+        canManage: false,
+        link: { username: 'alice', provider: 'current' },
+      });
     });
 
     test('a local session on a linked account can still manage passkeys', async () => {
@@ -677,7 +726,12 @@ describe('linking local and SSO sign-in', () => {
 
   describe('last-administrator checks', () => {
     function addAdmin(username = 'boss'): number {
-      return database.createAuthUser({ username, passwordHash, role: 'admin', authProvider: 'password' });
+      return database.createAuthUser({
+        username,
+        passwordHash,
+        role: 'admin',
+        authProvider: 'password',
+      });
     }
 
     test('an SSO session of a previous provider cannot remove the last local administrator', async () => {
@@ -688,10 +742,20 @@ describe('linking local and SSO sign-in', () => {
 
       expect((await stale.request(`/api/auth/users/${bossId}`, { method: 'DELETE' })).status).toBe(400);
       expect(
-        (await stale.request(`/api/auth/users/${bossId}`, { method: 'PATCH', body: { disabled: true } })).status,
+        (
+          await stale.request(`/api/auth/users/${bossId}`, {
+            method: 'PATCH',
+            body: { disabled: true },
+          })
+        ).status,
       ).toBe(400);
       expect(
-        (await stale.request(`/api/auth/users/${bossId}`, { method: 'PATCH', body: { role: 'read-only' } })).status,
+        (
+          await stale.request(`/api/auth/users/${bossId}`, {
+            method: 'PATCH',
+            body: { role: 'read-only' },
+          })
+        ).status,
       ).toBe(400);
       expect(database.getAuthUserById(bossId)).toMatchObject({ disabled: 0, role: 'admin' });
     });
@@ -710,7 +774,12 @@ describe('linking local and SSO sign-in', () => {
       await linkedAdmin();
       const stale = ssoSessionOf(addLinkedUser('stale', OTHER_ISSUER));
       expect(
-        (await stale.request(`/api/auth/users/${adminId}`, { method: 'PATCH', body: { disabled: true } })).status,
+        (
+          await stale.request(`/api/auth/users/${adminId}`, {
+            method: 'PATCH',
+            body: { disabled: true },
+          })
+        ).status,
       ).toBe(400);
       expect(database.getAuthUserById(adminId)?.disabled).toBe(0);
     });
@@ -731,7 +800,10 @@ describe('linking local and SSO sign-in', () => {
         DENIED_LOGIN_URL,
       );
       expect((await unlink(local)).status).toBe(200);
-      expect(database.getAuthUserById(adminId)).toMatchObject({ role: 'read-only', oidc_subject: null });
+      expect(database.getAuthUserById(adminId)).toMatchObject({
+        role: 'read-only',
+        oidc_subject: null,
+      });
     });
 
     test('a denied SSO role no longer counts as another administrator', async () => {
@@ -885,17 +957,28 @@ describe('linking local and SSO sign-in', () => {
       const other = await signedIn('other');
 
       const list = (await (await other.request('/api/auth/users')).json()) as {
-        users: Array<{ username: string; source: string; oidcLink: Record<string, unknown> | null }>;
+        users: Array<{
+          username: string;
+          source: string;
+          oidcLink: Record<string, unknown> | null;
+        }>;
       };
       const admin = list.users.find((user) => user.username === 'admin')!;
       expect(admin.source).toBe('local');
-      expect(admin.oidcLink).toMatchObject({ username: 'alice', role: 'admin', method: 'verified', issuer: ISSUER });
+      expect(admin.oidcLink).toMatchObject({
+        username: 'alice',
+        role: 'admin',
+        method: 'verified',
+        issuer: ISSUER,
+      });
       expect(list.users.find((user) => user.username === 'other')?.oidcLink).toBeNull();
 
       expect((await client.request(`/api/auth/users/${adminId}/unlink-oidc`, { method: 'POST' })).status).toBe(400);
       expect((await other.request(`/api/auth/users/${otherId}/unlink-oidc`, { method: 'POST' })).status).toBe(400);
 
-      const response = await other.request(`/api/auth/users/${adminId}/unlink-oidc`, { method: 'POST' });
+      const response = await other.request(`/api/auth/users/${adminId}/unlink-oidc`, {
+        method: 'POST',
+      });
       expect(response.status).toBe(200);
       expect(await response.json()).toMatchObject({ user: { username: 'admin', oidcLink: null } });
       expect(await client.me()).toBeNull();
@@ -1086,9 +1169,16 @@ describe('linking local and SSO sign-in', () => {
     test('can be changed in Settings unless the application config sets it', async () => {
       const admin = await signedIn();
       expect(
-        (await admin.request('/api/auth/settings', { method: 'PUT', body: { oidcAutoLinkUsername: false } })).status,
+        (
+          await admin.request('/api/auth/settings', {
+            method: 'PUT',
+            body: { oidcAutoLinkUsername: false },
+          })
+        ).status,
       ).toBe(200);
-      expect(await (await admin.request('/api/auth/settings')).json()).toMatchObject({ oidcAutoLinkUsername: false });
+      expect(await (await admin.request('/api/auth/settings')).json()).toMatchObject({
+        oidcAutoLinkUsername: false,
+      });
 
       ({ controller } = createOidcController({ CONFIG_AUTH_OIDC_AUTO_LINK_USERNAME: 'true' }, database));
       const managed = await signedIn();
@@ -1102,6 +1192,89 @@ describe('linking local and SSO sign-in', () => {
       });
       expect(refused.status).toBe(409);
       expect(await refused.json()).toMatchObject({ code: 'MANAGED_BY_CONFIG' });
+    });
+  });
+
+  describe('recording sign-ins', () => {
+    function loginAudits(log: MockInstance): Array<Record<string, unknown>> {
+      return log.mock.calls
+        .map((call) => String(call[0]))
+        .filter((line) => line.startsWith('[audit] '))
+        .map((line) => JSON.parse(line.slice('[audit] '.length)) as Record<string, unknown>)
+        .filter((entry) => entry.action === 'user.login');
+    }
+
+    test('an SSO sign-in is the last sign-in of the account and is audited', async () => {
+      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const response = await ssoSignIn(browser());
+      expect(response.headers.get('location')).toBe(BASE);
+
+      const user = database.getAuthUserByOidcIdentity(ISSUER, 'alice-sub')!;
+      expect(user).toMatchObject({ last_login_method: 'oidc', last_login_at: expect.any(String) });
+      expect(loginAudits(log)).toEqual([
+        expect.objectContaining({
+          user: user.username,
+          role: 'admin',
+          method: 'oidc',
+          target_user_id: user.id,
+          outcome: 'success',
+        }),
+      ]);
+    });
+
+    test('a linked account records SSO sign-ins with the SSO role, and linking is not a sign-in', async () => {
+      await linkedAdmin(identity({ groups: ['viewers'] }));
+      const linked = database.getAuthUserById(adminId)!;
+      expect(linked.last_login_method).toBe('password');
+
+      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+      await ssoSignIn(browser(), identity({ groups: ['viewers'] }));
+      expect(database.getAuthUserById(adminId)).toMatchObject({ last_login_method: 'oidc' });
+      expect(loginAudits(log)).toEqual([
+        expect.objectContaining({
+          user: 'admin',
+          role: 'read-only',
+          method: 'oidc',
+          outcome: 'success',
+        }),
+      ]);
+    });
+
+    test('a denied SSO sign-in records no sign-in and audits the failure', async () => {
+      addSsoAccount();
+      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const response = await ssoSignIn(browser(), identity({ groups: ['nobody'] }));
+      expect(response.headers.get('location')).toBe(DENIED_LOGIN_URL);
+
+      expect(database.getAuthUserByOidcIdentity(ISSUER, 'alice-sub')?.last_login_at).toBeNull();
+      expect(loginAudits(log)).toEqual([
+        expect.objectContaining({
+          user: 'alice',
+          method: 'oidc',
+          reason: 'denied',
+          issuer: ISSUER,
+          outcome: 'failure',
+        }),
+      ]);
+    });
+
+    test('a disabled SSO account gets no session and no recorded sign-in', async () => {
+      const userId = addSsoAccount(true);
+      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const client = browser();
+      const response = await ssoSignIn(client);
+      expect(response.headers.get('location')).toBe(DENIED_LOGIN_URL);
+      expect(client.cookies.has('crowdsec_web_ui_session')).toBe(false);
+
+      expect(database.getAuthUserById(userId)?.last_login_at).toBeNull();
+      expect(loginAudits(log)).toEqual([
+        expect.objectContaining({
+          method: 'oidc',
+          reason: 'disabled',
+          target_user_id: userId,
+          outcome: 'failure',
+        }),
+      ]);
     });
   });
 });

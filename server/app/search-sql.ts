@@ -1,6 +1,7 @@
 import { isIP } from 'node:net';
 
 import type { SearchNode } from '../../shared/search';
+import { unspecifiedSourceSql } from '../../shared/source';
 import {
   addDashboardBucketInterval,
   formatDashboardClientBucketKey,
@@ -598,11 +599,17 @@ export function alertEmptyFieldCondition(field: string, simulationsEnabled = tru
       params: [],
     };
   }
+  if (field === 'ip') {
+    // Blocklist placeholders (0.0.0.0) name no source, like a missing one.
+    return {
+      sql: `(COALESCE(TRIM(source_ip), '') = '' OR ${unspecifiedSourceSql('source_ip')})`,
+      params: [],
+    };
+  }
   switch (field) {
     case 'scenario':
     case 'kind':
     case 'message':
-    case 'ip':
     case 'country':
     case 'region':
     case 'city':
@@ -613,7 +620,6 @@ export function alertEmptyFieldCondition(field: string, simulationsEnabled = tru
           scenario: 'scenario',
           kind: 'kind',
           message: 'message',
-          ip: 'source_ip',
           country: 'country',
           region: 'region',
           city: 'city',

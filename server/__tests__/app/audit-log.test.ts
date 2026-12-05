@@ -17,7 +17,11 @@ describe('audit log', () => {
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     const { controller, database, lapiClient } = createController({
       env: { AUTH_ENABLED: 'true' },
-      initialCacheState: { isInitialized: true, isComplete: true, lastUpdate: new Date().toISOString() },
+      initialCacheState: {
+        isInitialized: true,
+        isComplete: true,
+        lastUpdate: new Date().toISOString(),
+      },
     });
     try {
       const setupResponse = await controller.fetch(
@@ -42,6 +46,13 @@ describe('audit log', () => {
 
       expect(auditEntries(logSpy)).toEqual([
         expect.objectContaining({
+          user: 'tommy',
+          role: 'admin',
+          action: 'user.login',
+          method: 'password',
+          outcome: 'success',
+        }),
+        expect.objectContaining({
           time: expect.any(String),
           user: 'tommy',
           role: 'admin',
@@ -54,6 +65,72 @@ describe('audit log', () => {
           instances: ['CrowdSec'],
           instance_results: [{ instance_id: 'default', instance: 'CrowdSec', outcome: 'success' }],
           outcome: 'success',
+        }),
+      ]);
+    } finally {
+      controller.stopBackgroundTasks();
+      database.close();
+      logSpy.mockRestore();
+      destroyTempDir();
+    }
+  });
+
+  test('records password sign-ins and failed attempts', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const { controller, database } = createController({ env: { AUTH_ENABLED: 'true' } });
+    const login = (username: string, password: string) =>
+      controller.fetch(
+        new Request('http://localhost/crowdsec/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, password }),
+        }),
+      );
+    try {
+      const setupResponse = await controller.fetch(
+        new Request('http://localhost/crowdsec/api/auth/setup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'tommy', password: 'Password1' }),
+        }),
+      );
+      expect(setupResponse.status).toBe(200);
+      const userId = database.getAuthUserByUsername('tommy')!.id;
+
+      expect((await login('tommy', 'Password1')).status).toBe(200);
+      expect((await login('tommy', 'Wrong-password1')).status).toBe(401);
+      expect((await login('nobody', 'Password1')).status).toBe(401);
+
+      expect(auditEntries(logSpy)).toEqual([
+        expect.objectContaining({
+          action: 'user.login',
+          user: 'tommy',
+          role: 'admin',
+          method: 'password',
+          target_user_id: userId,
+          outcome: 'success',
+        }),
+        expect.objectContaining({
+          action: 'user.login',
+          user: 'tommy',
+          role: 'admin',
+          method: 'password',
+          target_user_id: userId,
+          outcome: 'success',
+        }),
+        expect.objectContaining({
+          action: 'user.login',
+          user: 'tommy',
+          method: 'password',
+          reason: 'invalid-credentials',
+          outcome: 'failure',
+        }),
+        expect.objectContaining({
+          action: 'user.login',
+          user: 'nobody',
+          method: 'password',
+          reason: 'invalid-credentials',
+          outcome: 'failure',
         }),
       ]);
     } finally {
@@ -320,7 +397,11 @@ describe('audit log', () => {
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     const { controller, database, lapiClient } = createController({
       env: { CONFIG_AUDIT_ENABLED: 'false' },
-      initialCacheState: { isInitialized: true, isComplete: true, lastUpdate: new Date().toISOString() },
+      initialCacheState: {
+        isInitialized: true,
+        isComplete: true,
+        lastUpdate: new Date().toISOString(),
+      },
     });
     try {
       await lapiClient.login();
@@ -347,7 +428,11 @@ describe('audit log', () => {
     const logFile = path.join(tempDir, 'logs', 'audit.log');
     const { controller, database, lapiClient } = createController({
       env: { CONFIG_AUDIT_LOG_FILE: logFile },
-      initialCacheState: { isInitialized: true, isComplete: true, lastUpdate: new Date().toISOString() },
+      initialCacheState: {
+        isInitialized: true,
+        isComplete: true,
+        lastUpdate: new Date().toISOString(),
+      },
     });
     try {
       await lapiClient.login();

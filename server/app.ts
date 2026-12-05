@@ -12,6 +12,7 @@ import type {
   BulkDeleteResult,
   DashboardStatsResponse,
   FacetResponse,
+  LapiHealthStatus,
   LapiStatus,
   SyncStatus,
 } from '../shared/contracts';
@@ -57,6 +58,7 @@ import {
   topDashboardEntries,
 } from './app/dashboard-stats';
 import { createDeletionService } from './app/deletion-service';
+import { buildLapiHealth, registerHealthRoutes } from './app/health-routes';
 import {
   loadManualDecisionScenarios,
   loadMetricsSidebarVisible,
@@ -148,7 +150,7 @@ import {
 } from './config';
 import { createCrowdsecUpdateChecker, type CrowdsecUpdateChecker } from './crowdsec-update-check';
 import { addDashboardAttackLocation, dashboardAttackLocationData } from './dashboard-locations';
-import { CrowdsecDatabase, getSqliteMaintenanceWarning } from './database';
+import { CrowdsecDatabase, getSqliteMaintenanceWarning, SYNC_WATERMARK_META_KEY } from './database';
 import { getServerTranslator, normalizeLanguagePreference, saveLanguagePreference } from './i18n';
 import { LapiClient } from './lapi';
 import {
@@ -320,6 +322,7 @@ interface ReconcileWindowState {
   configFingerprint: string;
   headLastSuccess: number;
   windows: Record<string, number>;
+  retainedLastSuccess?: number;
 }
 
 const API_BODY_LIMIT_BYTES = 1024 * 1024;
@@ -636,12 +639,8 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     ]),
   );
 
-  function aggregateLapiStatus(): 'healthy' | 'partial' | 'offline' {
-    const connected = config.instances.filter(
-      (instance) => lapiClients.get(instance.id)?.getStatus().isConnected,
-    ).length;
-    if (connected === config.instances.length) return 'healthy';
-    return connected > 0 ? 'partial' : 'offline';
+  function aggregateLapiStatus(): LapiHealthStatus {
+    return buildLapiHealth(config.instances, lapiClients).status;
   }
 
   function instanceName(instanceId: string): string {
@@ -965,6 +964,94 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     }
   }
 
+  // Bump to force one full resynchronization after a release changes what the
+  // cache stores for already-synchronized LAPI rows.
+  const SYNC_WATERMARK_FORMAT = 2;
+  // Instances whose cached history is known to be complete in this process.
+  // Only these advance their persisted watermark; a partial import keeps the
+  // previous one so a restart retries the missing range.
+  const syncWatermarkEligible = new Set<string>();
+  const syncWatermarkFingerprints = new Map<string, string>();
+
+  function syncWatermarkMetaKey(instanceId: string): string {
+    return instanceId === primaryInstance.id
+      ? SYNC_WATERMARK_META_KEY
+      : `${SYNC_WATERMARK_META_KEY}:${instanceId}`;
+  }
+
+  function syncWatermarkFingerprint(instanceId: string): string {
+    let fingerprint = syncWatermarkFingerprints.get(instanceId);
+    if (fingerprint) return fingerprint;
+    const instance = config.instances.find((candidate) => candidate.id === instanceId);
+    const runtime = getInstanceSyncRuntime(instanceId);
+    fingerprint = crypto
+      .createHash('sha256')
+      .update(
+        JSON.stringify({
+          format: SYNC_WATERMARK_FORMAT,
+          // Covers the global lookback, reconcile window, alert filters and
+          // simulation mode, so the reconcile state is valid whenever this is.
+          reconcileConfigFingerprint,
+          instanceId,
+          lapiUrl: instance?.lapiUrl ?? null,
+          lookbackMs: runtime.lookbackMs,
+          reconcileWindowMs: runtime.reconcileWindowMs,
+        }),
+      )
+      .digest('hex');
+    syncWatermarkFingerprints.set(instanceId, fingerprint);
+    return fingerprint;
+  }
+
+  function loadSyncWatermark(instanceId: string): { syncedThrough: number } | { invalid: string } {
+    try {
+      const value = database.getMeta(syncWatermarkMetaKey(instanceId))?.value;
+      if (!value) return { invalid: 'no sync watermark' };
+      const parsed = JSON.parse(value) as {
+        version?: unknown;
+        fingerprint?: unknown;
+        syncedThrough?: unknown;
+      };
+      if (
+        parsed.version !== 1 ||
+        typeof parsed.syncedThrough !== 'number' ||
+        !Number.isFinite(parsed.syncedThrough)
+      ) {
+        return { invalid: 'unreadable sync watermark' };
+      }
+      if (parsed.fingerprint !== syncWatermarkFingerprint(instanceId)) {
+        return { invalid: 'sync configuration changed' };
+      }
+      return { syncedThrough: parsed.syncedThrough };
+    } catch {
+      return { invalid: 'unreadable sync watermark' };
+    }
+  }
+
+  function saveSyncWatermark(instanceId: string, syncedThrough: number): Promise<void> {
+    return syncWorker.setMeta(
+      syncWatermarkMetaKey(instanceId),
+      JSON.stringify({
+        version: 1,
+        fingerprint: syncWatermarkFingerprint(instanceId),
+        syncedThrough,
+      }),
+    );
+  }
+
+  // Persists the watermark only while the instance's history is complete.
+  // Callers run it inside the refresh transaction, so it commits atomically
+  // with the rows it describes.
+  async function advanceSyncWatermark(instanceId: string, syncedThrough: number): Promise<void> {
+    if (!syncWatermarkEligible.has(instanceId)) return;
+    await saveSyncWatermark(instanceId, syncedThrough);
+  }
+
+  async function clearSyncWatermark(instanceId: string): Promise<void> {
+    syncWatermarkEligible.delete(instanceId);
+    await syncWorker.setMeta(syncWatermarkMetaKey(instanceId), '');
+  }
+
   console.log(`Cache Configuration:
   Lookback Period: ${config.lookbackPeriod} (${config.lookbackMs}ms)
   Refresh Interval: ${getIntervalName(refreshIntervalMs)} (${describeSettingSource(config.refreshIntervalManaged, savedRefreshIntervalMs)})
@@ -989,6 +1076,8 @@ export function createApp(options: CreateAppOptions = {}): AppController {
   Alert Include Origin Empty: ${config.alertIncludeOriginEmpty ? 'Enabled' : 'Disabled'}
   Alert Exclude Origin Empty: ${config.alertExcludeOriginEmpty ? 'Enabled' : 'Disabled'}
   Bootstrap Retry: ${config.bootstrapRetryEnabled ? getIntervalName(config.bootstrapRetryDelayMs) : 'Disabled'}
+  Startup Sync: ${config.fullResyncOnStartup ? 'Full resync' : 'Resume from last sync'}
+  Decisions Beyond Lookback: ${config.reconcileDecisionsBeyondLookback ? `Reconciled every ${getIntervalName(config.reconcileActiveIntervalMs)}` : 'Reconciled on startup and full refresh'}
   Notification Secret Storage: Encrypted (${config.notificationSecretKey ? 'configured key' : 'auto-generated key'})
   Notification Private Destinations: ${config.notificationAllowPrivateAddresses ? 'Allowed' : 'Blocked'}
   Time Zone: ${config.timeZone || 'Browser local'}
@@ -1399,6 +1488,11 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     resolveAlertScenario,
     resolveMachineName,
     saveReconcileWindowState,
+    loadSyncWatermark,
+    saveSyncWatermark,
+    advanceSyncWatermark,
+    clearSyncWatermark,
+    syncWatermarkEligible,
     syncStatus,
     syncWorker,
     toDuration,
@@ -1476,11 +1570,12 @@ export function createApp(options: CreateAppOptions = {}): AppController {
   });
   app.use('*', activityTrackerMiddleware);
 
-  const healthHandler = (context: HonoContext) => context.json({ status: 'ok' });
-  app.get('/api/health', healthHandler);
-  if (config.basePath) {
-    app.get(`${config.basePath}/api/health`, healthHandler);
-  }
+  registerHealthRoutes({
+    app,
+    basePath: config.basePath,
+    instances: config.instances,
+    lapiClients,
+  });
   dashboardAuth.registerRoutes(app);
   registerSavedFilterRoutes({
     app,
@@ -1568,6 +1663,7 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     cache,
     initialHistorySyncs,
     instanceLastUpdates,
+    syncWatermarkEligible,
     staleDashboardStatsResponseCache,
     get lastDashboardStatsFilters() {
       return lastDashboardStatsFilters;
@@ -1907,6 +2003,7 @@ export function createApp(options: CreateAppOptions = {}): AppController {
           );
           await syncWorker.refreshDecisionDuplicateFlags(new Date().toISOString());
           await finishReconcilePlan(reconcilePlan, instanceId);
+          await advanceSyncWatermark(instanceId, now);
           return { deltaSummary, reconcileSummary };
         }).catch((error: unknown) => {
           setReconcileWindowState(reconcileStateBeforeRefresh, instanceId);

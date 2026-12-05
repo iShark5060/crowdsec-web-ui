@@ -112,7 +112,7 @@ export function Sidebar({
   setTheme,
 }: SidebarProps) {
   const { authEnabled, logout, user } = useAuth();
-  const { lastUpdated, refreshSignal, syncStatus, refreshNow } = useRefresh();
+  const { lastUpdated, refreshSignal, isSyncing, refreshNow } = useRefresh();
   const { unreadCount } = useNotificationUnreadCount();
   const { t } = useI18n();
   const { appName } = useBranding();
@@ -337,7 +337,7 @@ export function Sidebar({
     }
   };
 
-  const refreshBusy = refreshing || Boolean(syncStatus?.isSyncing);
+  const refreshBusy = refreshing || isSyncing;
 
   const formatLastUpdatedTime = (date: Date | null) => {
     if (!date) return '';
@@ -514,7 +514,10 @@ export function Sidebar({
                     aria-label={t('components.sidebar.refresh.deltaNow')}
                     title={t('components.sidebar.refresh.deltaNow')}
                   >
-                    <RefreshCw size={18} className={refreshBusy ? 'animate-spin' : undefined} />
+                    <RefreshCw
+                      size={18}
+                      className={refreshing && !isSyncing ? 'motion-safe:animate-spin' : undefined}
+                    />
                   </button>
                   <button
                     type="button"

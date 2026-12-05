@@ -87,7 +87,12 @@ describe('createApp notification events', () => {
 
     const settings = await controller.fetch(new Request('http://localhost/crowdsec/api/notifications/settings'));
     expect(settings.status).toBe(200);
-    expect((await settings.json()) as { channels: Array<{ name: string }>; rules: Array<{ name: string }> }).toEqual(
+    expect(
+      (await settings.json()) as {
+        channels: Array<{ name: string }>;
+        rules: Array<{ name: string }>;
+      },
+    ).toEqual(
       expect.objectContaining({
         channels: [expect.objectContaining({ name: 'Main ntfy' })],
         rules: [expect.objectContaining({ name: 'High volume' })],
@@ -95,7 +100,9 @@ describe('createApp notification events', () => {
     );
 
     const testChannel = await controller.fetch(
-      new Request(`http://localhost/crowdsec/api/notification-channels/${channelPayload.id}/test`, { method: 'POST' }),
+      new Request(`http://localhost/crowdsec/api/notification-channels/${channelPayload.id}/test`, {
+        method: 'POST',
+      }),
     );
     expect(testChannel.status).toBe(200);
 
@@ -110,7 +117,9 @@ describe('createApp notification events', () => {
       new Request('http://localhost/crowdsec/api/notifications/bulk-read', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ids: notificationsPayload.data.map((notification) => notification.id) }),
+        body: JSON.stringify({
+          ids: notificationsPayload.data.map((notification) => notification.id),
+        }),
       }),
     );
     expect(bulkRead.status).toBe(200);
@@ -121,7 +130,9 @@ describe('createApp notification events', () => {
     expect(deleteRead.status).toBe(200);
 
     const deleteRule = await controller.fetch(
-      new Request('http://localhost/crowdsec/api/notification-rules/not-real', { method: 'DELETE' }),
+      new Request('http://localhost/crowdsec/api/notification-rules/not-real', {
+        method: 'DELETE',
+      }),
     );
     expect(deleteRule.status).toBe(200);
 
@@ -482,7 +493,9 @@ describe('createApp notification events', () => {
       new Request('http://localhost/crowdsec/api/decisions?page=1&page_size=50'),
     );
     expect(activeResponse.status).toBe(200);
-    const activeJson = (await activeResponse.json()) as { data: Array<{ id: number; expired: boolean }> };
+    const activeJson = (await activeResponse.json()) as {
+      data: Array<{ id: number; expired: boolean }>;
+    };
     expect(activeJson.data).toEqual([expect.objectContaining({ id: 3910, expired: false })]);
 
     const allResponse = await controller.fetch(
@@ -549,13 +562,56 @@ describe('createApp notification events', () => {
 
     const decisionsResponse = await controller.fetch(new Request('http://localhost/crowdsec/api/decisions'));
     expect(decisionsResponse.status).toBe(200);
-    const decisions = (await decisionsResponse.json()) as Array<{ id: number; is_duplicate: boolean }>;
+    const decisions = (await decisionsResponse.json()) as Array<{
+      id: number;
+      is_duplicate: boolean;
+    }>;
     expect(decisions).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ id: 3880, is_duplicate: true }),
         expect.objectContaining({ id: 3890, is_duplicate: false }),
       ]),
     );
+
+    controller.stopBackgroundTasks();
+    database.close();
+    destroyTempDir();
+  });
+
+  test('derives stop_at from fractional-second LAPI durations', async () => {
+    const alert = sampleManualWebUiAlert({
+      id: 597,
+      uuid: 'alert-597',
+      created_at: new Date(Date.now() - 1_000).toISOString(),
+      decisions: [
+        {
+          id: 5970,
+          type: 'ban',
+          value: '1.2.3.4',
+          duration: '7h59m58.834035703s',
+          origin: 'crowdsec',
+          simulated: false,
+        },
+      ],
+    });
+
+    const { controller, database } = createController({
+      env: {
+        CROWDSEC_REFRESH_INTERVAL: '0',
+        CROWDSEC_LOOKBACK_PERIOD: '168h',
+      },
+      fetchResolver: (url) => (url.includes('/v1/alerts?') ? Response.json([alert]) : undefined),
+    });
+
+    const before = Date.now();
+    const alertsResponse = await controller.fetch(new Request('http://localhost/crowdsec/api/alerts'));
+    expect(alertsResponse.status).toBe(200);
+    const after = Date.now();
+
+    const stopAtMs = Date.parse(database.getDecisionById('5970')?.stop_at ?? '');
+    const durationMs = 28_798_834;
+    expect(stopAtMs).toBeGreaterThanOrEqual(before + durationMs - 1_000);
+    expect(stopAtMs).toBeLessThanOrEqual(after + durationMs + 1_000);
 
     controller.stopBackgroundTasks();
     database.close();

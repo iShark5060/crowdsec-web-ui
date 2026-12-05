@@ -653,7 +653,7 @@ export function Dashboard() {
   useRecentFilter(searchParams.get('q') ?? '', 'dashboard', quickFiltersOpen);
   const { language, t } = useI18n();
   const { formatDate, formatTime } = useDateTime();
-  const { refreshSignal } = useRefresh();
+  const { refreshSignal, isSyncing } = useRefresh();
   const [initialLoading, setInitialLoading] = useState(true);
   const [backgroundRefreshing, setBackgroundRefreshing] = useState(false);
   const [dashboardStatsPending, setDashboardStatsPending] = useState(false);
@@ -1800,7 +1800,7 @@ export function Dashboard() {
               className={`inline-flex items-center gap-2 transition-opacity ${dashboardRefreshing ? 'opacity-100' : 'opacity-0'}`}
             >
               <span
-                className="bg-primary-500 h-2 w-2 animate-pulse rounded-full"
+                className={`bg-primary-500 h-2 w-2 rounded-full ${dashboardRefreshing && !isSyncing ? 'motion-safe:animate-pulse' : ''}`}
                 aria-hidden="true"
               />
               {t('common.refreshingDashboard')}
@@ -1857,6 +1857,7 @@ export function Dashboard() {
               <WorldMapCard
                 data={statistics.allCountries}
                 attackLocations={dashboardData.attackLocations}
+                pauseAnimation={isSyncing}
                 onCountrySelect={handleCountrySelect}
                 selectedCountry={filters.country}
                 simulationsEnabled={simulationsEnabled}

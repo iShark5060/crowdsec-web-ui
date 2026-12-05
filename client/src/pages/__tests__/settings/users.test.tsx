@@ -62,6 +62,8 @@ const users = [
     totpEnabled: false,
     passkeyCount: 0,
     createdAt: '2026-01-03T00:00:00.000Z',
+    lastLoginAt: '2026-01-05T08:30:00.000Z',
+    lastLoginMethod: 'oidc',
     current: false,
   },
 ];
@@ -74,7 +76,13 @@ function mockAdminConfig(canManage = true) {
     refresh_interval: 30000,
     current_interval_name: '30s',
     lapi_status: { isConnected: true, lastCheck: null, lastError: null, offline_since: null },
-    sync_status: { isSyncing: false, progress: 100, message: 'done', startedAt: null, completedAt: null },
+    sync_status: {
+      isSyncing: false,
+      progress: 100,
+      message: 'done',
+      startedAt: null,
+      completedAt: null,
+    },
     simulations_enabled: true,
     machine_features_enabled: false,
     origin_features_enabled: false,
@@ -97,14 +105,24 @@ function stubUsersFetch() {
       return Response.json(
         {
           status: 'ok',
-          user: { ...users[1], id: 4, username: body.username, role: body.role, totpEnabled: false, passkeyCount: 0 },
+          user: {
+            ...users[1],
+            id: 4,
+            username: body.username,
+            role: body.role,
+            totpEnabled: false,
+            passkeyCount: 0,
+          },
         },
         { status: 201 },
       );
     }
     if (url.endsWith('/api/auth/users/3') && method === 'DELETE') return Response.json({ status: 'ok' });
     if (url.endsWith('/api/auth/users/2') && method === 'PATCH') {
-      return Response.json({ status: 'ok', user: { ...users[1], ...JSON.parse(String(init?.body)) } });
+      return Response.json({
+        status: 'ok',
+        user: { ...users[1], ...JSON.parse(String(init?.body)) },
+      });
     }
     if (url.includes('/api/auth/settings'))
       return Response.json({ hasPassword: true, passkeysAvailable: false, authMethod: 'password' });
@@ -116,7 +134,10 @@ function stubUsersFetch() {
 
 describe('Settings users', () => {
   test('hides the Users tab from read-only users', async () => {
-    useAuthMock.mockReturnValue({ ...adminAuth, user: { userId: 2, username: 'viewer', role: 'read-only' } });
+    useAuthMock.mockReturnValue({
+      ...adminAuth,
+      user: { userId: 2, username: 'viewer', role: 'read-only' },
+    });
     mockAdminConfig(false);
     stubUsersFetch();
 
@@ -166,6 +187,12 @@ describe('Settings users', () => {
     expect(within(oidc).getByText('pages.settings.userSourceOidc')).toBeInTheDocument();
     expect(within(oidc).queryByRole('combobox')).not.toBeInTheDocument();
     expect(within(oidc).getByTestId('settings-user-role-sso-user')).toHaveTextContent('pages.settings.userRoleAdmin');
+    expect(within(oidc).getByTestId('settings-user-last-login-sso-user')).toHaveTextContent(
+      'pages.settings.userLastLogin',
+    );
+    expect(within(viewer).getByTestId('settings-user-last-login-viewer')).toHaveTextContent(
+      'pages.settings.userLastLoginNever',
+    );
     await user.click(within(oidc).getByRole('button', { name: 'pages.settings.userActionsFor' }));
     expect(within(viewer).queryByRole('menu')).not.toBeInTheDocument();
     menu = within(oidc).getByRole('menu');

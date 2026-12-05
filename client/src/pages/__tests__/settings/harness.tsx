@@ -230,7 +230,7 @@ beforeEach(() => {
     lastUpdated: null,
     setLastUpdated: vi.fn(),
     refreshSignal: 0,
-    syncStatus: null,
+    isSyncing: false,
   });
   vi.mocked(fetchConfig).mockResolvedValue({
     lookback_period: '1h',
@@ -239,7 +239,13 @@ beforeEach(() => {
     refresh_interval: 30000,
     current_interval_name: '30s',
     lapi_status: { isConnected: true, lastCheck: null, lastError: null, offline_since: null },
-    sync_status: { isSyncing: false, progress: 100, message: 'done', startedAt: null, completedAt: null },
+    sync_status: {
+      isSyncing: false,
+      progress: 100,
+      message: 'done',
+      startedAt: null,
+      completedAt: null,
+    },
     simulations_enabled: true,
     machine_features_enabled: false,
     origin_features_enabled: false,
