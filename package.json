@@ -47,7 +47,7 @@
     "better-sqlite3": "13.2.0",
     "hono": "4.13.23",
     "i18next": "^27.2.11",
-    "jose": "^6.2.19",
+    "jose": "^6.3.0",
     "local-reverse-geocoder": "0.17.0",
     "mqtt": "^5.17.0",
     "openid-client": "^6.9.1",
