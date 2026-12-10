@@ -191,10 +191,10 @@ importers:
     dependencies:
       '@hono/node-server':
         specifier: 2.1.11
-        version: 2.1.11(hono@5.0.0-rc.1)
+        version: 2.1.11(hono@5.0.0)
       '@simplewebauthn/server':
-        specifier: ^14.1.0
-        version: 14.1.0
+        specifier: ^14.2.0
+        version: 14.2.0
       '@types/sortablejs':
         specifier: ^1.15.9
         version: 1.15.9
@@ -202,14 +202,14 @@ importers:
         specifier: 13.2.0
         version: 13.2.0
       hono:
-        specifier: 5.0.0-rc.1
-        version: 5.0.0-rc.1
+        specifier: 5.0.0
+        version: 5.0.0
       i18next:
         specifier: ^27.2.11
         version: 27.2.11(@typescript/typescript6@6.0.2)
       jose:
-        specifier: ^6.3.0
-        version: 6.3.0
+        specifier: ^6.3.1
+        version: 6.3.1
       local-reverse-geocoder:
         specifier: 0.17.0
         version: 0.17.0
@@ -1264,8 +1264,8 @@ packages:
   '@scure/base@2.4.0':
     resolution: {integrity: sha512-thZ1TuJwFwBblOhgsjDKvvGirBxNp+wSvY/DR6tJBJOTDhdAAcHJ8Vbr2eFnqaxeca4+t0i9KBf+uHYGWwZORg==}
 
-  '@simplewebauthn/server@14.1.0':
-    resolution: {integrity: sha512-HPRRBR4Vzr45+RVvbmf6JuCfGdYYcSs4Pnnnp9YSY2IABa4JKnG+wxybczoB7rmdLCOMS/mbBa2ZL/Bcz58UlA==}
+  '@simplewebauthn/server@14.2.0':
+    resolution: {integrity: sha512-PxdSgEtVECr8UVuPMuH5h8dfbywrd8uw+daU/q8mx/Aoxr2dLmd/PIIuXmf9t4gKBKlDn6hX4DfsBTsVF03AjQ==}
     engines: {node: '>=22.0.0'}
 
   '@standard-schema/spec@1.1.0':
@@ -2126,8 +2126,8 @@ packages:
   help-me@5.0.0:
     resolution: {integrity: sha512-7xgomUX6ADmcYzFik0HzAxh/73YlKR9bmFzf51CZwR+b6YtzU2m0u49hQCqV6SvlqIqsaxovfwdvbnsw3b/zpg==}
 
-  hono@5.0.0-rc.1:
-    resolution: {integrity: sha512-vTcfU9yAggXh/+ZSi8zpYbzYDubCgFnSt8d5afCAlgkd38dyYb3CVtOh8YWhS65NkEqBseCsTj/P8mceJ+7KNA==}
+  hono@5.0.0:
+    resolution: {integrity: sha512-+EP4+PFiq78pifh+iQKBQFkavoP37i+ZAPaV1cVdU+fpBRe25Sp1M2pwZb01Ixt5d3GL5Hndtv9V9pGHgw7hxw==}
     engines: {node: '>=22.12.0'}
 
   html-encoding-sniffer@7.0.0:
@@ -2285,8 +2285,8 @@ packages:
     resolution: {integrity: sha512-AC/7JofJvZGrrneWNaEnJeOLUx+JlGt7tNa0wZiRPT4MY1wmfKjt2+6O2p2uz2+skll8OZZmJMNqeke7kKbNgQ==}
     hasBin: true
 
-  jose@6.3.0:
-    resolution: {integrity: sha512-LlJZRLi7aBKfJWPFaikQ28HrxWWDU6a0j6zW0L/N+4rpZ5zdTWuf6QlBwGlsJufZuh/rajqt1Hx4JIZ6LaSqFg==}
+  jose@6.3.1:
+    resolution: {integrity: sha512-mk93iX+xGxYGLrE4ClUZQ7ejfBIr6BO8ZZJ0/sFHlMAA1lJJRkVTN1eOOf+OWHvX6d0yEAixxyPOE7P6oZhOEg==}
 
   joycon@3.1.1:
     resolution: {integrity: sha512-34wB/Y7MW7bzjKRjUKTa46I2Z7eV62Rkhva+KkopW7Qvv/OSWBqvkSY7vusOPrNuZcUG3tApvdVgNB8POj3SPw==}
@@ -3394,9 +3394,9 @@ snapshots:
 
   '@hexagon/base64@1.1.28': {}
 
-  '@hono/node-server@2.1.11(hono@5.0.0-rc.1)':
+  '@hono/node-server@2.1.11(hono@5.0.0)':
     dependencies:
-      hono: 5.0.0-rc.1
+      hono: 5.0.0
 
   '@jridgewell/gen-mapping@0.3.13':
     dependencies:
@@ -3942,7 +3942,7 @@ snapshots:
 
   '@scure/base@2.4.0': {}
 
-  '@simplewebauthn/server@14.1.0':
+  '@simplewebauthn/server@14.2.0':
     dependencies:
       '@hexagon/base64': 1.1.28
       '@levischuck/tiny-cbor': 0.2.11
@@ -4789,7 +4789,7 @@ snapshots:
 
   help-me@5.0.0: {}
 
-  hono@5.0.0-rc.1: {}
+  hono@5.0.0: {}
 
   html-encoding-sniffer@7.0.0(@noble/hashes@2.4.0):
     dependencies:
@@ -4940,7 +4940,7 @@ snapshots:
 
   jiti@2.7.0: {}
 
-  jose@6.3.0: {}
+  jose@6.3.1: {}
 
   joycon@3.1.1: {}
 
@@ -5162,7 +5162,7 @@ snapshots:
 
   openid-client@6.9.1:
     dependencies:
-      jose: 6.3.0
+      jose: 6.3.1
       oauth4webapi: 3.8.9
 
   otplib@13.6.0:
