@@ -148,7 +148,7 @@ docker run -d \
 
 Current images use Node.js and do not have the former Bun/AVX-specific x64 limitation.
 
-For Kubernetes or hardened hosts that do not allow containers to start as root, use the [rootless image](#rootless-image) (`latest-rootless`).
+For Kubernetes or hardened hosts that do not allow containers to start as root, build the [rootless image](#rootless-image) with `docker build --target rootless`. Releases from this fork publish the regular image only.
 
 ### mTLS Compose Alternative
 
@@ -882,12 +882,14 @@ The image contains neither `curl` nor `wget`, so a custom `healthcheck:` in Comp
 
 ### Rootless Image
 
-The regular image starts as root, gives `/app/data` to the `node` user (`1000:1000`) and then drops privileges, so a new bind mount works without preparation. Each release is also published as a rootless image that starts as `1000:1000`, does not contain `gosu`, never changes file ownership, and needs no added capabilities. It meets the Kubernetes Pod Security Standards **restricted** profile.
+The image published by this fork (`latest` and the version tag) starts as root, gives `/app/data` to the `node` user (`1000:1000`), and then drops privileges, so a new bind mount works without preparation.
 
-| Image    | Tags                                                    |
-| -------- | ------------------------------------------------------- |
-| Regular  | `latest`, `<version>`, `dev`                            |
-| Rootless | `latest-rootless`, `<version>-rootless`, `dev-rootless` |
+The Dockerfile also has a `rootless` stage. It starts as `1000:1000`, does not contain `gosu`, never changes file ownership, and needs no added capabilities. It meets the Kubernetes Pod Security Standards **restricted** profile. The release workflow does not push that stage. Build it with `docker build --target rootless`.
+
+| Image    | How to get it                                    |
+| -------- | ------------------------------------------------ |
+| Regular  | Published as `latest` and `<version>`            |
+| Rootless | `docker build --target rootless` (not published) |
 
 Both run the same application, and the regular image's process runs as `node` as well. The difference is only who prepares the data directory: with the rootless image, a bind-mounted directory must be writable by `1000:1000` before the first start. Otherwise Docker creates it as root and the container exits with `/app/data is not writable`. Named volumes need no preparation.
 
@@ -913,7 +915,8 @@ spec:
       type: RuntimeDefault
   containers:
     - name: crowdsec-web-ui
-      image: ghcr.io/theduffman85/crowdsec-web-ui:latest-rootless
+      # docker build --target rootless -t crowdsec-web-ui:rootless .
+      image: crowdsec-web-ui:rootless
       securityContext:
         allowPrivilegeEscalation: false
         capabilities:
