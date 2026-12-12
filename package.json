@@ -45,7 +45,7 @@
     "@simplewebauthn/server": "^14.2.0",
     "@types/sortablejs": "^1.15.9",
     "better-sqlite3": "13.2.0",
-    "hono": "5.0.0",
+    "hono": "5.0.1",
     "i18next": "^27.2.11",
     "jose": "^6.3.1",
     "local-reverse-geocoder": "0.17.0",

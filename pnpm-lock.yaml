@@ -191,7 +191,7 @@ importers:
     dependencies:
       '@hono/node-server':
         specifier: 2.1.11
-        version: 2.1.11(hono@5.0.0)
+        version: 2.1.11(hono@5.0.1)
       '@simplewebauthn/server':
         specifier: ^14.2.0
         version: 14.2.0
@@ -202,8 +202,8 @@ importers:
         specifier: 13.2.0
         version: 13.2.0
       hono:
-        specifier: 5.0.0
-        version: 5.0.0
+        specifier: 5.0.1
+        version: 5.0.1
       i18next:
         specifier: ^27.2.11
         version: 27.2.11(@typescript/typescript6@6.0.2)
@@ -2126,8 +2126,8 @@ packages:
   help-me@5.0.0:
     resolution: {integrity: sha512-7xgomUX6ADmcYzFik0HzAxh/73YlKR9bmFzf51CZwR+b6YtzU2m0u49hQCqV6SvlqIqsaxovfwdvbnsw3b/zpg==}
 
-  hono@5.0.0:
-    resolution: {integrity: sha512-+EP4+PFiq78pifh+iQKBQFkavoP37i+ZAPaV1cVdU+fpBRe25Sp1M2pwZb01Ixt5d3GL5Hndtv9V9pGHgw7hxw==}
+  hono@5.0.1:
+    resolution: {integrity: sha512-siurwv4W+0FS3eK2HSrvq01HB3HPC4dQCKtjiKVArZfCFgZldKjAqjrSJwjGTFY3oDjOrholT29hcV/VzMiiWw==}
     engines: {node: '>=22.12.0'}
 
   html-encoding-sniffer@7.0.0:
@@ -3394,9 +3394,9 @@ snapshots:
 
   '@hexagon/base64@1.1.28': {}
 
-  '@hono/node-server@2.1.11(hono@5.0.0)':
+  '@hono/node-server@2.1.11(hono@5.0.1)':
     dependencies:
-      hono: 5.0.0
+      hono: 5.0.1
 
   '@jridgewell/gen-mapping@0.3.13':
     dependencies:
@@ -4789,7 +4789,7 @@ snapshots:
 
   help-me@5.0.0: {}
 
-  hono@5.0.0: {}
+  hono@5.0.1: {}
 
   html-encoding-sniffer@7.0.0(@noble/hashes@2.4.0):
     dependencies:
