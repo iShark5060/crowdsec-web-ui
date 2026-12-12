@@ -294,6 +294,64 @@ type RowWithRawData = {
 };
 export type AlertDataRow = NormalizedAlertRow;
 export type DecisionDataRow = NormalizedDecisionRow;
+/** Where the next page of a full export starts: the last row read. */
+export type ExportCursorRow = { created_at: string; internal_id: string | number };
+export type ExportBatchOptions = {
+  instanceIds: string[];
+  includeSimulated: boolean;
+  limit: number;
+  after?: ExportCursorRow | null;
+};
+type ExportTable = 'alerts' | 'decisions';
+
+/**
+ * Which rows of a full export a query reads, relative to the cursor (the last
+ * row of the previous page): `same-time` reads the rest of the cursor's
+ * timestamp, `older` everything before it.
+ */
+export type ExportBatchPart = 'first' | 'same-time' | 'older';
+
+/**
+ * One query of a page of a full export, newest first.
+ *
+ * A page after the cursor is read with up to two queries, `same-time` and then
+ * `older`, because each is an index range that starts right at the cursor:
+ * `created_at = ? AND id < ?` and `created_at < ?`. A single
+ * `(created_at, id) < (?, ?)` or `OR` predicate is not: on alerts, whose ID is
+ * only the implicit rowid of the created_at index, SQLite bounds such a scan by
+ * created_at alone and filters the ID afterwards, which rereads every exported
+ * row of the cursor's timestamp on each page. Rows written between pages are
+ * neither repeated nor skipped. Table columns are qualified because the
+ * selected `id` alias is the upstream ID.
+ */
+export function buildExportBatchQuery(
+  table: ExportTable,
+  columns: string,
+  options: ExportBatchOptions,
+  part: ExportBatchPart,
+): { sql: string; params: Array<string | number> } {
+  // The unary `+` keeps SQLite from reading through an instance index: with
+  // several instances it would then sort every remaining row for each page.
+  const conditions = [`+${table}.instance_id IN (${options.instanceIds.map(() => '?').join(',')})`];
+  const params: Array<string | number> = [...options.instanceIds];
+  if (!options.includeSimulated) conditions.push(`${table}.simulated = 0`);
+  if (part !== 'first') {
+    if (!options.after) throw new Error(`An export query for ${part} rows needs a cursor`);
+    if (part === 'same-time') {
+      conditions.push(`${table}.created_at = ?`, `${table}.id < ?`);
+      params.push(options.after.created_at, options.after.internal_id);
+    } else {
+      conditions.push(`${table}.created_at < ?`);
+      params.push(options.after.created_at);
+    }
+  }
+  params.push(options.limit);
+  return {
+    sql: `SELECT ${columns} FROM ${table} WHERE ${conditions.join(' AND ')} ORDER BY ${table}.created_at DESC, ${table}.id DESC LIMIT ?`,
+    params,
+  };
+}
+
 export type AlertDecisionSnapshotRow = {
   raw_data: string;
   metadata_hash: string | null;
@@ -408,6 +466,10 @@ export class CrowdsecDatabase {
   public readonly wasFresh: boolean;
   public readonly searchIndexAvailable: boolean;
   private searchIndexUpdatesDeferred = false;
+  // Whether the search index lost rows during the current deferral, either
+  // because it was cleared or because a write skipped it. When neither
+  // happened, ending the deferral needs no rebuild.
+  private deferredSearchIndexStale = false;
   private dashboardChangeTrackingDeferred = false;
   private decisionDuplicateFlagsDirty = true;
   private decisionDuplicateFlagsInitialized = false;
@@ -1133,6 +1195,7 @@ export class CrowdsecDatabase {
   }
 
   beginDeferredSearchIndexUpdates(dropSecondaryIndexes = true, clearSearchIndexes = true): void {
+    if (!this.searchIndexUpdatesDeferred) this.deferredSearchIndexStale = false;
     this.searchIndexUpdatesDeferred = true;
     if (dropSecondaryIndexes) {
       const deferDashboardChanges = this.db.transaction(() => {
@@ -1162,7 +1225,10 @@ export class CrowdsecDatabase {
       deferDashboardChanges();
       this.dashboardChangeTrackingDeferred = true;
     }
-    if (this.searchIndexAvailable && clearSearchIndexes) this.clearSearchIndexes();
+    if (this.searchIndexAvailable && clearSearchIndexes) {
+      this.clearSearchIndexes();
+      this.deferredSearchIndexStale = true;
+    }
     if (dropSecondaryIndexes) {
       for (const indexName of SYNC_SECONDARY_INDEX_NAMES) {
         this.db.exec(`DROP INDEX IF EXISTS ${indexName}`);
@@ -1176,13 +1242,19 @@ export class CrowdsecDatabase {
         this.rebuildScopedSearchIndexes(scope);
       } else {
         this.db.exec(CREATE_SYNC_SECONDARY_INDEXES_SQL);
-        if (this.searchIndexAvailable) {
+        // A deferral that neither cleared the index nor skipped a write left
+        // it complete. Rebuilding it anyway rewrites the whole index, which a
+        // repeated bootstrap retry would do on every attempt.
+        const indexStillComplete =
+          this.searchIndexUpdatesDeferred && !this.deferredSearchIndexStale;
+        if (this.searchIndexAvailable && !indexStillComplete) {
           this.clearSearchIndexes();
           backfillSearchIndexes(this.db);
         }
       }
     } finally {
       this.searchIndexUpdatesDeferred = false;
+      this.deferredSearchIndexStale = false;
       if (this.dashboardChangeTrackingDeferred) {
         const publishDashboardChanges = this.db.transaction(() => {
           this.db
@@ -1348,6 +1420,7 @@ export class CrowdsecDatabase {
       await backfillSearchIndexesCooperative(this.db, yieldControl, batchSize);
     } finally {
       this.searchIndexUpdatesDeferred = false;
+      this.deferredSearchIndexStale = false;
     }
   }
 
@@ -1723,14 +1796,15 @@ export class CrowdsecDatabase {
             .prepare('SELECT id FROM decisions WHERE stop_at < ? LIMIT ?')
             .all(threshold, limit) as IdRow[]
         ).map((row) => String(row.id));
-        if (!this.searchIndexUpdatesDeferred) this.deleteDecisionSearchIndexes(ids);
+        if (ids.length > 0 && !this.skipDeferredSearchIndexWrite())
+          this.deleteDecisionSearchIndexes(ids);
         return runChunkedIdMutation(this.db, 'DELETE FROM decisions WHERE id IN', ids);
       });
       return deleteBatch(cutoff);
     }
 
     const cleanup = this.db.transaction((threshold: string) => {
-      if (!this.searchIndexUpdatesDeferred && this.searchIndexAvailable) {
+      if (this.searchIndexAvailable && !this.skipDeferredSearchIndexWrite()) {
         this.db
           .prepare(`
           DELETE FROM decisions_fts
@@ -1936,6 +2010,15 @@ export class CrowdsecDatabase {
     if (internalId !== null) this.deleteCachedAlerts([internalId]);
   }
 
+  /** Internal IDs of one instance's cached decisions for exactly this value that have not expired yet. */
+  getActiveDecisionIdsByValue(instanceId: string, value: string, now: string): string[] {
+    return (
+      this.db
+        .prepare('SELECT id FROM decisions WHERE instance_id = ? AND value = ? AND stop_at > ?')
+        .all(instanceId, value, now) as IdRow[]
+    ).map((row) => String(row.id));
+  }
+
   deleteDecisionByInstanceId(instanceId: string, upstreamId: string | number): void {
     const internalId = this.getDecisionInternalId(instanceId, upstreamId);
     if (internalId !== null) this.deleteDecision(internalId);
@@ -1984,6 +2067,35 @@ export class CrowdsecDatabase {
       }
     }
     return result;
+  }
+
+  /** One page of the full alert export, newest first. See {@link buildExportBatchQuery}. */
+  getAlertExportBatch(options: ExportBatchOptions): Array<AlertDataRow & ExportCursorRow> {
+    return this.getExportBatch('alerts', ALERT_RECORD_COLUMNS, options) as Array<
+      AlertDataRow & ExportCursorRow
+    >;
+  }
+
+  /** One page of the full decision export, newest first. See {@link buildExportBatchQuery}. */
+  getDecisionExportBatch(options: ExportBatchOptions): Array<DecisionDataRow & ExportCursorRow> {
+    return this.getExportBatch('decisions', DECISION_RECORD_COLUMNS, options) as Array<
+      DecisionDataRow & ExportCursorRow
+    >;
+  }
+
+  private getExportBatch(
+    table: ExportTable,
+    columns: string,
+    options: ExportBatchOptions,
+  ): ExportCursorRow[] {
+    const read = (part: ExportBatchPart, limit: number): ExportCursorRow[] => {
+      const query = buildExportBatchQuery(table, columns, { ...options, limit }, part);
+      return this.db.prepare(query.sql).all(...query.params) as ExportCursorRow[];
+    };
+    if (!options.after) return read('first', options.limit);
+    const sameTime = read('same-time', options.limit);
+    if (sameTime.length >= options.limit) return sameTime;
+    return [...sameTime, ...read('older', options.limit - sameTime.length)];
   }
 
   deleteDecisionsByAlertIdExcept(
@@ -2147,6 +2259,25 @@ export class CrowdsecDatabase {
       WHERE alert_id = ? AND completed_at IS NULL
     `)
       .run(deletedAt, deleteAfter, deletedAt, String(alertId));
+  }
+
+  /**
+   * Records that a request expired a queued alert's decisions itself, so the
+   * queue only deletes the alert after `deleteAfter`. A row the queue already
+   * moved past that step keeps its own times.
+   */
+  markQueuedAlertDecisionsExpired(
+    alertId: string | number,
+    deletedAt: string,
+    deleteAfter: string,
+  ): void {
+    this.db
+      .prepare(`
+      UPDATE pending_alert_deletions
+      SET decisions_deleted_at = ?, delete_after = ?
+      WHERE alert_id = ? AND decisions_deleted_at IS NULL AND completed_at IS NULL
+    `)
+      .run(deletedAt, deleteAfter, String(alertId));
   }
 
   recordAlertDeletionFailure(alertId: string | number, attemptedAt: string, error: string): void {
@@ -3234,8 +3365,16 @@ export class CrowdsecDatabase {
     this.runSearchIndexStatement('DELETE FROM decision_fts_rows');
   }
 
+  // Returns true when search-index maintenance is deferred, and records that
+  // the index no longer matches the tables until it is rebuilt.
+  private skipDeferredSearchIndexWrite(): boolean {
+    if (!this.searchIndexUpdatesDeferred) return false;
+    this.deferredSearchIndexStale = true;
+    return true;
+  }
+
   private upsertAlertSearchIndex(id: string | number, searchText: string): void {
-    if (this.searchIndexUpdatesDeferred) return;
+    if (this.skipDeferredSearchIndexWrite()) return;
     if (
       !this.searchIndexAvailable ||
       !this.deleteAlertSearchIndexStatement ||
@@ -3253,7 +3392,7 @@ export class CrowdsecDatabase {
   }
 
   private upsertDecisionSearchIndex(id: string | number, searchText: string): void {
-    if (this.searchIndexUpdatesDeferred) return;
+    if (this.skipDeferredSearchIndexWrite()) return;
     if (
       !this.searchIndexAvailable ||
       !this.deleteDecisionSearchIndexStatement ||
@@ -3276,7 +3415,7 @@ export class CrowdsecDatabase {
   }
 
   private deleteAlertSearchIndex(id: string | number): void {
-    if (this.searchIndexUpdatesDeferred) return;
+    if (this.skipDeferredSearchIndexWrite()) return;
     if (!this.searchIndexAvailable || !this.deleteAlertSearchIndexStatement) return;
     try {
       this.deleteAlertSearchIndexStatement.run(String(id));
@@ -3286,8 +3425,8 @@ export class CrowdsecDatabase {
   }
 
   private deleteAlertSearchIndexes(ids: string[]): void {
-    if (this.searchIndexUpdatesDeferred) return;
     if (!this.searchIndexAvailable || ids.length === 0) return;
+    if (this.skipDeferredSearchIndexWrite()) return;
     runChunkedIdMutation(this.db, 'DELETE FROM alerts_fts WHERE rowid IN', ids);
   }
 
@@ -3329,8 +3468,8 @@ export class CrowdsecDatabase {
   }
 
   private deleteDecisionSearchIndexesByAlertIds(alertIds: string[]): void {
-    if (this.searchIndexUpdatesDeferred) return;
     if (!this.searchIndexAvailable || alertIds.length === 0) return;
+    if (this.skipDeferredSearchIndexWrite()) return;
     const decisionIds: string[] = [];
     const chunkSize = 900;
     for (let offset = 0; offset < alertIds.length; offset += chunkSize) {

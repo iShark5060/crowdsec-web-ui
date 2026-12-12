@@ -11,7 +11,7 @@ Contributor setup, build metadata, verification, and implementation notes for Cr
 | Tool     | Version                                 |
 | -------- | --------------------------------------- |
 | Node.js  | 26                                      |
-| pnpm     | `12.26.0`                               |
+| pnpm     | `12.28.0`                               |
 | CrowdSec | A reachable LAPI for normal development |
 
 ### Install dependencies
@@ -21,6 +21,7 @@ Install the project dependencies and GeoNames snapshot.
 ```bash
 pnpm install
 pnpm run geocoder:data
+pnpm run geoip:data
 ```
 
 ### GeoNames data
@@ -28,7 +29,15 @@ pnpm run geocoder:data
 - `geocoder:data` downloads the `cities5000` and admin-1 extracts used for location labels.
 - Delete `geonames/` and rerun the command to refresh the local snapshot.
 - Packaged images contain a build-time snapshot and never download it at runtime.
-- GeoNames data is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+- GeoNames data is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/); the world map always credits GeoNames.
+
+### IP geolocation data
+
+- `geoip:data` downloads the monthly DB-IP Lite City and ASN databases into `ipgeo/`, falling back to the previous month early in a month.
+- Rerun the command to refresh them. Packaged images bundle the databases of their build month.
+- Sync fills only fields CrowdSec left empty and records each filled field in `geo_source`, for example `{ latitude: 'ip-database' }` or `{ cn: 'instance' }`. Copying enrichment between alerts of the same IP only uses fields CrowdSec supplied.
+- CrowdSec data always takes precedence: decisions of an alert with a CrowdSec country or coordinates are not looked up, database coordinates are dropped when they lie in another country than CrowdSec named, and allowlist map entries use CrowdSec's location of the same address from cached alerts first. Server tests use a disabled geolocator, so local downloads never change their results.
+- DB-IP Lite data is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) and must be credited where it is shown; the world map links to DB-IP while these databases are in use.
 
 ## Local Configuration
 
@@ -210,7 +219,8 @@ CrowdSec Web UI keeps normalized alert and decision history in SQLite.
 - The moving current window shares the normal delta request when due, avoiding a duplicate LAPI call.
 - Normal and idle refresh intervals trigger each target cadence.
 - Timed-out history requests retry with smaller windows down to `crowdsec.sync.alertSyncMinChunk`.
-- Failed bootstrap work retries in the background using `crowdsec.sync.bootstrapRetryDelay`; partially imported caches remain available and are marked partial.
+- Failed bootstrap work retries in the background, starting after `crowdsec.sync.bootstrapRetryDelay` and doubling the delay after each failed attempt up to 15 minutes (with up to 20% jitter); a complete bootstrap resets the backoff. Partially imported caches remain available and are marked partial. With several instances, a retry re-synchronizes only the instances whose history is incomplete; the others stay current through their regular refresh.
+- Ending a deferred search-index import rebuilds the full-text index only if the deferral cleared it or a write skipped it, so a retry that imports nothing does not rewrite the index.
 
 ### Refresh recovery
 

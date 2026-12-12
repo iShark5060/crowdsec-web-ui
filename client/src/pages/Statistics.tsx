@@ -1,6 +1,7 @@
 import type { LucideIcon } from 'lucide-react';
 import {
   AlertCircle,
+  BotOff,
   Clock3,
   Crosshair,
   Database,
@@ -37,9 +38,11 @@ import { MANUAL_DECISION_LOOKUP_MAX } from '../../../shared/contracts';
 import { formatCustomDate } from '../../../shared/date-format';
 import type { SearchDateRange } from '../../../shared/search';
 import {
+  BOT_DETECTION_SCENARIOS,
   addStatisticsDays,
   statisticsDay,
   statisticsDayStart,
+  type StatisticsBotDetection,
   type StatisticsRanking,
   type StatisticsResponse,
   type StatisticsScenario,
@@ -60,7 +63,7 @@ import {
   type Finding,
 } from '../components/StatisticsFindings';
 import { Badge } from '../components/ui/Badge';
-import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/Card';
+import { Card, CardContent, CardSectionHeader } from '../components/ui/Card';
 import { ClickableTableRow } from '../components/ui/ClickableTableRow';
 import { ResetColumnWidthsButton, ResizableTable } from '../components/ui/ResizableTable';
 import { fetchConfig, lookupManualDecisions } from '../lib/api';
@@ -217,6 +220,17 @@ const FINDINGS = {
 } as const;
 // AppSec (WAF) rules block the request itself; remediations only follow from scenarios
 // such as appsec-native or appsec-vpatch, which count the rules an IP triggered.
+// Bot detection works the same way: appsec-bot-challenge-too-many-* ban repeat offenders.
+// Those alerts carry no decision: a rejected submission stays blocked in-band, and a
+// flagged one only records the suspicion. The shared in-band helper still classifies
+// WAF rule titles; these two names are added because they are not rule titles.
+const { rejected: REJECTED_CHALLENGE_SCENARIO, flagged: FLAGGED_CHALLENGE_SCENARIO } =
+  BOT_DETECTION_SCENARIOS;
+/** Scenarios that never remediate by design, so other scenarios must remediate their IPs. */
+const isRemediatedElsewhere = (label: string) =>
+  isInBandScenario(label) ||
+  label === REJECTED_CHALLENGE_SCENARIO ||
+  label === FLAGGED_CHALLENGE_SCENARIO;
 const PROFILE_DOCS = 'https://docs.crowdsec.net/docs/local_api/profiles/format';
 
 // Shared with the Settings page so form controls look the same everywhere.
@@ -237,37 +251,6 @@ const toneClasses: Record<Tone, string> = {
   alert: 'bg-red-50 text-red-600 dark:bg-red-900/20 dark:text-red-400',
   decision: 'bg-blue-50 text-blue-600 dark:bg-blue-900/20 dark:text-blue-400',
 };
-
-function SectionHeader({
-  icon: Icon,
-  title,
-  description,
-  actions,
-}: {
-  icon: LucideIcon;
-  title: string;
-  description?: ReactNode;
-  actions?: ReactNode;
-}) {
-  return (
-    // Actions line up with the description below the title.
-    <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-      <div className="min-w-0">
-        <CardTitle className="flex items-center gap-2">
-          <Icon
-            className="text-primary-600 dark:text-primary-400 h-5 w-5 shrink-0"
-            aria-hidden="true"
-          />
-          {title}
-        </CardTitle>
-        {description && (
-          <p className="mt-1 text-sm leading-6 text-gray-500 dark:text-gray-400">{description}</p>
-        )}
-      </div>
-      {actions && <div className="shrink-0">{actions}</div>}
-    </CardHeader>
-  );
-}
 
 /** Change against the preceding period; `better` says which direction is an improvement. */
 interface TileDelta {
@@ -340,6 +323,53 @@ function SummaryTile({
         </div>
       </CardContent>
     </Card>
+  );
+}
+
+/** One bot-detection figure; with `onSelect` it filters the page to its scenario. */
+function BotDetectionStat({
+  title,
+  value,
+  hint,
+  delta,
+  deltaLabel,
+  selected,
+  onSelect,
+}: {
+  title: string;
+  value: number;
+  hint: string;
+  delta: TileDelta | null;
+  deltaLabel: string;
+  selected?: boolean;
+  onSelect?: () => void;
+}) {
+  const content = (
+    <>
+      <p className="text-sm font-medium text-gray-500 dark:text-gray-400">{title}</p>
+      <p className="mt-1 text-2xl font-bold text-gray-900 tabular-nums dark:text-white">
+        {formatNumber(value)}
+      </p>
+      <p className="mt-0.5 truncate text-xs text-gray-500 dark:text-gray-400">{hint}</p>
+      {delta && <DeltaLabel delta={delta} label={deltaLabel} />}
+    </>
+  );
+  const frame = 'block w-full rounded-lg border p-4 text-left';
+  if (!onSelect)
+    return <div className={`${frame} border-gray-100 dark:border-gray-700/70`}>{content}</div>;
+  return (
+    <button
+      type="button"
+      onClick={onSelect}
+      aria-pressed={selected}
+      className={`${frame} focus-visible:outline-primary-500 cursor-pointer transition-colors focus-visible:outline-2 ${
+        selected
+          ? 'border-primary-200 bg-primary-50 dark:border-primary-800 dark:bg-primary-900/40'
+          : 'border-gray-100 hover:bg-gray-50 dark:border-gray-700/70 dark:hover:bg-gray-700/50'
+      }`}
+    >
+      {content}
+    </button>
   );
 }
 
@@ -837,16 +867,16 @@ export function Statistics() {
     const reset = resetWidths(table);
     return (
       <Card className="flex flex-col overflow-clip">
-        <SectionHeader
+        <CardSectionHeader
           icon={attackers ? Crosshair : Server}
           title={title}
           description={rangeLabel}
           actions={
             (reset || banAll) && (
-              <div className="flex flex-wrap items-center justify-end gap-2">
+              <>
                 {reset}
                 {banAll}
-              </div>
+              </>
             )
           }
         />
@@ -1175,7 +1205,7 @@ export function Statistics() {
     unremediated
       .filter(
         (row) =>
-          !isInBandScenario(row.label) &&
+          !isRemediatedElsewhere(row.label) &&
           row.count >= FINDINGS.unremediatedScenarioAlerts &&
           // Another scenario may already have banned these IPs even if this one issued no decision.
           row.remediatedIPsAnyScenario === 0,
@@ -1245,10 +1275,12 @@ export function Statistics() {
         );
     }
     // The rule's IPs are only a gap when no other scenario remediated them either.
+    // Rejected challenge submissions get their own finding from the bot-detection summary below.
     unremediated
       .filter(
         (row) =>
           isInBandScenario(row.label) &&
+          row.label !== REJECTED_CHALLENGE_SCENARIO &&
           row.count >= FINDINGS.inBandAlerts &&
           row.remediatedIPsAnyScenario < row.uniqueIPs,
       )
@@ -1280,6 +1312,49 @@ export function Statistics() {
           },
         }),
       );
+    // Rejected challenge submissions block in-band; their IPs are a gap only while no scenario
+    // remediated them, and a warning when the too-many scenarios banned nobody at all.
+    // Filters on an alert's IP, machine, scenario, country, network or target also drop bans of the
+    // too-many scenarios raised elsewhere, so a count of zero proves nothing under them.
+    const rejected = data.botDetection?.rejected;
+    if (
+      data.botDetection &&
+      rejected &&
+      rejected.alerts >= FINDINGS.inBandAlerts &&
+      rejected.remediatedIPsAnyScenario < rejected.uniqueIPs
+    ) {
+      const { ip, machine, scenario, country, network, target } = data.filters;
+      const noBans =
+        !(ip || machine || scenario || country || network || target) &&
+        data.botDetection.bans.remediations === 0;
+      findings.push({
+        key: 'bot-detection-rejected',
+        severity: noBans ? 'warning' : 'info',
+        text: t(
+          noBans
+            ? 'pages.statistics.findingBotBansMissing'
+            : rejected.remediatedIPsAnyScenario > 0
+              ? 'pages.statistics.findingBotRejected'
+              : 'pages.statistics.findingBotRejectedNone',
+          {
+            count: formatNumber(rejected.alerts),
+            ips: formatNumber(rejected.uniqueIPs),
+            remediated: formatNumber(rejected.remediatedIPsAnyScenario),
+          },
+        ),
+        help: { text: t('pages.statistics.findingRejectedChallengeHelp') },
+        action: {
+          label: t('pages.statistics.showScenario'),
+          onSelect: () => update({ scenario: REJECTED_CHALLENGE_SCENARIO }),
+        },
+        detail: {
+          kind: 'ips',
+          scenario: REJECTED_CHALLENGE_SCENARIO,
+          detected: true,
+          decision: scenarioDraft(REJECTED_CHALLENGE_SCENARIO),
+        },
+      });
+    }
     if (compare) {
       attackScenarios
         .filter((row) => row.previous === 0)
@@ -1376,7 +1451,7 @@ export function Statistics() {
     const cell = 'px-4 py-3 align-top first:pl-6 last:pr-6';
     return (
       <Card className="flex flex-col overflow-clip">
-        <SectionHeader
+        <CardSectionHeader
           icon={ShieldAlert}
           title={t('pages.dashboard.topScenarios')}
           description={t('pages.statistics.scenariosHelp')}
@@ -1394,7 +1469,7 @@ export function Statistics() {
             {rows.map((row) => {
               const share = remediationCoverage(row.remediatedIPs, row.uniqueIPs);
               // AppSec rules remediate nothing themselves; show how many of their IPs another scenario did.
-              const inBand = isInBandScenario(row.label);
+              const inBand = isRemediatedElsewhere(row.label);
               const anyShare =
                 inBand && row.remediatedIPsAnyScenario > row.remediatedIPs
                   ? remediationCoverage(row.remediatedIPsAnyScenario, row.uniqueIPs)
@@ -1462,6 +1537,55 @@ export function Statistics() {
             })}
           </ResizableTable>
         )}
+      </Card>
+    );
+  };
+
+  const botDetectionCard = (bot: StatisticsBotDetection) => {
+    const submissionHint = (row: StatisticsBotDetection['rejected']) =>
+      t('pages.statistics.botSubmissionIPs', {
+        ips: formatNumber(row.uniqueIPs),
+        percent: remediationCoverage(row.remediatedIPsAnyScenario, row.uniqueIPs) ?? 0,
+      });
+    const previous = (value: number | null) => value ?? undefined;
+    return (
+      <Card>
+        <CardSectionHeader
+          icon={BotOff}
+          title={t('pages.statistics.botDetection')}
+          description={t('pages.statistics.botDetectionHelp')}
+        />
+        <CardContent>
+          <div className="grid gap-3 sm:grid-cols-3">
+            <BotDetectionStat
+              title={t('pages.statistics.botRejected')}
+              value={bot.rejected.alerts}
+              hint={submissionHint(bot.rejected)}
+              delta={delta(bot.rejected.alerts, previous(bot.rejected.previous), 'neutral')}
+              deltaLabel={t('pages.statistics.vsPrevious')}
+              selected={scenario === REJECTED_CHALLENGE_SCENARIO}
+              onSelect={() => toggleFilters({ scenario: REJECTED_CHALLENGE_SCENARIO })}
+            />
+            <BotDetectionStat
+              title={t('pages.statistics.botFlagged')}
+              value={bot.flagged.alerts}
+              hint={submissionHint(bot.flagged)}
+              delta={delta(bot.flagged.alerts, previous(bot.flagged.previous), 'neutral')}
+              deltaLabel={t('pages.statistics.vsPrevious')}
+              selected={scenario === FLAGGED_CHALLENGE_SCENARIO}
+              onSelect={() => toggleFilters({ scenario: FLAGGED_CHALLENGE_SCENARIO })}
+            />
+            <BotDetectionStat
+              title={t('pages.statistics.botBans')}
+              value={bot.bans.remediations}
+              hint={t('pages.statistics.botBannedIPs', {
+                ips: formatNumber(bot.bans.remediatedIPs),
+              })}
+              delta={delta(bot.bans.remediations, previous(bot.bans.previous), 'neutral')}
+              deltaLabel={t('pages.statistics.vsPrevious')}
+            />
+          </div>
+        </CardContent>
       </Card>
     );
   };
@@ -1787,7 +1911,7 @@ export function Statistics() {
           </div>
 
           <Card>
-            <SectionHeader
+            <CardSectionHeader
               icon={TrendingUp}
               title={t('components.dashboardCharts.activityHistory')}
               description={t('pages.statistics.activityHistoryHelp')}
@@ -1861,6 +1985,7 @@ export function Statistics() {
 
           {rankings('attackers')}
           {scenarioTable(data.scenarios)}
+          {data.botDetection && botDetectionCard(data.botDetection)}
           {hasMultipleMachines && rankings('machines')}
 
           <div className="space-y-6">
@@ -1889,18 +2014,11 @@ export function Statistics() {
             </div>
             {hasMultipleMachines && (
               <Card>
-                <CardHeader>
-                  <CardTitle className="flex items-center gap-2 text-lg">
-                    <TrendingUp
-                      className="text-primary-600 dark:text-primary-400 h-5 w-5"
-                      aria-hidden="true"
-                    />
-                    {t('pages.statistics.machineChanges')}
-                  </CardTitle>
-                  <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-                    {t('pages.statistics.machineChangesHelp')}
-                  </p>
-                </CardHeader>
+                <CardSectionHeader
+                  icon={TrendingUp}
+                  title={t('pages.statistics.machineChanges')}
+                  description={t('pages.statistics.machineChangesHelp')}
+                />
                 <CardContent>
                   {data.coverage.comparisonPartial ? (
                     <EmptyState>{t('pages.statistics.comparisonPartial')}</EmptyState>

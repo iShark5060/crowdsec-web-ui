@@ -10,6 +10,8 @@ interface CollapsibleProps {
   defaultOpen?: boolean;
   className?: string;
   triggerClassName?: string;
+  /** Builds the content only once it is first opened, and keeps it afterwards for the closing animation. */
+  mountOnOpen?: boolean;
 }
 
 export function Collapsible({
@@ -18,14 +20,19 @@ export function Collapsible({
   defaultOpen = false,
   className,
   triggerClassName,
+  mountOnOpen = false,
 }: CollapsibleProps) {
   const [isOpen, setIsOpen] = useState(defaultOpen);
+  const [hasOpened, setHasOpened] = useState(defaultOpen);
 
   return (
     <div className={cn('', className)}>
       <button
         type="button"
-        onClick={() => setIsOpen(!isOpen)}
+        onClick={() => {
+          setIsOpen(!isOpen);
+          setHasOpened(true);
+        }}
         aria-expanded={isOpen}
         className={cn('flex w-full items-center gap-1 text-left cursor-pointer', triggerClassName)}
       >
@@ -44,7 +51,7 @@ export function Collapsible({
           isOpen ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]',
         )}
       >
-        <div className="overflow-hidden">{children}</div>
+        <div className="overflow-hidden">{(!mountOnOpen || hasOpened) && children}</div>
       </div>
     </div>
   );

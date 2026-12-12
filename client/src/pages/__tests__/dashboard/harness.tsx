@@ -1,15 +1,22 @@
 import { afterEach, beforeEach, vi } from 'vitest';
 
-const { chartSpy, mapSpy, fetchConfigMock, fetchDashboardStatsMock, fetchFacetMock, setLastUpdatedMock } = vi.hoisted(
-  () => ({
-    chartSpy: vi.fn(),
-    mapSpy: vi.fn(),
-    fetchConfigMock: vi.fn(),
-    fetchDashboardStatsMock: vi.fn(),
-    fetchFacetMock: vi.fn(),
-    setLastUpdatedMock: vi.fn(),
-  }),
-);
+const {
+  chartSpy,
+  mapSpy,
+  fetchConfigMock,
+  fetchDashboardStatsMock,
+  fetchDashboardMapLayersMock,
+  fetchFacetMock,
+  setLastUpdatedMock,
+} = vi.hoisted(() => ({
+  fetchDashboardMapLayersMock: vi.fn(),
+  chartSpy: vi.fn(),
+  mapSpy: vi.fn(),
+  fetchConfigMock: vi.fn(),
+  fetchDashboardStatsMock: vi.fn(),
+  fetchFacetMock: vi.fn(),
+  setLastUpdatedMock: vi.fn(),
+}));
 let refreshSignalMock = 0;
 
 vi.mock('../../../contexts/useRefresh', () => ({
@@ -36,6 +43,7 @@ vi.mock('../../../components/WorldMapCard', () => ({
 vi.mock('../../../lib/api', () => ({
   fetchConfig: fetchConfigMock,
   fetchDashboardStats: fetchDashboardStatsMock,
+  fetchDashboardMapLayers: fetchDashboardMapLayersMock,
   fetchFacet: fetchFacetMock,
 }));
 
@@ -118,6 +126,7 @@ beforeEach(() => {
   chartSpy.mockClear();
   mapSpy.mockClear();
   fetchDashboardStatsMock.mockClear();
+  fetchDashboardMapLayersMock.mockReset();
   fetchFacetMock.mockReset();
   fetchFacetMock.mockImplementation(async (_page: string, field: string) => ({
     field,
@@ -149,6 +158,12 @@ beforeEach(() => {
   fetchDashboardStatsMock.mockImplementation(async (filters?: Record<string, string>) =>
     buildDashboardStatsResponse(filters),
   );
+  fetchDashboardMapLayersMock.mockResolvedValue({
+    instances: [],
+    allowlists: [],
+    unlocatedAllowlistEntries: 0,
+    ipGeolocation: { available: false },
+  });
 });
 
 afterEach(() => {
@@ -177,6 +192,7 @@ export {
   mapSpy,
   fetchConfigMock,
   fetchDashboardStatsMock,
+  fetchDashboardMapLayersMock,
   fetchFacetMock,
   setLastUpdatedMock,
   refreshSignalMock,

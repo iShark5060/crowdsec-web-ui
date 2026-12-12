@@ -1,6 +1,7 @@
 import i18next from 'i18next';
 import {
   Copy,
+  Download,
   KeyRound,
   LockKeyhole,
   Palette,
@@ -36,10 +37,11 @@ import {
 import { AppLogo } from '../components/AppLogo';
 import { BrandingColorsSettings } from '../components/BrandingColorsSettings';
 import { DangerZoneSettings } from '../components/DangerZoneSettings';
+import { ExportSettings } from '../components/ExportSettings';
 import { OidcLinkSettings } from '../components/OidcLinkSettings';
 import { StatisticsSettings } from '../components/StatisticsSettings';
 import { Badge } from '../components/ui/Badge';
-import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/Card';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/Card';
 import { Modal } from '../components/ui/Modal';
 import { Switch } from '../components/ui/Switch';
 import { TabPanel, Tabs, type TabItem } from '../components/ui/Tabs';
@@ -156,7 +158,14 @@ const OIDC_SETTINGS = [
 
 type OidcSetting = (typeof OIDC_SETTINGS)[number];
 
-const SETTINGS_TABS = ['account', 'general', 'authentication', 'users', 'branding'] as const;
+const SETTINGS_TABS = [
+  'account',
+  'general',
+  'authentication',
+  'users',
+  'branding',
+  'export',
+] as const;
 type SettingsTab = (typeof SETTINGS_TABS)[number];
 const SETTINGS_TAB_PARAM = 'tab';
 
@@ -475,6 +484,7 @@ export function Settings() {
       icon: Palette,
       visible: canManageSettings,
     },
+    { id: 'export', label: t('pages.settings.export'), icon: Download, visible: canManageSettings },
   ];
   const settingsTabs: TabItem<SettingsTab>[] = allSettingsTabs
     .filter((tab) => tab.visible)
@@ -1124,9 +1134,7 @@ export function Settings() {
           <Card>
             <CardHeader>
               <CardTitle>{t('pages.settings.preferences')}</CardTitle>
-              <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-                {t('pages.settings.preferencesDescription')}
-              </p>
+              <CardDescription>{t('pages.settings.preferencesDescription')}</CardDescription>
             </CardHeader>
             <CardContent>
               <div className="grid gap-6 xl:grid-cols-2">
@@ -1270,9 +1278,9 @@ export function Settings() {
             <Card>
               <CardHeader>
                 <CardTitle>{t('pages.settings.signInAndSecurity')}</CardTitle>
-                <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                <CardDescription>
                   {t('pages.settings.signInAndSecurityDescription')}
-                </p>
+                </CardDescription>
               </CardHeader>
               <CardContent className="space-y-8">
                 <div className="space-y-4">
@@ -1457,9 +1465,7 @@ export function Settings() {
           <Card>
             <CardHeader>
               <CardTitle>{t('pages.settings.general')}</CardTitle>
-              <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-                {t('pages.settings.generalSettingsDescription')}
-              </p>
+              <CardDescription>{t('pages.settings.generalSettingsDescription')}</CardDescription>
             </CardHeader>
             <CardContent>
               <div className="grid gap-6 xl:grid-cols-2">
@@ -1628,9 +1634,9 @@ export function Settings() {
             <Card>
               <CardHeader>
                 <CardTitle>{t('pages.settings.authentication')}</CardTitle>
-                <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                <CardDescription>
                   {t('pages.settings.authenticationSettingsDescription')}
-                </p>
+                </CardDescription>
               </CardHeader>
               <CardContent className="space-y-8">
                 <div className="space-y-4">
@@ -2017,9 +2023,7 @@ export function Settings() {
           <Card>
             <CardHeader>
               <CardTitle>{t('pages.settings.branding')}</CardTitle>
-              <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-                {t('pages.settings.brandingDescription')}
-              </p>
+              <CardDescription>{t('pages.settings.brandingDescription')}</CardDescription>
             </CardHeader>
             <CardContent>
               <div className="grid gap-6 xl:grid-cols-2">
@@ -2068,6 +2072,12 @@ export function Settings() {
               </div>
             </CardContent>
           </Card>
+        </TabPanel>
+      )}
+
+      {activeTab === 'export' && config && (
+        <TabPanel idPrefix="settings" id="export">
+          <ExportSettings lookbackPeriod={config.lookback_period} showToast={showToast} />
         </TabPanel>
       )}
 

@@ -41,6 +41,7 @@ export const DEFAULT_SQLITE_JOURNAL_SIZE_LIMIT_BYTES = 128 * 1024 * 1024;
 // remain environment variables and are never treated as application settings.
 const RETAINED_METADATA_ENV = [
   'DOCKER_IMAGE_REF',
+  'IMAGE_VARIANT',
   'VITE_VERSION',
   'VITE_BRANCH',
   'VITE_COMMIT_HASH',
@@ -340,6 +341,7 @@ export function parseApplicationConfig(
       'dataDir',
       'cacheDir',
       'geonamesDir',
+      'ipGeoDir',
       'walEnabled',
       'incrementalVacuumEnabled',
       'journalSizeLimit',
@@ -351,6 +353,8 @@ export function parseApplicationConfig(
   setString(env, storage, 'dataDir', 'DB_DIR', 'storage');
   setString(env, storage, 'cacheDir', 'DB_CACHE_DIR', 'storage');
   setString(env, storage, 'geonamesDir', 'GEONAMES_DUMP_DIR', 'storage');
+  // An empty value turns IP geolocation off.
+  setString(env, storage, 'ipGeoDir', 'IPGEO_DIR', 'storage', true);
   setDuration(env, storage, 'queryTimeout', 'DB_QUERY_TIMEOUT', 'storage', false);
   setDuration(
     env,
@@ -712,6 +716,7 @@ export const CONFIG_KEY_ORDER = new Map<string, readonly string[]>([
       'dataDir',
       'cacheDir',
       'geonamesDir',
+      'ipGeoDir',
       'walEnabled',
       'incrementalVacuumEnabled',
       'journalSizeLimit',
@@ -794,7 +799,8 @@ export const CONFIG_KEY_ORDER = new Map<string, readonly string[]>([
       'reconcileDecisionsBeyondLookback',
     ],
   ],
-  ['instances[]', ['id', 'name', 'icon', 'lapi', 'metrics', 'manualDecisions', 'sync']],
+  ['instances[]', ['id', 'name', 'icon', 'location', 'lapi', 'metrics', 'manualDecisions', 'sync']],
+  ['instances[].location', ['latitude', 'longitude']],
   ['instances[].lapi', ['url', 'auth', 'tls']],
   ['instances[].lapi.auth', ['type', 'username', 'password', 'certFile', 'keyFile']],
   ['instances[].lapi.tls', ['caFile']],
@@ -1021,6 +1027,7 @@ export function generateApplicationConfig(
       dataDir: config.dbDir,
       cacheDir: config.dbCacheDir ?? config.dbDir,
       geonamesDir: config.geonamesDumpDir,
+      ipGeoDir: config.ipGeoDir ?? '',
       walEnabled: config.sqliteWalEnabled,
       incrementalVacuumEnabled: config.sqliteIncrementalVacuumEnabled,
       journalSizeLimit: formatByteSize(config.sqliteJournalSizeLimitBytes),
@@ -1169,6 +1176,7 @@ const CONFIG_VALUE_ENV = [
   ['CONFIG_STORAGE_DATA_DIR', ['storage', 'dataDir']],
   ['CONFIG_STORAGE_CACHE_DIR', ['storage', 'cacheDir']],
   ['CONFIG_STORAGE_GEONAMES_DIR', ['storage', 'geonamesDir']],
+  ['CONFIG_STORAGE_IP_GEO_DIR', ['storage', 'ipGeoDir']],
   ['CONFIG_STORAGE_WAL_ENABLED', ['storage', 'walEnabled']],
   ['CONFIG_STORAGE_INCREMENTAL_VACUUM_ENABLED', ['storage', 'incrementalVacuumEnabled']],
   ['CONFIG_STORAGE_JOURNAL_SIZE_LIMIT', ['storage', 'journalSizeLimit']],
@@ -1288,6 +1296,9 @@ const CONFIG_INSTANCE_VALUE_SUFFIX = new Map<string, readonly string[]>([
   ['ID', ['id']],
   ['NAME', ['name']],
   ['ICON', ['icon']],
+  ['LOCATION', ['location']],
+  ['LOCATION_LATITUDE', ['location', 'latitude']],
+  ['LOCATION_LONGITUDE', ['location', 'longitude']],
   ['LAPI', ['lapi']],
   ['LAPI_URL', ['lapi', 'url']],
   ['LAPI_AUTH', ['lapi', 'auth']],
@@ -1906,6 +1917,7 @@ function initialRequiredInstancePaths(document: UnknownRecord): ConfigPath[] {
     if (instance.id !== String(instanceIndex)) paths.push([...instancePath, 'id']);
     if (instance.name !== `Instance ${instanceIndex}`) paths.push([...instancePath, 'name']);
     if (instance.icon !== undefined) paths.push([...instancePath, 'icon']);
+    if (instance.location !== undefined) paths.push([...instancePath, 'location']);
 
     const lapi = record(instance.lapi, `instances[${instanceIndex}].lapi`);
     paths.push([...instancePath, 'lapi', 'url']);
@@ -2032,6 +2044,7 @@ function initialConfigReference(document: UnknownRecord): UnknownRecord {
       id: String(instanceIndex),
       name: `Instance ${instanceIndex}`,
       icon: '🛡️',
+      location: { latitude: 52.52, longitude: 13.405 },
       ...instance,
       lapi: {
         url: 'http://crowdsec:8080',

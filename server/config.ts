@@ -160,6 +160,7 @@ export interface RuntimeConfig {
   fullResyncOnStartup: boolean;
   reconcileDecisionsBeyondLookback: boolean;
   dockerImageRef: string;
+  imageVariant: string;
   version: string;
   branch: string;
   commitHash: string;
@@ -170,6 +171,8 @@ export interface RuntimeConfig {
   dbDir: string;
   dbCacheDir?: string;
   geonamesDumpDir: string;
+  /** Directory of the IP geolocation MMDB databases; null when IP geolocation is off. */
+  ipGeoDir: string | null;
   sqliteWalEnabled: boolean;
   sqliteIncrementalVacuumEnabled: boolean;
   sqliteJournalSizeLimitBytes: number;
@@ -601,6 +604,7 @@ function createRuntimeConfigFromEnvironment(env: NodeJS.ProcessEnv): RuntimeConf
       false,
     ),
     dockerImageRef: (env.DOCKER_IMAGE_REF || 'theduffman85/crowdsec-web-ui').toLowerCase(),
+    imageVariant: env.IMAGE_VARIANT?.trim().toLowerCase() || '',
     version: env.VITE_VERSION || '0.0.0',
     branch: env.VITE_BRANCH || 'main',
     commitHash: env.VITE_COMMIT_HASH || '',
@@ -612,6 +616,12 @@ function createRuntimeConfigFromEnvironment(env: NodeJS.ProcessEnv): RuntimeConf
     dbDir: env.DB_DIR || '/app/data',
     dbCacheDir: env.DB_CACHE_DIR?.trim() || undefined,
     geonamesDumpDir: env.GEONAMES_DUMP_DIR || path.resolve(process.cwd(), 'geonames'),
+    ipGeoDir:
+      env.IPGEO_DIR === undefined
+        ? path.resolve(process.cwd(), 'ipgeo')
+        : env.IPGEO_DIR.trim()
+          ? path.resolve(env.IPGEO_DIR.trim())
+          : null,
     sqliteWalEnabled: true,
     sqliteIncrementalVacuumEnabled: true,
     sqliteJournalSizeLimitBytes: 128 * 1024 * 1024,

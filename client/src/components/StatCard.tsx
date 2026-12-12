@@ -4,6 +4,7 @@ import { useMemo } from 'react';
 import type { ComponentType, ReactNode } from 'react';
 
 import { useI18n } from '../lib/i18n';
+import { cn } from '../lib/utils';
 import type { StatListItem } from '../types';
 import { CountryFlag } from './CountryFlag';
 import { Card, CardContent, CardHeader, CardTitle } from './ui/Card';
@@ -21,6 +22,11 @@ interface StatCardProps<TItem extends StatListItem> {
   total?: number;
   selectionDisabledReason?: string;
   headerAction?: ReactNode;
+  /**
+   * Share the header height with the other cards in the same row of the parent
+   * grid, so a header whose action wraps does not make it taller than its neighbours.
+   */
+  alignHeaderWithRow?: boolean;
 }
 
 /**
@@ -39,6 +45,7 @@ export function StatCard<TItem extends StatListItem>({
   total, // Optional total count to calculate percentages against global total instead of visible items
   selectionDisabledReason,
   headerAction,
+  alignHeaderWithRow = false,
 }: StatCardProps<TItem>) {
   const { t } = useI18n();
   const resolvedEmptyMessage = emptyMessage ?? t('common.noDataAvailable');
@@ -50,10 +57,15 @@ export function StatCard<TItem extends StatListItem>({
   }, [items, total]);
 
   return (
-    <Card className="h-full">
-      <CardHeader className="flex flex-wrap items-center justify-between gap-2">
-        <CardTitle className="flex items-center gap-2 text-lg">
-          {Icon && <Icon className="text-primary-600 dark:text-primary-400 h-5 w-5" />}
+    <Card className={cn('h-full', alignHeaderWithRow && 'row-span-2 grid grid-rows-subgrid gap-0')}>
+      <CardHeader className="flex flex-wrap content-start items-center justify-between gap-2">
+        <CardTitle>
+          {Icon && (
+            <Icon
+              className="text-primary-600 dark:text-primary-400 h-5 w-5 shrink-0"
+              aria-hidden="true"
+            />
+          )}
           {title}
         </CardTitle>
         {headerAction}

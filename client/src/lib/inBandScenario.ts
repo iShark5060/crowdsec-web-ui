@@ -3,7 +3,8 @@
  * Custom names such as shockwave/appsec-vpatch-trigger are not included:
  * they already match the in-band `appsec` pattern below.
  */
-export const REMEDIATING_APPSEC_SCENARIO = /(^|\/)appsec-(native|vpatch)$/i;
+export const REMEDIATING_APPSEC_SCENARIO =
+  /(^|\/)appsec-(native|vpatch|bot-challenge-too-many-(requests|submissions))$/i;
 
 const IN_BAND_APPSEC_RULE = /(^|\/)(vpatch-|appsec|crs-|generic-)/i;
 const IN_BAND_RULE_MESSAGE = /^anomaly score block\b/i;

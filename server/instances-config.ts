@@ -46,10 +46,17 @@ export interface InstanceSyncOverrides {
   bouncerPropagationDelayMs?: number;
 }
 
+export interface InstanceLocation {
+  latitude: number;
+  longitude: number;
+}
+
 export interface CrowdsecInstanceConfig {
   id: string;
   name: string;
   icon?: string;
+  /** Where the instance stands; the map marks it there and places its local addresses on it. */
+  location?: InstanceLocation;
   lapiUrl: string;
   lapiAuth: CrowdsecAuthConfig;
   lapiTls: EndpointTlsConfig;
@@ -83,6 +90,31 @@ function string(value: unknown, label: string): string {
 
 function optionalString(value: unknown, label: string): string | undefined {
   return value === undefined ? undefined : string(value, label);
+}
+
+function coordinate(value: unknown, minimum: number, maximum: number, label: string): number {
+  const parsed =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && value.trim()
+        ? Number(value)
+        : Number.NaN;
+  if (!Number.isFinite(parsed) || parsed < minimum || parsed > maximum) {
+    throw new Error(
+      `Configuration error: ${label} must be a number from ${minimum} to ${maximum}.`,
+    );
+  }
+  return parsed;
+}
+
+function optionalLocation(value: unknown, label: string): InstanceLocation | undefined {
+  if (value === undefined || value === null) return undefined;
+  const input = record(value, label);
+  knownKeys(input, ['latitude', 'longitude'], label);
+  return {
+    latitude: coordinate(input.latitude, -90, 90, `${label}.latitude`),
+    longitude: coordinate(input.longitude, -180, 180, `${label}.longitude`),
+  };
 }
 
 function optionalIcon(value: unknown, label: string): string | undefined {
@@ -447,6 +479,7 @@ export function parseInstancesConfig(
       id,
       name,
       icon: optionalIcon(input.icon, `${label}.icon`),
+      location: optionalLocation(input.location, `${label}.location`),
       lapiUrl: endpointUrl(lapi.url, `${label}.lapi.url`, { allowPath: false }),
       lapiAuth: lapiAuth.auth,
       lapiTls,

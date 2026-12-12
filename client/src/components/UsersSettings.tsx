@@ -18,8 +18,9 @@ import { apiUrl } from '../lib/basePath';
 import { useDateTime } from '../lib/dateTime';
 import { useI18n } from '../lib/i18n';
 import { sessionFetch } from '../lib/sessionFetch';
+import { cn } from '../lib/utils';
 import { Badge } from './ui/Badge';
-import { Card, CardContent, CardHeader, CardTitle } from './ui/Card';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/Card';
 import { Modal } from './ui/Modal';
 
 type UserRole = 'admin' | 'read-only';
@@ -289,15 +290,13 @@ export function UsersSettings({
       <CardHeader className="flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0">
           <CardTitle>{t('pages.settings.users')}</CardTitle>
-          <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-            {t('pages.settings.usersDescription')}
-          </p>
+          <CardDescription>{t('pages.settings.usersDescription')}</CardDescription>
         </div>
         <button
           type="button"
           onClick={openCreate}
           disabled={!canManage}
-          className={primaryButtonClass}
+          className={cn(primaryButtonClass, 'h-8 px-3')}
         >
           <UserPlus className="h-4 w-4" />
           {t('pages.settings.addUser')}

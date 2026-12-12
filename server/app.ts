@@ -25,6 +25,7 @@ import {
   removeSearchField,
   serializeSearchNode,
 } from '../shared/search';
+import { isUnspecifiedAddress } from '../shared/source';
 import { createDashboardAuth } from './app-auth';
 import {
   createAllowlistService,
@@ -58,7 +59,9 @@ import {
   topDashboardEntries,
 } from './app/dashboard-stats';
 import { createDeletionService } from './app/deletion-service';
+import { registerExportRoutes } from './app/export-routes';
 import { buildLapiHealth, registerHealthRoutes } from './app/health-routes';
+import { createMapLayerService, registerMapLayerRoutes } from './app/map-layers';
 import {
   loadManualDecisionScenarios,
   loadMetricsSidebarVisible,
@@ -149,9 +152,21 @@ import {
   type RuntimeConfig,
 } from './config';
 import { createCrowdsecUpdateChecker, type CrowdsecUpdateChecker } from './crowdsec-update-check';
-import { addDashboardAttackLocation, dashboardAttackLocationData } from './dashboard-locations';
-import { CrowdsecDatabase, getSqliteMaintenanceWarning, SYNC_WATERMARK_META_KEY } from './database';
+import {
+  addDashboardAttackLocation,
+  dashboardAttackLocationData,
+  type DashboardAttackLocationAccumulator,
+} from './dashboard-locations';
+import {
+  CrowdsecDatabase,
+  getSqliteMaintenanceWarning,
+  SYNC_WATERMARK_META_KEY,
+  type AlertInsertParams,
+  type DecisionInsertParams,
+} from './database';
+import { createGeoEnricher } from './geo-enrichment';
 import { getServerTranslator, normalizeLanguagePreference, saveLanguagePreference } from './i18n';
+import { createIpGeolocator, type IpGeolocator } from './ip-geolocation';
 import { LapiClient } from './lapi';
 import {
   fetchCrowdsecMetrics,
@@ -260,6 +275,7 @@ export interface CreateAppOptions {
       >
     >;
   attackLocationResolver?: AttackLocationResolver;
+  ipGeolocator?: IpGeolocator;
 }
 
 export interface AppController {
@@ -497,6 +513,7 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     options.updateChecker ||
     createUpdateChecker({
       dockerImageRef: config.dockerImageRef,
+      imageVariant: config.imageVariant,
       branch: config.branch,
       commitHash: config.commitHash,
       version: config.version,
@@ -554,6 +571,12 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     createAttackLocationResolver({
       dumpDirectory: config.geonamesDumpDir,
     });
+  const ipGeolocator = options.ipGeolocator || createIpGeolocator({ directory: config.ipGeoDir });
+  const geoEnricher = createGeoEnricher({
+    instances: config.instances,
+    geolocator: ipGeolocator,
+    locationResolver: attackLocationResolver,
+  });
   const notificationService = createNotificationService({
     database,
     queryWorker,
@@ -1314,7 +1337,7 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     deleteAlertsByIds,
     deleteAlertsByRefs,
     deleteDecisionsByIdsInChunks,
-    deleteEntriesByIp,
+    expireDecisionsByValueOnInstance,
     handleApiError,
   } = createDeletionService({
     state: deletionServiceState,
@@ -1444,6 +1467,7 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     dashboardAuth,
     enrichAlertRecordLocations,
     formatElapsedTime,
+    geoEnricher,
     getAlertFallbackOrigins,
     getAlertSourceValue,
     getAlertTargets,
@@ -1712,6 +1736,29 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     allowlistService,
     isValidIpOrRange,
   });
+  registerMapLayerRoutes({
+    app,
+    basePath: config.basePath,
+    ensureAuth,
+    ensurePublishedRevisionRead,
+    mapLayerService: createMapLayerService({
+      config,
+      queryWorker,
+      geoEnricher,
+      geolocator: ipGeolocator,
+      getRevision: () => cacheRefreshCompletedAt,
+    }),
+  });
+  registerExportRoutes({
+    app,
+    config,
+    database,
+    auditLog,
+    ensureAuth,
+    ensurePublishedRevisionRead,
+    ensureCanManageSettings,
+    acquirePublishedRevisionRead,
+  });
   registerStatisticsRoutes({
     app,
     config,
@@ -1754,7 +1801,6 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     deleteAlertsByRefs,
     deleteDecisionFromLapi,
     deleteDecisionsByIdsInChunks,
-    deleteEntriesByIp,
     deleteEntriesByIpOnInstance,
     enrichAlertLocations,
     enrichAlertRecordLocations,
@@ -2088,15 +2134,74 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     if (!client.hasToken() && !(await client.login(`cleanup ${instance.name}`))) {
       throw new Error(client.getStatus().lastError || 'Authentication failed');
     }
-    const alerts = (await client.fetchAlerts(
-      instance.sync.lookbackPeriod || config.lookbackPeriod,
-    )) as AlertRecord[];
-    const matching = alerts.filter((alert) => getAlertSourceValue(alert.source) === ip);
+    // A blocklist import sets a placeholder source such as 0.0.0.0 on one alert
+    // that holds bans for many other IPs, so an alert is never deleted for such a
+    // source, and the lookup is skipped for one: it could only fail the cleanup.
+    // Decisions for the placeholder value itself are still expired by value below.
+    const matching = isUnspecifiedAddress(ip)
+      ? []
+      : await findAlertsForSourceValue(client, instance, ip);
+
+    // The matched alerts are queued for deletion first, and their decisions are
+    // then expired right away rather than by the queue, including those of an
+    // alert an earlier request queued. LAPI's count from expiring by
+    // value below then only holds the decisions that are not counted with these
+    // alerts. Subtracting the alerts' decisions from that count instead would
+    // undercount whenever something else had expired one since the lookup.
     const result = await deleteAlertsByRefs(
       matching.map((alert) => ({ instance_id: instanceId, id: String(alert.id) })),
       new Map(matching.map((alert) => [String(alert.id), alert])),
+      { expireDecisionsNow: true },
     );
+
+    // Decisions for the IP can also sit in alerts with another source, such as a
+    // blocklist import, so expire them by value as well. A decision of a matched
+    // alert that could not be expired above may be in LAPI's count as well. It
+    // is not subtracted, so a ban LAPI expired is never hidden; at worst it is
+    // counted twice.
+    let expiredByValue = 0;
+    try {
+      expiredByValue = await expireDecisionsByValueOnInstance(instanceId, ip);
+    } catch (error) {
+      // Once alerts are queued, the failure is reported next to that progress.
+      if (
+        isPermissionError(error as Error) &&
+        result.deleted_alerts === 0 &&
+        result.failed.length === 0
+      )
+        throw error;
+      result.failed.push(toFailure('decision', ip, error as Error));
+    }
+    result.requested_decisions += expiredByValue;
+    result.deleted_decisions += expiredByValue;
     return { ...result, ip };
+  }
+
+  /** The alerts on one LAPI whose source value is exactly `ip`. Callers skip placeholder sources. */
+  async function findAlertsForSourceValue(
+    client: LapiClient,
+    instance: RuntimeConfig['instances'][number],
+    ip: string,
+  ): Promise<AlertRecord[]> {
+    // Ask LAPI for this source value only, and let any failed request fail the
+    // cleanup: loading every alert can time out, and a partial list would look
+    // like "nothing to delete" while the ban stays in place (#612). The second
+    // request finds long-lived decisions whose alert is older than the lookback.
+    // include_capi=false would drop an alert for this source as soon as it also
+    // holds a CAPI or Lists decision; the value filter already keeps the lookup small.
+    const filters = { value: ip, requireAllScopes: true, includeCapi: true };
+    const [recentAlerts, activeAlerts] = await Promise.all([
+      client.fetchAlerts(instance.sync.lookbackPeriod || config.lookbackPeriod, null, filters),
+      client.fetchAlerts(null, null, { ...filters, hasActiveDecision: true }),
+    ]);
+    const alertsById = new Map<string, AlertRecord>();
+    for (const alert of [...recentAlerts, ...activeAlerts] as AlertRecord[]) {
+      if (alert?.id !== undefined && alert.id !== null) alertsById.set(String(alert.id), alert);
+    }
+    // LAPI already matched the value; this also keeps a server that ignores the filter from widening the cleanup.
+    return Array.from(alertsById.values()).filter(
+      (alert) => getAlertSourceValue(alert.source) === ip,
+    );
   }
 
   function scheduleInstanceRefresh(instanceId: string): void {

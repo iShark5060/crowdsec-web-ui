@@ -4,7 +4,7 @@ import { useState } from 'react';
 import { apiUrl } from '../lib/basePath';
 import { useI18n } from '../lib/i18n';
 import { sessionFetch } from '../lib/sessionFetch';
-import { Card, CardContent, CardHeader, CardTitle } from './ui/Card';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/Card';
 import { Modal } from './ui/Modal';
 
 interface DangerZoneSettingsProps {
@@ -88,13 +88,13 @@ export function DangerZoneSettings({
   return (
     <Card className="mt-6 border-red-300 bg-red-50 dark:border-red-900/70 dark:bg-red-950/40">
       <CardHeader className="border-red-200 bg-red-100/70 dark:border-red-900/50 dark:bg-red-950/60">
-        <CardTitle className="flex items-center gap-2 text-red-700 dark:text-red-400">
+        <CardTitle className="text-red-700 dark:text-red-400">
           <AlertTriangle className="h-5 w-5" aria-hidden="true" />
           {t('pages.settings.dangerZone')}
         </CardTitle>
-        <p className="mt-1 text-sm text-red-700/80 dark:text-red-300/80">
+        <CardDescription className="text-red-700/80 dark:text-red-300/80">
           {t('pages.settings.dangerZoneDescription')}
-        </p>
+        </CardDescription>
       </CardHeader>
       <CardContent className="divide-y divide-red-200 py-0 dark:divide-red-900/50">
         {actions.map((candidate) => (

@@ -10,7 +10,7 @@ import {
 import { apiUrl } from '../lib/basePath';
 import { useI18n } from '../lib/i18n';
 import { sessionFetch } from '../lib/sessionFetch';
-import { Card, CardContent, CardHeader, CardTitle } from './ui/Card';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/Card';
 import { Switch } from './ui/Switch';
 
 interface StatisticsSettingsProps {
@@ -82,9 +82,7 @@ export function StatisticsSettings({
     <Card className="mt-6">
       <CardHeader>
         <CardTitle>{t('pages.statistics.title')}</CardTitle>
-        <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-          {t('pages.statistics.settingsHelp')}
-        </p>
+        <CardDescription>{t('pages.statistics.settingsHelp')}</CardDescription>
       </CardHeader>
       <CardContent>
         <div className="flex items-center gap-4 rounded-lg border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-800">

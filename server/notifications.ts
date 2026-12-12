@@ -30,6 +30,7 @@ import type {
   UpsertNotificationRuleRequest,
 } from '../shared/contracts';
 import { isUnspecifiedSourceAddress } from '../shared/source';
+import { formatUpdateTargetVersion } from '../shared/update-tag';
 import { getAppName } from './branding';
 import type { DateFormat, TimeFormat } from './config';
 import type { CrowdsecUpdateChecker, CrowdsecUpdateObservation } from './crowdsec-update-check';
@@ -1280,8 +1281,7 @@ export function createNotificationService(
       return [];
     }
 
-    const targetVersion =
-      status.tag === 'dev' ? `dev-${status.remote_version}` : status.remote_version;
+    const targetVersion = formatUpdateTargetVersion(status.tag, status.remote_version);
     const currentVersion = status.local_version || t('server.notifications.currentVersion');
 
     return [

@@ -23,6 +23,7 @@ import {
 import { createPortal } from 'react-dom';
 import Sortable from 'sortablejs';
 
+import { formatUpdateTargetVersion } from '../../../shared/update-tag';
 import { Badge } from '../components/ui/Badge';
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/Card';
 import { Modal } from '../components/ui/Modal';
@@ -494,7 +495,7 @@ function localizeNotificationText(
         message: t('server.notifications.applicationUpdate.message', {
           appName,
           currentVersion: localVersion || t('server.notifications.currentVersion'),
-          targetVersion: tag === 'dev' ? `dev-${targetVersion}` : targetVersion,
+          targetVersion: formatUpdateTargetVersion(tag, targetVersion),
         }),
       };
     }
@@ -1546,12 +1547,12 @@ function ResourceCard({
 }) {
   return (
     <Card>
-      <CardHeader className="flex flex-row items-center justify-between">
+      <CardHeader className="flex flex-row items-center justify-between gap-4">
         <CardTitle>{title}</CardTitle>
         {canManageSettings && (
           <button
             onClick={onAction}
-            className="bg-primary-600 hover:bg-primary-700 inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium text-white"
+            className="bg-primary-600 hover:bg-primary-700 inline-flex h-8 shrink-0 items-center gap-2 rounded-lg px-3 text-sm font-medium text-white"
           >
             <Plus className="h-4 w-4" />
             {actionLabel}

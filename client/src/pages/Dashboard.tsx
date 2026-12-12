@@ -1,4 +1,14 @@
-import { ShieldAlert, Gavel, Activity, TrendingUp } from 'lucide-react';
+import {
+  ShieldAlert,
+  Gavel,
+  Activity,
+  TrendingUp,
+  Globe,
+  Network,
+  Crosshair,
+  Target,
+  Server,
+} from 'lucide-react';
 import {
   lazy,
   memo,
@@ -41,7 +51,8 @@ import { SearchSyntaxModal } from '../components/SearchSyntaxModal';
 import { StatCard } from '../components/StatCard';
 import { Card, CardContent } from '../components/ui/Card';
 import { useRefresh } from '../contexts/useRefresh';
-import { fetchDashboardStats, fetchConfig } from '../lib/api';
+import { fetchDashboardStats, fetchConfig, fetchDashboardMapLayers } from '../lib/api';
+import { DASHBOARD_COLORS } from '../lib/dashboardColors';
 import { getBrowserTimeZone, useDateTime } from '../lib/dateTime';
 import { useI18n } from '../lib/i18n';
 import { getQuickFilterCompatibility } from '../lib/quickFilterCompatibility';
@@ -64,6 +75,7 @@ import type {
   ConfigResponse,
   DashboardFilters,
   DashboardStatsBucket,
+  DashboardMapLayersResponse,
   DashboardStatsResponse,
   FacetField,
   SimulationFilter,
@@ -1127,6 +1139,28 @@ export function Dashboard() {
   const dashboardData = dashboardStats ?? EMPTY_DASHBOARD_STATS;
   const stats = dashboardData.totals;
   const requestedInstanceId = searchParams.get('instance') || 'all';
+  const [loadedMapLayers, setLoadedMapLayers] = useState<{
+    instanceId: string;
+    layers: DashboardMapLayersResponse;
+  } | null>(null);
+  // Layers of another scope are never shown, even when loading the current scope's layers fails.
+  const mapLayers =
+    loadedMapLayers?.instanceId === requestedInstanceId ? loadedMapLayers.layers : null;
+
+  // Allowlists and instance locations follow the instance scope only. They are
+  // reloaded with every statistics refresh, since that follows cache changes.
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchDashboardMapLayers(requestedInstanceId, { signal: controller.signal })
+      .then((layers) => {
+        if (!controller.signal.aborted)
+          setLoadedMapLayers({ instanceId: requestedInstanceId, layers });
+      })
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) console.warn('Failed to load dashboard map layers', error);
+      });
+    return () => controller.abort();
+  }, [requestedInstanceId, dashboardStats]);
   const configuredInstances = useMemo(() => config?.instances || [], [config?.instances]);
   const instanceNames = useMemo(
     () => Object.fromEntries(configuredInstances.map((instance) => [instance.id, instance.name])),
@@ -1857,6 +1891,7 @@ export function Dashboard() {
               <WorldMapCard
                 data={statistics.allCountries}
                 attackLocations={dashboardData.attackLocations}
+                mapLayers={mapLayers}
                 pauseAnimation={isSyncing}
                 onCountrySelect={handleCountrySelect}
                 selectedCountry={filters.country}
@@ -1876,6 +1911,8 @@ export function Dashboard() {
         >
           <StatCard
             title={t('pages.dashboard.topCountries')}
+            icon={Globe}
+            alignHeaderWithRow
             items={statistics.topCountries}
             onSelect={(item) => toggleFilter('country', item.countryCode)}
             selectedValue={filters.country}
@@ -1909,6 +1946,8 @@ export function Dashboard() {
           />
           <StatCard
             title={t('pages.dashboard.topScenarios')}
+            icon={ShieldAlert}
+            alignHeaderWithRow
             items={statistics.topScenarios}
             onSelect={(item) => toggleFilter('scenario', item.label)}
             selectedValue={filters.scenario}
@@ -1919,6 +1958,8 @@ export function Dashboard() {
           />
           <StatCard<DashboardStatListItem>
             title={t(topSourceMode === 'ip' ? 'pages.dashboard.topIps' : 'pages.dashboard.topAs')}
+            icon={topSourceMode === 'ip' ? Crosshair : Network}
+            alignHeaderWithRow
             items={topSourceMode === 'ip' ? statistics.topIPs : statistics.topAS}
             onSelect={(item) => toggleFilter(topSourceMode, item.label)}
             selectedValue={topSourceMode === 'ip' ? filters.ip : filters.as}
@@ -1968,6 +2009,8 @@ export function Dashboard() {
                 ? 'pages.dashboard.topMachines'
                 : 'pages.dashboard.topTargets',
             )}
+            icon={topTargetMode === 'machine' ? Server : Target}
+            alignHeaderWithRow
             items={topTargetMode === 'machine' ? statistics.topMachines : statistics.topTargets}
             onSelect={(item) => {
               if (topTargetMode === 'target') {
