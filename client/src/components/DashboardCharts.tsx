@@ -660,7 +660,7 @@ export function ActivityBarChart({
     <Card className="flex h-full flex-col outline-none">
       <CardHeader className="flex-none">
         <div className="flex w-full flex-col items-start gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <CardTitle className="flex items-center gap-2">
+          <CardTitle>
             <BarChart3 className="text-primary-600 dark:text-primary-400 h-5 w-5" />
             {t('components.dashboardCharts.activityHistory')}
             {showSelectionSummary && (

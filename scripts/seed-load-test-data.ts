@@ -23,6 +23,7 @@ import {
   seedStatisticsArchive,
   simulateLegacyPlaceholderArchive,
   statisticsAlertShape,
+  statisticsBotDetectionAlert,
   type StatisticsAlertShape,
 } from './load-test-statistics';
 
@@ -605,6 +606,9 @@ function buildAlertRecord(alert: AlertTemplate, config: LoadTestConfig, nowMs: n
     target: alert.target,
     simulated: alert.simulated,
     source,
+    ...(alert.statisticsShape
+      ? statisticsBotDetectionAlert(alert.statisticsShape, alert.id, alert.createdAt, config.seed)
+      : undefined),
   };
 }
 

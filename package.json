@@ -38,7 +38,8 @@
     "lint": "oxlint --deny-warnings .",
     "lint:fix": "oxlint --fix .",
     "validate": "node run-quality-checks.mjs",
-    "verify": "pnpm run validate && pnpm run build"
+    "verify": "pnpm run validate && pnpm run build",
+    "geoip:data": "node scripts/download-ipgeo-data.mjs"
   },
   "dependencies": {
     "@hono/node-server": "2.1.11",
@@ -49,6 +50,7 @@
     "i18next": "^27.2.11",
     "jose": "^6.3.1",
     "local-reverse-geocoder": "0.17.0",
+    "mmdb-lib": "3.0.5",
     "mqtt": "^5.17.0",
     "openid-client": "^6.9.1",
     "otplib": "^13.6.0",
@@ -56,7 +58,7 @@
     "react-i18next": "^18.0.3",
     "sortablejs": "^1.15.7",
     "undici": "8.14.1",
-    "ws": "8.23.1",
+    "ws": "8.23.2",
     "yaml": "^2.9.1"
   },
   "devDependencies": {

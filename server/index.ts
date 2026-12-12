@@ -2,6 +2,7 @@ import { serve } from '@hono/node-server';
 
 import { createApp } from './app';
 import { attachCacheUpdateWebSocket } from './cache-update-websocket';
+import { HEALTHCHECK_PORT_FILE_ENV, writeHealthPortFile } from './container-health';
 import { installTimestampedConsole } from './logging';
 import { formatStartupError } from './startup-error';
 
@@ -13,10 +14,13 @@ let cacheUpdateWebSocket: ReturnType<typeof attachCacheUpdateWebSocket>;
 
 try {
   controller = createApp({ startBackgroundTasks: true });
-  server = serve({
-    fetch: controller.fetch,
-    port: controller.config.port,
-  });
+  server = serve(
+    {
+      fetch: controller.fetch,
+      port: controller.config.port,
+    },
+    (info) => writeHealthPortFile(info.port, process.env[HEALTHCHECK_PORT_FILE_ENV]),
+  );
   cacheUpdateWebSocket = attachCacheUpdateWebSocket(server, controller);
 
   console.log(

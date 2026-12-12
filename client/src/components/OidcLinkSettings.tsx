@@ -7,7 +7,7 @@ import { useDateTime } from '../lib/dateTime';
 import { useI18n } from '../lib/i18n';
 import { sessionFetch } from '../lib/sessionFetch';
 import { Badge } from './ui/Badge';
-import { Card, CardContent, CardHeader, CardTitle } from './ui/Card';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/Card';
 import { Modal } from './ui/Modal';
 
 type UserRole = 'admin' | 'read-only';
@@ -344,13 +344,13 @@ export function OidcLinkSettings({ inputClass, labelClass, showToast }: OidcLink
     <Card>
       <CardHeader>
         <CardTitle>{t('pages.settings.oidcLink.title')}</CardTitle>
-        <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
+        <CardDescription>
           {t(
             link
               ? 'pages.settings.oidcLink.descriptionLinked'
               : 'pages.settings.oidcLink.description',
           )}
-        </p>
+        </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
         {link ? (
