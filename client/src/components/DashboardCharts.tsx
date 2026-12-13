@@ -567,7 +567,14 @@ export function ActivityBarChart({
       bucketCount: sliderData.length,
     };
 
-    sliderTrackRef.current?.setPointerCapture(event.pointerId);
+    // Capture only keeps events arriving after the pointer leaves the track.
+    // jsdom 31 throws unless the pointer id is 1, and a browser can refuse
+    // capture too. The move listener is on the track, so the drag still runs.
+    try {
+      sliderTrackRef.current?.setPointerCapture(event.pointerId);
+    } catch {
+      // The gesture continues without capture.
+    }
     setLocalBrushState({ startIndex: targetStartIndex, endIndex: targetEndIndex });
     setIsDraggingState(true);
     event.preventDefault();
@@ -588,7 +595,11 @@ export function ActivityBarChart({
       return;
     }
 
-    sliderTrackRef.current?.releasePointerCapture(event.pointerId);
+    try {
+      sliderTrackRef.current?.releasePointerCapture(event.pointerId);
+    } catch {
+      // Releasing a capture that was never taken throws in jsdom.
+    }
     sliderDragRef.current = null;
     commitBrushSelection(localBrushStateRef.current);
     window.setTimeout(() => {
