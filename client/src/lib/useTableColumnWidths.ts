@@ -385,7 +385,14 @@ export function useTableColumnWidths(
       if (dragRef.current) finishUnreleasedDrag(dragRef.current);
 
       const handle = event.currentTarget;
-      handle.setPointerCapture?.(event.pointerId);
+      // Capture only keeps events arriving after the pointer leaves the handle.
+      // jsdom 31 throws unless the pointer id is 1, and a browser can refuse
+      // capture too. Either way the drag still receives events on the handle.
+      try {
+        handle.setPointerCapture?.(event.pointerId);
+      } catch {
+        // The gesture continues without capture.
+      }
       const onKeyDown = (keyEvent: globalThis.KeyboardEvent) => {
         if (keyEvent.key === 'Escape' && dragRef.current) cancelDrag(dragRef.current);
       };

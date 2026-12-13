@@ -242,11 +242,26 @@ describe('createApp synchronization runtime', () => {
       logSpy.mock.calls
         .map((call) => /^Next bootstrap attempt scheduled in (\S+):/.exec(String(call[0]))?.[1])
         .filter((delay): delay is string => delay !== undefined);
+    const realDelay = (ms: number) => new Promise<void>((resolve) => realSetTimeout(resolve, ms));
+    // SQLite calls arm timeouts on this same fake clock. A multi-minute jump
+    // expires them while the worker is still running, so let that work finish
+    // before moving the clock, and never jump past the shortest worker timeout.
     const settle = async (ms: number) => {
-      await vi.advanceTimersByTimeAsync(ms);
-      await new Promise((resolve) => realSetTimeout(resolve, 5));
+      await realDelay(50);
+      let left = ms;
+      while (left > 0) {
+        const step = Math.min(left, 4_000);
+        await vi.advanceTimersByTimeAsync(step);
+        left -= step;
+        // A real pause lets the worker answer before the next slice. Without
+        // it the fake clock and the in-flight query wait on each other.
+        await realDelay(20);
+      }
     };
-    vi.useFakeTimers();
+    // Real time also moves this clock, so the 100ms pause between sync windows
+    // elapses while SQLite finishes. Jumping that pause by hand deadlocks the
+    // in-flight sync.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
 
     try {
       controller.startBackgroundTasks();
@@ -260,9 +275,8 @@ describe('createApp synchronization runtime', () => {
       lapiDown = false;
       const recovered = () =>
         logSpy.mock.calls.some((call) => String(call[0]).includes('Bootstrap recovery completed successfully'));
-      for (let attempt = 0; attempt < 100 && !recovered(); attempt += 1) {
-        await settle(attempt === 0 ? 15 * 60_000 : 100);
-      }
+      await settle(15 * 60_000);
+      for (let attempt = 0; attempt < 50 && !recovered(); attempt += 1) await realDelay(100);
       expect(recovered()).toBe(true);
       expect(controller.getSyncStatus().state).toBe('complete');
 
@@ -270,7 +284,7 @@ describe('createApp synchronization runtime', () => {
       const cacheCleared = controller.fetch(
         new Request('http://localhost/crowdsec/api/cache/clear', { method: 'POST' }),
       );
-      for (let attempt = 0; attempt < 200 && scheduledDelays().length < 5; attempt += 1) await settle(1_000);
+      for (let attempt = 0; attempt < 100 && scheduledDelays().length < 5; attempt += 1) await realDelay(100);
       await cacheCleared;
       expect(scheduledDelays()).toEqual(['5m', '10m', '15m', '15m', '5m']);
     } finally {
@@ -283,7 +297,7 @@ describe('createApp synchronization runtime', () => {
       database.close();
       destroyTempDir();
     }
-  });
+  }, 60_000);
 
   test('does not start a refresh after cache data is visible while bootstrap is still finalizing', async () => {
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
