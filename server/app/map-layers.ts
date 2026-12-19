@@ -26,6 +26,7 @@ import {
   sourceEnrichmentFromRow,
   type SourceEnrichmentRow,
 } from '../source-enrichment';
+import type { InstanceAccess } from './instance-access';
 
 type HonoContext = any;
 type HonoMiddleware = (context: HonoContext, next: () => Promise<void>) => Promise<Response | void>;
@@ -401,6 +402,8 @@ export function createMapLayerService(options: {
       return { ...looked, countryCode: crowdsec.countryCode };
     };
 
+    // Reload idle IP databases without blocking before the entries are located.
+    await geolocator.prepare?.({ metadataOnly: items.length === 0 });
     const groups = new Map<
       string,
       DashboardAllowlistLocationDatum & {
@@ -535,15 +538,23 @@ export function registerMapLayerRoutes(options: {
   ensureAuth: HonoMiddleware;
   ensurePublishedRevisionRead: HonoMiddleware;
   mapLayerService: MapLayerService;
+  instanceAccess: InstanceAccess;
 }): void {
-  const { app, basePath, ensureAuth, ensurePublishedRevisionRead, mapLayerService } = options;
+  const {
+    app,
+    basePath,
+    ensureAuth,
+    ensurePublishedRevisionRead,
+    mapLayerService,
+    instanceAccess,
+  } = options;
   app.get(
     `${basePath}/api/dashboard/map-layers`,
     ensureAuth,
     ensurePublishedRevisionRead,
     async (context) => {
       const scope = context.req.query('instance');
-      const instances = mapLayerService.resolveScope(scope);
+      const instances = instanceAccess.resolve(context, scope);
       if (!instances)
         return context.json({ error: `Unknown CrowdSec instance scope "${scope}"` }, 404);
       try {

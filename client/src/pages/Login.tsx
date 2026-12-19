@@ -2,7 +2,8 @@ import { KeyRound, LogIn, ShieldCheck } from 'lucide-react';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Navigate, useSearchParams } from 'react-router-dom';
 
-import { AppLogo } from '../components/AppLogo';
+import { readAuthReturnTo } from '../../../shared/authReturnTo';
+import { AuthLayout } from '../components/AuthLayout';
 import { useAuth } from '../contexts/AuthContext';
 import { useBranding } from '../contexts/useBranding';
 import { apiUrl } from '../lib/basePath';
@@ -44,6 +45,10 @@ export function Login() {
   const [totpCode, setTotpCode] = useState('');
   const [requiresTotp, setRequiresTotp] = useState(false);
   const [searchParams, setSearchParams] = useSearchParams();
+  const returnTo = readAuthReturnTo(searchParams.get('returnTo'));
+  const oidcLoginUrl = apiUrl(
+    `/api/auth/oidc/login${returnTo ? `?${new URLSearchParams({ returnTo })}` : ''}`,
+  );
   const [oidcError] = useState(() => readOidcLoginError(searchParams.get('oidcError')));
   // ?local=1 keeps the login page reachable, for example to sign in with a passkey. After a failed
   // SSO sign-in only an expired one starts again on its own, and only once; any other failure would
@@ -75,8 +80,8 @@ export function Login() {
         return;
       }
     }
-    window.location.replace(apiUrl('/api/auth/oidc/login'));
-  }, [oidcError, redirectingToSso]);
+    window.location.replace(oidcLoginUrl);
+  }, [oidcError, oidcLoginUrl, redirectingToSso]);
 
   // The reason is shown once; a reload must not show it again.
   useEffect(() => {
@@ -92,7 +97,7 @@ export function Login() {
   }, [oidcError, redirectingToSso, setSearchParams]);
 
   if (!authEnabled || authenticated) {
-    return <Navigate to="/" replace />;
+    return <Navigate to={returnTo || '/'} replace />;
   }
 
   const shownError =
@@ -231,149 +236,137 @@ export function Login() {
   };
 
   return (
-    <div className="flex min-h-screen items-center justify-center p-4 text-gray-900 dark:text-gray-100">
-      <div className="acrylic w-full max-w-sm rounded-xl border p-8">
-        <div className="mb-6 text-center">
-          <AppLogo className="mx-auto h-14 w-14" />
-          <h1 className="mt-4 text-2xl font-bold">{t('pages.login.title')}</h1>
-          <p className="mt-1 text-sm break-words text-gray-400">
-            {t('pages.login.subtitle', { appName })}
-          </p>
+    <AuthLayout title={t('pages.login.title')} description={t('pages.login.subtitle', { appName })}>
+      {shownError && (
+        <div className="mb-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200">
+          {shownError}
         </div>
+      )}
 
-        {shownError && (
-          <div className="mb-4 rounded-lg border border-red-900/60 bg-red-950/40 px-3 py-2 text-sm text-red-200">
-            {shownError}
-          </div>
-        )}
+      {redirectingToSso && (
+        <p role="status" className="mb-4 text-sm text-gray-600 dark:text-gray-400">
+          {t('pages.login.redirectingToSso')}
+        </p>
+      )}
 
-        {redirectingToSso && (
-          <p role="status" className="mb-4 text-center text-sm text-gray-400">
-            {t('pages.login.redirectingToSso')}
-          </p>
-        )}
+      {shownNotice && !shownError && (
+        <div className="mb-4 rounded-lg border border-amber-500/50 bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
+          {shownNotice}
+        </div>
+      )}
 
-        {shownNotice && !shownError && (
-          <div className="mb-4 rounded-lg border border-amber-500/50 bg-amber-950/30 px-3 py-2 text-sm text-amber-100">
-            {shownNotice}
-          </div>
-        )}
-
-        {!passwordLoginDisabled && (
-          <form
-            onSubmit={(event) => void handlePasswordLogin(event)}
-            className="space-y-4"
-            noValidate
-          >
-            {!requiresTotp ? (
-              <>
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="login-username"
-                    className="block text-xs font-semibold tracking-wide text-gray-400 uppercase"
-                  >
-                    {t('pages.login.username')}
-                  </label>
-                  <input
-                    id="login-username"
-                    value={username}
-                    onChange={(event) => setUsername(event.target.value)}
-                    autoComplete="username"
-                    className="focus:border-primary-500 focus:ring-primary-500/40 w-full rounded-lg border border-gray-300 bg-white/70 px-3 py-2 text-sm text-gray-900 outline-none focus:ring-2 dark:border-white/15 dark:bg-black/25 dark:text-gray-100"
-                  />
-                </div>
-
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="login-password"
-                    className="block text-xs font-semibold tracking-wide text-gray-400 uppercase"
-                  >
-                    {t('pages.login.password')}
-                  </label>
-                  <input
-                    id="login-password"
-                    type="password"
-                    value={password}
-                    onChange={(event) => setPassword(event.target.value)}
-                    autoComplete="current-password"
-                    className="focus:border-primary-500 focus:ring-primary-500/40 w-full rounded-lg border border-gray-300 bg-white/70 px-3 py-2 text-sm text-gray-900 outline-none focus:ring-2 dark:border-white/15 dark:bg-black/25 dark:text-gray-100"
-                  />
-                </div>
-              </>
-            ) : (
+      {!passwordLoginDisabled && (
+        <form
+          onSubmit={(event) => void handlePasswordLogin(event)}
+          className="space-y-4"
+          noValidate
+        >
+          {!requiresTotp ? (
+            <>
               <div className="space-y-1.5">
-                <div className="mb-3 flex items-center justify-between gap-3 rounded-lg border border-gray-300 bg-white/70 px-3 py-2 dark:border-white/15 dark:bg-black/25">
-                  <div className="min-w-0">
-                    <p className="text-xs font-semibold tracking-wide text-gray-500 uppercase">
-                      {t('pages.login.signingInAs')}
-                    </p>
-                    <p className="truncate text-sm font-medium text-gray-900 dark:text-gray-100">
-                      {username}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={resetTotpPrompt}
-                    disabled={isLoading}
-                    className="text-primary-700 dark:text-primary-300 shrink-0 rounded-md px-2 py-1 text-xs font-semibold hover:bg-black/5 disabled:cursor-not-allowed disabled:opacity-60 dark:hover:bg-white/10"
-                  >
-                    {t('pages.login.change')}
-                  </button>
-                </div>
                 <label
-                  htmlFor="login-totp"
-                  className="block text-xs font-semibold tracking-wide text-gray-400 uppercase"
+                  htmlFor="login-username"
+                  className="block text-sm font-medium text-gray-700 dark:text-gray-200"
                 >
-                  {t('pages.login.authenticatorCode')}
+                  {t('pages.login.username')}
                 </label>
                 <input
-                  id="login-totp"
-                  value={totpCode}
-                  onChange={(event) => setTotpCode(event.target.value)}
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
-                  autoFocus
-                  className="focus:border-primary-500 focus:ring-primary-500/40 w-full rounded-lg border border-gray-300 bg-white/70 px-3 py-2 text-sm text-gray-900 outline-none focus:ring-2 dark:border-white/15 dark:bg-black/25 dark:text-gray-100"
+                  id="login-username"
+                  value={username}
+                  onChange={(event) => setUsername(event.target.value)}
+                  autoComplete="username"
+                  className="focus:border-primary-500 focus:ring-primary-500/40 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 outline-none focus:ring-2 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100"
                 />
               </div>
-            )}
 
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="login-password"
+                  className="block text-sm font-medium text-gray-700 dark:text-gray-200"
+                >
+                  {t('pages.login.password')}
+                </label>
+                <input
+                  id="login-password"
+                  type="password"
+                  value={password}
+                  onChange={(event) => setPassword(event.target.value)}
+                  autoComplete="current-password"
+                  className="focus:border-primary-500 focus:ring-primary-500/40 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 outline-none focus:ring-2 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100"
+                />
+              </div>
+            </>
+          ) : (
+            <div className="space-y-1.5">
+              <div className="mb-3 flex items-center justify-between gap-3 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 dark:border-gray-700 dark:bg-gray-900">
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold tracking-wide text-gray-500 uppercase">
+                    {t('pages.login.signingInAs')}
+                  </p>
+                  <p className="truncate text-sm font-medium">{username}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={resetTotpPrompt}
+                  disabled={isLoading}
+                  className="text-primary-700 dark:text-primary-300 shrink-0 rounded-md px-2 py-1 text-xs font-semibold hover:bg-gray-100 disabled:cursor-not-allowed disabled:opacity-60 dark:hover:bg-gray-700"
+                >
+                  {t('pages.login.change')}
+                </button>
+              </div>
+              <label
+                htmlFor="login-totp"
+                className="block text-sm font-medium text-gray-700 dark:text-gray-200"
+              >
+                {t('pages.login.authenticatorCode')}
+              </label>
+              <input
+                id="login-totp"
+                value={totpCode}
+                onChange={(event) => setTotpCode(event.target.value)}
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                autoFocus
+                className="focus:border-primary-500 focus:ring-primary-500/40 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 outline-none focus:ring-2 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100"
+              />
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={isLoading}
+            className="bg-primary-600 hover:bg-primary-700 inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg px-4 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            <LogIn className="h-4 w-4" />
+            {t('pages.login.signIn')}
+          </button>
+        </form>
+      )}
+
+      {!requiresTotp && (passkeysEnabled || oidcEnabled) && (
+        <div className={`${passwordLoginDisabled ? '' : 'mt-4'} space-y-2`}>
+          {passkeysEnabled && (
             <button
-              type="submit"
+              type="button"
+              onClick={() => void handlePasskeyLogin()}
               disabled={isLoading}
-              className="bg-primary-600 hover:bg-primary-700 inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg px-4 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
+              className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg border border-gray-300 px-4 text-sm font-medium hover:bg-gray-100 disabled:cursor-not-allowed disabled:opacity-60 dark:border-gray-600 dark:hover:bg-gray-700"
             >
-              <LogIn className="h-4 w-4" />
-              {t('pages.login.signIn')}
+              <KeyRound className="h-4 w-4" />
+              {t('pages.login.signInWithPasskey')}
             </button>
-          </form>
-        )}
-
-        {!requiresTotp && (passkeysEnabled || oidcEnabled) && (
-          <div className={`${passwordLoginDisabled ? '' : 'mt-4'} space-y-2`}>
-            {passkeysEnabled && (
-              <button
-                type="button"
-                onClick={() => void handlePasskeyLogin()}
-                disabled={isLoading}
-                className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg border border-gray-300 px-4 text-sm font-semibold text-gray-800 hover:bg-black/5 disabled:cursor-not-allowed disabled:opacity-60 dark:border-white/15 dark:text-gray-100 dark:hover:bg-white/10"
-              >
-                <KeyRound className="h-4 w-4" />
-                {t('pages.login.signInWithPasskey')}
-              </button>
-            )}
-            {oidcEnabled && (
-              <a
-                href={apiUrl('/api/auth/oidc/login')}
-                className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg border border-gray-300 px-4 text-sm font-semibold text-gray-800 hover:bg-black/5 dark:border-white/15 dark:text-gray-100 dark:hover:bg-white/10"
-              >
-                <ShieldCheck className="h-4 w-4" />
-                {t('pages.login.continueWithSso')}
-              </a>
-            )}
-          </div>
-        )}
-      </div>
-    </div>
+          )}
+          {oidcEnabled && (
+            <a
+              href={oidcLoginUrl}
+              className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg border border-gray-300 px-4 text-sm font-medium hover:bg-gray-100 dark:border-gray-600 dark:hover:bg-gray-700"
+            >
+              <ShieldCheck className="h-4 w-4" />
+              {t('pages.login.continueWithSso')}
+            </a>
+          )}
+        </div>
+      )}
+    </AuthLayout>
   );
 }

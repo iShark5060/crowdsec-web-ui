@@ -345,8 +345,6 @@ async function main() {
       await clickByText(cdp, 'Hour');
       await screenshot(cdp, 'dashboard.png');
 
-      await screenshot(cdp, 'update_available.png');
-
       await cdp.send('Emulation.setDeviceMetricsOverride', { ...viewport, height: 1512 });
       await navigate(cdp, '/statistics?instance=primary&range=7');
       await waitForText(cdp, 'Activity History');
@@ -368,13 +366,13 @@ async function main() {
 
       await clickFirst(cdp, "button[aria-label='Filters']");
       await clickByText(cdp, 'Country');
-      await waitForText(cdp, 'Netherlands');
-      await clickByText(cdp, 'Netherlands');
-      await waitForText(cdp, 'Showing 1 of 1 alerts');
+      await waitForText(cdp, 'United States');
+      await clickByText(cdp, 'United States');
+      await waitForText(cdp, 'total before filters');
       await screenshot(cdp, 'quick_filters.png');
       // Quick filters persist across pages and would otherwise filter the later screenshots
-      await clickByText(cdp, 'Reset all filters');
       await clickFirst(cdp, "button[aria-label='Close filters']");
+      await clickFirst(cdp, "button[aria-label='Clear all filters']");
 
       await clickFirst(cdp, 'tbody tr');
       await screenshot(cdp, 'alert_details.png');
@@ -403,8 +401,22 @@ async function main() {
       await clickByText(cdp, 'Add Rule');
       await screenshot(cdp, 'notification_rule.png');
 
+      await cdp.send('Emulation.setDeviceMetricsOverride', { ...viewport, height: 1280 });
       await navigate(cdp, '/settings');
       await screenshot(cdp, 'settings.png');
+
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: 412,
+        height: 915,
+        deviceScaleFactor: 2,
+        mobile: true,
+      });
+      await navigate(cdp, '/alerts?instance=primary');
+      await waitForText(cdp, 'ssh-bf');
+      await screenshot(cdp, 'compact_alerts.png');
+      await clickFirst(cdp, "button[aria-label='Open menu']");
+      await waitForText(cdp, 'Update available');
+      await screenshot(cdp, 'update_available.png');
     } finally {
       cdp.close();
     }

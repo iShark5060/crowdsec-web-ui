@@ -4,6 +4,10 @@
 
 /* Accent palette as CSS variables so branding can override it at runtime (see shared/branding-theme.ts). */
 @theme {
+  --radius-md: 0.3rem;
+  --radius-lg: 0.375rem;
+  --radius-xl: 0.5rem;
+
   --color-primary-50: #f6f6ff;
   --color-primary-100: #ededff;
   --color-primary-200: #dbdaff;
@@ -20,6 +24,7 @@
 @layer base {
   :root {
     color-scheme: light;
+    font-variant-numeric: tabular-nums;
   }
 
   :root.dark {
@@ -28,6 +33,22 @@
 
   body {
     @apply text-gray-900 antialiased dark:text-gray-100;
+  }
+
+  button:enabled,
+  [role='button']:not([aria-disabled='true']) {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-primary-500);
+    outline-offset: 2px;
+  }
+
+  input,
+  select,
+  textarea {
+    accent-color: var(--color-primary-600);
   }
 }
 
@@ -137,11 +158,6 @@ html.dark.ui-acrylic .acrylic-overlay {
   }
 }
 
-@layer utilities {
-  /* Recharts focus suppression moved to global scope */
-}
-
-/* Global override to ensure Recharts focus outline is removed */
 /* Global override to ensure Recharts focus outline is removed */
 .recharts-wrapper,
 .recharts-surface,

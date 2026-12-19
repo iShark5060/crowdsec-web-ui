@@ -7,16 +7,31 @@ import {
   ShieldBan,
   AlertCircle,
   Columns3,
+  Copy,
+  History,
   Loader2,
 } from 'lucide-react';
-import { useEffect, useLayoutEffect, useState, useRef, useCallback, useMemo } from 'react';
+import {
+  useEffect,
+  useLayoutEffect,
+  useState,
+  useRef,
+  useCallback,
+  useMemo,
+  type ReactNode,
+} from 'react';
 import { useSearchParams, Link } from 'react-router-dom';
 
-import { TABLE_COLUMN_DEFINITIONS, formatAlertMessage } from '../../../shared/contracts';
+import {
+  DEFAULT_MANUAL_DECISION_DURATION,
+  TABLE_COLUMN_DEFINITIONS,
+  formatAlertMessage,
+} from '../../../shared/contracts';
 import {
   compileDecisionSearch,
   getSearchDateRange,
   getSearchHelpDefinition,
+  getSearchFacetSelection,
   replaceSearchDateRange,
   replaceSearchFacetSelection,
   serializeSearchNode,
@@ -26,7 +41,11 @@ import {
 } from '../../../shared/search';
 import { AddDecisionModal } from '../components/AddDecisionModal';
 import { CollapsibleSearchControls } from '../components/CollapsibleSearchControls';
+import { CompactRow, type CompactRowDetail } from '../components/CompactRow';
+import { CompactTableToggle } from '../components/CompactTableToggle';
 import { CountryFlag } from '../components/CountryFlag';
+import { ExternalLinksMenu } from '../components/ExternalLinksMenu';
+import { FilterContextAction } from '../components/FilterBar';
 import { HighlightedSearchInput } from '../components/HighlightedSearchInput';
 import {
   QuickFilterDisabledNotice,
@@ -45,6 +64,7 @@ import { HorizontalScrollArea } from '../components/ui/HorizontalScrollArea';
 import { Modal } from '../components/ui/Modal';
 import { ResizableColumnHeader, TableColumnGroup } from '../components/ui/ResizableColumnHeader';
 import { useRefresh } from '../contexts/useRefresh';
+import { setAlertInstance } from '../lib/alertLocation';
 import {
   deleteDecision,
   bulkDeleteDecisions,
@@ -54,6 +74,11 @@ import {
 } from '../lib/api';
 import { getBrowserTimeZone, useDateTime } from '../lib/dateTime';
 import { getDecisionExpirationState } from '../lib/decisionExpiration';
+import {
+  decisionExternalLinkRecord,
+  resolveExternalLinks,
+  useExternalLinks,
+} from '../lib/externalLinks';
 import { useI18n, type I18nContextValue } from '../lib/i18n';
 import { getQuickFilterCompatibility } from '../lib/quickFilterCompatibility';
 import {
@@ -77,10 +102,12 @@ import {
   loadStoredTableColumnOrders,
   loadStoredTableColumnPreferences,
   saveStoredTableColumnPreferences,
+  RESULT_TABLE_CLASS_NAME,
   STICKY_ACTIONS_CELL_CLASS_NAME,
   STICKY_ACTIONS_EXPIRED_CELL_CLASS_NAME,
   STICKY_ACTIONS_HEADER_CLASS_NAME,
 } from '../lib/tableColumns';
+import { useCompactTable } from '../lib/useCompactTable';
 import { useTableColumnWidths, type TableLayoutColumn } from '../lib/useTableColumnWidths';
 import { getCountryCodesMatchingName, getCountryName } from '../lib/utils';
 import type {
@@ -96,7 +123,8 @@ import type {
 } from '../types';
 
 type DecisionDeleteAction =
-  | { kind: 'single'; ref: InstanceEntityRef }
+  // ownerInstanceId is the instance the decision reported itself, unset for responses without one.
+  | { kind: 'single'; ref: InstanceEntityRef; ownerInstanceId?: string }
   | { kind: 'selected'; refs: InstanceEntityRef[] }
   | { kind: 'ip'; ip: string };
 
@@ -231,7 +259,7 @@ function combineDeleteResults(results: BulkDeleteResult[]): BulkDeleteResult {
 
 export function Decisions() {
   const { language, t } = useI18n();
-  const { timeZone } = useDateTime();
+  const { formatDateTime, timeZone } = useDateTime();
   const { refreshSignal } = useRefresh();
   const [facetRefreshKey, setFacetRefreshKey] = useState(refreshSignal);
   const [searchParams, setSearchParams] = useSearchParams();
@@ -251,12 +279,18 @@ export function Decisions() {
   const [lookbackHours, setLookbackHours] = useState(168);
   const [simulationsEnabled, setSimulationsEnabled] = useState(false);
   const [canManageEnforcement, setCanManageEnforcement] = useState(false);
+  // Operators may delete single decisions without the rest of the enforcement actions.
+  const [canDeleteDecision, setCanDeleteDecision] = useState(false);
   const [multipleInstances, setMultipleInstances] = useState(false);
   const [instanceNames, setInstanceNames] = useState<Record<string, string>>({});
   const [instances, setInstances] = useState<InstanceSummary[]>([]);
+  const [defaultDecisionDuration, setDefaultDecisionDuration] = useState(
+    DEFAULT_MANUAL_DECISION_DURATION,
+  );
   const [tableColumnPreferences, setTableColumnPreferences] = useState<TableColumnPreferences>(() =>
     loadStoredTableColumnPreferences(),
   );
+  const { phone, compact, setCompact } = useCompactTable('decisions');
   const [showColumnsModal, setShowColumnsModal] = useState(false);
   const [searchDraft, setSearchDraft] = useState(initialQueryParam);
   const [debouncedSearchDraft, setDebouncedSearchDraft] = useState(initialQueryParam);
@@ -279,6 +313,8 @@ export function Decisions() {
   const [pendingDeleteErrorInfo, setPendingDeleteErrorInfo] = useState<ErrorInfo | null>(null);
   const [retryCleanupInstances, setRetryCleanupInstances] = useState<InstanceOperationResult[]>([]);
   const alertIdFilter = searchParams.get('alert_id');
+  // Limits an alert filter to the alert's own instance without changing the page's instance scope.
+  const alertInstanceFilter = alertIdFilter ? searchParams.get('alert_instance') : null;
   const queryParam = searchParams.get('q');
   useRecentFilter(queryParam ?? '', 'decisions', quickFiltersOpen);
   const dateStartParam = searchParams.get('dateStart') ?? '';
@@ -314,9 +350,11 @@ export function Decisions() {
     lookbackHours: number;
     simulationsEnabled: boolean;
     canManageEnforcement: boolean;
+    canDeleteDecision: boolean;
     multipleInstances: boolean;
     instanceNames: Record<string, string>;
     instances: InstanceSummary[];
+    defaultDecisionDuration: string;
   } | null>(null);
   const hasLoadedDecisionsRef = useRef(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -392,12 +430,229 @@ export function Decisions() {
     [],
   );
   const visibleDecisionColumnCount = visibleDecisionColumns.length;
-  const decisionTableColSpan = visibleDecisionColumnCount + (canManageEnforcement ? 2 : 0);
+  const externalLinks = useExternalLinks('decision');
+  const hasExternalLinks = externalLinks.length > 0;
+  // External links are offered to every role, so the actions column also shows for viewers when there are any.
+  const showDecisionActions = !compact && (canDeleteDecision || hasExternalLinks);
+  const decisionTableColSpan = compact
+    ? 1 + Number(canManageEnforcement)
+    : visibleDecisionColumnCount + Number(canManageEnforcement) + Number(showDecisionActions);
+  const decisionLinksFor = (decision: DecisionListItem) =>
+    hasExternalLinks
+      ? resolveExternalLinks(externalLinks, decisionExternalLinkRecord(decision))
+      : [];
+  // The compact view fills its two lines from the selected columns and lists the rest below them.
+  const compactDecisionSlots = useMemo(() => {
+    const visible = new Set(visibleDecisionColumns);
+    return {
+      start: (['source', 'scenario'] as TableColumnId[]).filter((columnId) =>
+        visible.has(columnId),
+      ),
+      end: (['expiration', 'action'] as TableColumnId[]).filter((columnId) =>
+        visible.has(columnId),
+      ),
+    };
+  }, [visibleDecisionColumns]);
+  const compactDecisionHeader = [compactDecisionSlots.start[0], compactDecisionSlots.end[0]].map(
+    (columnId) => (columnId ? t(`tableColumns.${columnId}`) : ''),
+  );
+  const buildAlertHref = (decision: DecisionListItem) => {
+    const params = new URLSearchParams({ id: String(decision.detail.alert_id) });
+    setAlertInstance(params, decision.instance_id || 'default', searchParams.get('instance'));
+    return `/alerts?${params.toString()}`;
+  };
+  const renderAlertLink = (decision: DecisionListItem) => (
+    <Link
+      to={buildAlertHref(decision)}
+      onClick={(event) => event.stopPropagation()}
+      className="bg-primary-50 dark:bg-primary-900/20 text-primary-700 dark:text-primary-300 hover:bg-primary-100 dark:hover:bg-primary-900/30 border-primary-200 dark:border-primary-800 inline-flex items-center gap-1 rounded-md border px-1.5 py-1 transition-colors"
+      title={t('pages.decisions.viewAlert', { id: decision.detail.alert_id })}
+    >
+      <Shield size={14} className="fill-current" aria-hidden="true" />
+      <span className="text-xs font-semibold">{t('tableColumns.alert')}</span>
+      <ExternalLink size={12} className="ml-0.5" aria-hidden="true" />
+    </Link>
+  );
+  const renderCompactDecision = (
+    decision: DecisionListItem,
+    isExpired: boolean,
+    decisionDuration: string,
+  ) => {
+    const country =
+      decision.detail.country && decision.detail.country !== 'Unknown'
+        ? decision.detail.country
+        : undefined;
+    const showSource = compactDecisionSlots.start.includes('source');
+    const renderSlot = (columnId: TableColumnId | undefined) => {
+      switch (columnId) {
+        case 'source':
+          return (
+            <>
+              {country && visibleDecisionColumns.includes('country') && (
+                <span title={getCountryName(country, language) || country}>
+                  <CountryFlag code={country} />
+                </span>
+              )}
+              <span className="font-mono font-semibold wrap-anywhere">{decision.value}</span>
+            </>
+          );
+        case 'scenario':
+          return (
+            <span className="truncate" title={decision.detail.reason}>
+              {decision.detail.reason?.split('/').pop() || '—'}
+            </span>
+          );
+        case 'expiration':
+          return isExpired ? t('pages.decisions.expired') : decisionDuration;
+        case 'action':
+          return <Badge variant="danger">{decision.detail.action || 'ban'}</Badge>;
+        default:
+          return undefined;
+      }
+    };
+
+    const details: CompactRowDetail[] = [];
+    let alertLink: ReactNode;
+    for (const columnId of visibleDecisionColumns) {
+      const label = t(`tableColumns.${columnId}`);
+      switch (columnId) {
+        case 'instance':
+          details.push({
+            id: columnId,
+            srLabel: label,
+            content: (
+              <Badge variant="secondary">
+                {decision.instance_name || decision.instance_id || 'default'}
+              </Badge>
+            ),
+          });
+          break;
+        case 'id':
+          details.push({
+            id: columnId,
+            srLabel: label,
+            content: <span className="font-mono">#{decision.id}</span>,
+          });
+          break;
+        case 'time':
+          details.push({
+            id: columnId,
+            srLabel: label,
+            content: formatDateTime(decision.created_at),
+          });
+          break;
+        case 'message': {
+          const message = formatAlertMessage(decision.message);
+          if (message)
+            details.push({ id: columnId, label, content: <span title={message}>{message}</span> });
+          break;
+        }
+        case 'kind':
+          if (decision.kind) details.push({ id: columnId, label, content: decision.kind });
+          break;
+        case 'country':
+          if (country && !showSource) {
+            details.push({
+              id: columnId,
+              srLabel: label,
+              content: (
+                <>
+                  <CountryFlag code={country} className="me-1 inline-block align-middle" />
+                  {getCountryName(country, language)}
+                </>
+              ),
+            });
+          }
+          break;
+        case 'region':
+          if (decision.detail.region)
+            details.push({ id: columnId, label, content: decision.detail.region });
+          break;
+        case 'city':
+          if (decision.detail.city)
+            details.push({ id: columnId, label, content: decision.detail.city });
+          break;
+        case 'as':
+          if (decision.detail.as && decision.detail.as !== 'Unknown')
+            details.push({
+              id: columnId,
+              label,
+              content: <span title={decision.detail.as}>{decision.detail.as}</span>,
+            });
+          break;
+        case 'target':
+          if (decision.detail.target) {
+            details.push({
+              id: columnId,
+              label,
+              content: (
+                <TargetDisplay
+                  target={decision.detail.target}
+                  targetCount={decision.detail.target_count}
+                />
+              ),
+            });
+          }
+          break;
+        case 'machine':
+          if (decision.machine) details.push({ id: columnId, label, content: decision.machine });
+          break;
+        case 'origin':
+          if (decision.detail.origin)
+            details.push({ id: columnId, label, content: decision.detail.origin });
+          break;
+        case 'alert':
+          if (decision.detail.alert_id) alertLink = renderAlertLink(decision);
+          break;
+        default:
+          break;
+      }
+    }
+    if (simulationsEnabled && isSimulatedDecision(decision)) {
+      details.push({
+        id: 'simulation',
+        content: <Badge variant="warning">{t('pages.dashboard.simulation')}</Badge>,
+      });
+    }
+    const compactLinks = decisionLinksFor(decision);
+    const showCompactDelete = canDeleteDecision && !canManageEnforcement;
+
+    return (
+      <CompactRow
+        lead={renderSlot(compactDecisionSlots.start[0])}
+        leadEnd={renderSlot(compactDecisionSlots.end[0])}
+        sub={renderSlot(compactDecisionSlots.start[1])}
+        subEnd={renderSlot(compactDecisionSlots.end[1])}
+        details={details}
+        actions={
+          showCompactDelete || compactLinks.length > 0 ? (
+            <>
+              {alertLink}
+              <ExternalLinksMenu
+                links={compactLinks}
+                subject={t('components.externalLinks.subjectDecision', { id: decision.id })}
+              />
+              {showCompactDelete && renderDeleteDecisionButton(decision, isExpired)}
+            </>
+          ) : (
+            alertLink
+          )
+        }
+      />
+    );
+  };
   const decisionTableRef = useRef<HTMLTableElement>(null);
   const decisionColumnWidths = useTableColumnWidths('decisions', decisionTableRef, [
-    ...(canManageEnforcement ? [{ id: 'select', fixedWidth: 64 }] : []),
+    ...(canManageEnforcement ? [{ id: 'select', fixedWidth: 40 }] : []),
     ...visibleDecisionColumns.map((id): TableLayoutColumn => ({ id })),
-    ...(canManageEnforcement ? [{ id: 'actions', fixedWidth: 128 }] : []),
+    ...(showDecisionActions
+      ? [
+          {
+            id: 'actions',
+            fixedWidth: (canDeleteDecision ? 104 : 48) + (hasExternalLinks ? 40 : 0),
+          },
+        ]
+      : []),
   ]);
   const cancelSearchDebounce = useCallback(() => {
     if (searchDebounceTimeoutRef.current !== null) {
@@ -413,7 +668,7 @@ export function Decisions() {
       };
       const browserTimeZone = getBrowserTimeZone();
       if (browserTimeZone) filters.browser_tz = browserTimeZone;
-      filters.instance = searchParams.get('instance') || 'all';
+      filters.instance = alertInstanceFilter || searchParams.get('instance') || 'all';
       if (appliedQuery) filters.q = appliedQuery;
       if (dateStartParam) filters.dateStart = dateStartParam;
       if (dateEndParam) filters.dateEnd = dateEndParam;
@@ -425,6 +680,7 @@ export function Decisions() {
     },
     [
       alertIdFilter,
+      alertInstanceFilter,
       appliedQuery,
       dateEndParam,
       dateStartParam,
@@ -787,20 +1043,27 @@ export function Decisions() {
       lookbackHours: configData.lookback_hours,
       simulationsEnabled: configData.simulations_enabled === true,
       canManageEnforcement: configData.permissions?.can_manage_enforcement !== false,
+      canDeleteDecision:
+        configData.permissions?.can_delete_decision ??
+        configData.permissions?.can_manage_enforcement !== false,
       multipleInstances: (configData.instances?.length || 0) > 1,
       instanceNames: Object.fromEntries(
         (configData.instances || []).map((instance) => [instance.id, instance.name]),
       ),
       instances: configData.instances || [],
+      defaultDecisionDuration:
+        configData.manual_decision_default_duration || DEFAULT_MANUAL_DECISION_DURATION,
     };
 
     configRef.current = nextConfig;
     setLookbackHours(nextConfig.lookbackHours);
     setSimulationsEnabled(nextConfig.simulationsEnabled);
     setCanManageEnforcement(nextConfig.canManageEnforcement);
+    setCanDeleteDecision(nextConfig.canDeleteDecision);
     setMultipleInstances(nextConfig.multipleInstances);
     setInstanceNames(nextConfig.instanceNames);
     setInstances(nextConfig.instances);
+    setDefaultDecisionDuration(nextConfig.defaultDecisionDuration);
 
     return nextConfig;
   }, []);
@@ -1126,8 +1389,33 @@ export function Decisions() {
   // Trigger modal instead of window.confirm
   const requestDelete = (decision: DecisionListItem) => {
     setPendingDeleteErrorInfo(null);
-    setPendingDeleteAction({ kind: 'single', ref: decisionRef(decision) });
+    setPendingDeleteAction({
+      kind: 'single',
+      ref: decisionRef(decision),
+      ownerInstanceId: decision.instance_id || undefined,
+    });
   };
+
+  function renderDeleteDecisionButton(decision: DecisionListItem, isExpired: boolean) {
+    return (
+      <button
+        onClick={(e) => {
+          e.stopPropagation();
+          requestDelete(decision);
+        }}
+        disabled={isExpired}
+        className={`relative z-10 cursor-pointer rounded-md p-2 transition-colors ${isExpired ? 'cursor-not-allowed bg-gray-100 text-gray-300 dark:bg-gray-800 dark:text-gray-600' : 'text-red-600 hover:bg-red-50 hover:text-red-900 dark:text-red-400 dark:hover:bg-red-900/20 dark:hover:text-red-300'}`}
+        title={
+          isExpired ? t('pages.decisions.alreadyExpired') : t('pages.decisions.deleteDecision')
+        }
+        aria-label={
+          isExpired ? t('pages.decisions.alreadyExpired') : t('pages.decisions.deleteDecision')
+        }
+      >
+        <Trash2 size={16} />
+      </button>
+    );
+  }
 
   const confirmDelete = async () => {
     if (!pendingDeleteAction) return;
@@ -1139,11 +1427,14 @@ export function Decisions() {
 
       if (pendingDeleteAction.kind === 'single') {
         const instanceScope = searchParams.get('instance');
+        // Name the decision's own instance whenever it reports one: an account limited to one
+        // instance sees a single instance here even when the server has several configured.
         await deleteDecision(
           pendingDeleteAction.ref.id,
-          multipleInstances || (instanceScope && instanceScope !== 'all')
-            ? pendingDeleteAction.ref.instance_id
-            : undefined,
+          pendingDeleteAction.ownerInstanceId ??
+            (multipleInstances || (instanceScope && instanceScope !== 'all')
+              ? pendingDeleteAction.ref.instance_id
+              : undefined),
         );
         setSelectedDecisionIds((prev) =>
           prev.filter(
@@ -1252,7 +1543,8 @@ export function Decisions() {
       skipSearchParamSyncRef.current = currentQuery === query ? null : query;
       if (currentQuery !== query) {
         const nextParams = new URLSearchParams(searchParams);
-        nextParams.set('q', query);
+        if (query) nextParams.set('q', query);
+        else nextParams.delete('q');
         setSearchParams(nextParams);
       }
     },
@@ -1304,21 +1596,37 @@ export function Decisions() {
   const removeParam = (key: string) => {
     const newParams = new URLSearchParams(searchParams);
     newParams.delete(key);
+    if (key === 'alert_id') newParams.delete('alert_instance');
     setSearchParams(newParams);
   };
 
   const toggleExpired = () => {
-    const newValue = !includeExpiredParam;
-
-    // Update URL params
-    const newParams = new URLSearchParams(searchParams);
-    if (newValue) {
-      newParams.set('include_expired', 'true');
-    } else {
-      newParams.delete('include_expired');
+    // An explicit expiration facet would otherwise override the toolbar toggle.
+    if (compiledSearch.ok && quickFilterCompatibility.compatible) {
+      const status = getSearchFacetSelection(compiledSearch.ast, 'status');
+      if (status.included.length || status.excluded.length) {
+        applyFacetSelection('status', {
+          included: includeExpiredParam ? [] : ['active', 'expired'],
+          excluded: [],
+        });
+        return;
+      }
     }
-    setSearchParams(newParams);
+    const next = new URLSearchParams(searchParams);
+    if (includeExpiredParam) next.delete('include_expired');
+    else next.set('include_expired', 'true');
+    setSearchParams(next);
   };
+
+  const toggleDuplicates = () => {
+    const next = new URLSearchParams(searchParams);
+    if (showDuplicates) next.delete('hide_duplicates');
+    else next.set('hide_duplicates', 'false');
+    setSearchParams(next);
+  };
+
+  const visibilityButtonClass =
+    'inline-flex h-[42px] items-center justify-center gap-2 bg-white px-2 min-[380px]:px-2.5 text-sm font-medium text-gray-600 transition-colors hover:bg-gray-50 focus-visible:-outline-offset-2 aria-pressed:bg-primary-50 aria-pressed:text-primary-700 sm:px-3 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700 dark:aria-pressed:bg-primary-900/40 dark:aria-pressed:text-primary-300';
 
   const filteredDecisions = decisions;
   const visibleExpiredDecisionIds = new Set(
@@ -1391,6 +1699,7 @@ export function Decisions() {
     dateRange: quickFilterDateRange,
     onDateRangeChange: applyDateRange,
     onClearAll: clearQuickFilters,
+    onResetQuery: appliedQuery ? clearFilter : undefined,
     lookbackHours,
     simulation: simulationsEnabled
       ? { value: quickFilterSimulation, onChange: applySimulationSelection }
@@ -1404,211 +1713,173 @@ export function Decisions() {
   };
 
   return (
-    <div className="space-y-6">
-      <div
-        data-testid="decisions-summary"
-        className="flex min-h-[1.5rem] items-center justify-between gap-3 text-sm text-gray-500"
-      >
-        <span>{summaryText}</span>
-        <span
-          className={`inline-flex items-center gap-2 text-xs transition-opacity ${backgroundLoading ? 'opacity-100' : 'opacity-0'}`}
-          aria-live="polite"
-        >
-          <span className="bg-primary-500 h-2 w-2 animate-pulse rounded-full" aria-hidden="true" />
-          {t('common.refreshing')}
-        </span>
-      </div>
-
-      {canManageEnforcement && (
-        <div className="flex items-center gap-3">
-          <button
-            onClick={openAddDecision}
-            className="bg-primary-600 hover:bg-primary-700 flex items-center gap-2 rounded-md px-4 py-2 text-sm font-medium text-white transition-colors"
-          >
-            <Gavel size={16} />
-            {t('pages.decisions.addDecision')}
-          </button>
-          <button
-            onClick={() => {
-              setPendingDeleteErrorInfo(null);
-              setPendingDeleteAction({ kind: 'selected', refs: selectedFilteredDecisionRefs });
-            }}
-            disabled={selectedDecisionCount === 0}
-            className="rounded-md bg-red-600 px-3 py-2 text-sm font-medium text-white transition-colors hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {t('pages.decisions.deleteSelected')}
-          </button>
-        </div>
-      )}
-
+    <div className="space-y-4">
       {/* Error Message */}
       {errorInfo && <ErrorBanner errorInfo={errorInfo} onDismiss={() => setErrorInfo(null)} />}
 
-      {/* Show active filters */}
-      {(includeExpiredParam ||
-        !includeExpiredParam ||
-        appliedQuery ||
-        alertIdFilter ||
-        (simulationsEnabled && simulationFilter !== 'all')) && (
-        <div className="flex flex-wrap gap-2">
-          {appliedQuery && (
-            <Badge variant="secondary" className="flex max-w-full items-center gap-1">
-              <span className="font-semibold">{t('common.search')}:</span>
-              <span className="max-w-[320px] truncate font-mono text-xs">{appliedQuery}</span>
-              <button
-                onClick={() => {
-                  const nextParams = new URLSearchParams(searchParams);
-                  nextParams.delete('q');
-                  cancelSearchDebounce();
-                  setSearchDraft('');
-                  setDebouncedSearchDraft('');
-                  setSearchParams(nextParams);
-                }}
-                className="ml-1 hover:text-red-500"
-              >
-                &times;
-              </button>
-            </Badge>
-          )}
-          {!includeExpiredParam && (
-            <Badge variant="secondary" className="flex items-center gap-1">
-              <span className="font-semibold">{t('common.hide')}:</span> {t('common.inactive')}
-              <button onClick={toggleExpired} className="ml-1 hover:text-red-500">
-                &times;
-              </button>
-            </Badge>
-          )}
-          {!showDuplicates && (
-            <Badge variant="secondary" className="flex items-center gap-1">
-              <span className="font-semibold">{t('common.hide')}:</span>{' '}
-              {t('pages.decisions.duplicates')}
-              <button
-                onClick={() => {
-                  const newParams = new URLSearchParams(searchParams);
-                  newParams.set('hide_duplicates', 'false');
-                  setSearchParams(newParams);
-                }}
-                className="ml-1 hover:text-red-500"
-              >
-                &times;
-              </button>
-            </Badge>
-          )}
-          {alertIdFilter && (
-            <Badge variant="secondary" className="flex max-w-full items-center gap-1">
-              <span className="font-semibold">{t('tableColumns.alert')}:</span>
-              <span className="max-w-[320px] truncate" title={alertIdFilter}>
-                #{alertIdFilter.split(',').join(', #')}
-              </span>
-              <button onClick={() => removeParam('alert_id')} className="ml-1 hover:text-red-500">
-                &times;
-              </button>
-            </Badge>
-          )}
-          {simulationsEnabled && simulationFilter !== 'all' && (
-            <Badge variant="secondary" className="flex items-center gap-1">
-              <span className="font-semibold">{t('pages.dashboard.simulation')}:</span>{' '}
-              {simulationFilter}
-              <button onClick={() => removeParam('simulation')} className="ml-1 hover:text-red-500">
-                &times;
-              </button>
-            </Badge>
-          )}
-
-          {/* Show Reset button if we have any active filters OR if we are showing expired/duplicates (non-default state) */}
-          {(appliedQuery ||
-            alertIdFilter ||
-            includeExpiredParam ||
-            showDuplicates ||
-            (simulationsEnabled && simulationFilter !== 'all')) && (
+      <div className="flex flex-wrap items-start gap-x-1.5 gap-y-2 min-[380px]:gap-x-2 sm:flex-nowrap max-[380px]:[&_button.min-h-11]:min-w-9 max-[380px]:[&_button.min-h-11]:px-2">
+        <button
+          type="button"
+          onClick={() => {
+            setShowColumnsModal(true);
+          }}
+          className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-md border border-gray-300 bg-white px-3 text-gray-600 transition-colors hover:bg-gray-50 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700"
+          aria-label={t('components.tableColumns.chooseDecisionColumns')}
+          title={t('components.tableColumns.chooseColumns')}
+        >
+          <Columns3 size={18} />
+        </button>
+        <div className="mr-auto inline-flex shrink-0 divide-x divide-gray-300 overflow-hidden rounded-md border border-gray-300 dark:divide-gray-700 dark:border-gray-700">
+          <button
+            type="button"
+            className={visibilityButtonClass}
+            aria-label={t('pages.decisions.showInactive')}
+            title={t('pages.decisions.showInactive')}
+            aria-pressed={includeExpiredParam}
+            onClick={toggleExpired}
+          >
+            <History size={18} aria-hidden="true" />
+            <span className="hidden lg:inline">{t('common.inactive')}</span>
+          </button>
+          {!alertIdFilter && (
             <button
-              onClick={clearFilter}
-              className="text-xs text-gray-500 underline hover:text-gray-900 dark:hover:text-gray-300"
+              type="button"
+              className={visibilityButtonClass}
+              aria-label={t('pages.decisions.showDuplicates')}
+              title={t('pages.decisions.showDuplicates')}
+              aria-pressed={showDuplicates}
+              onClick={toggleDuplicates}
             >
-              {t('common.resetAllFilters')}
+              <Copy size={18} aria-hidden="true" />
+              <span className="hidden lg:inline">{t('pages.decisions.duplicates')}</span>
             </button>
           )}
         </div>
-      )}
-
-      <div className="space-y-2">
-        <div className="flex flex-wrap items-start gap-x-1.5 gap-y-2 min-[360px]:gap-x-2 sm:flex-nowrap">
-          <button
-            type="button"
-            onClick={() => setShowColumnsModal(true)}
-            className="mr-auto inline-flex min-h-11 min-w-11 items-center justify-center rounded-md border border-gray-300 bg-white px-3 text-gray-600 transition-colors hover:bg-gray-50 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700"
-            aria-label={t('components.tableColumns.chooseDecisionColumns')}
-            title={t('components.tableColumns.chooseColumns')}
+        <div className="contents sm:ml-auto sm:flex sm:min-w-0 sm:flex-1 sm:items-start sm:justify-end sm:gap-2 lg:ml-2">
+          <CollapsibleSearchControls
+            inputRef={searchInputRef}
+            onHelp={() => setShowSearchSyntaxModal(true)}
+            query={searchDraft}
+            onClear={() => applySavedFilter('')}
+            footer={
+              queryError || quickFilterDisabledReason ? (
+                <div className="space-y-1">
+                  {queryError && (
+                    <p
+                      id="decisions-search-error"
+                      className="text-xs text-red-600 dark:text-red-400"
+                    >
+                      {t('common.searchSyntaxError', {
+                        position: queryError.position + 1,
+                        message: queryError.message,
+                      })}
+                    </p>
+                  )}
+                  {quickFilterDisabledReason && (
+                    <QuickFilterDisabledNotice reason={quickFilterDisabledReason} />
+                  )}
+                </div>
+              ) : undefined
+            }
           >
-            <Columns3 size={18} />
-          </button>
-          <div className="contents sm:ml-auto sm:flex sm:min-w-0 sm:flex-1 sm:items-start sm:justify-end sm:gap-2">
-            <CollapsibleSearchControls
-              inputRef={searchInputRef}
-              onHelp={() => setShowSearchSyntaxModal(true)}
-              forceExpanded={Boolean(quickFilterDisabledReason)}
-              stackInputOnMobile
-              footer={
-                queryError || quickFilterDisabledReason ? (
-                  <div className="space-y-1">
-                    {queryError && (
-                      <p
-                        id="decisions-search-error"
-                        className="text-xs text-red-600 dark:text-red-400"
-                      >
-                        {t('common.searchSyntaxError', {
-                          position: queryError.position + 1,
-                          message: queryError.message,
-                        })}
-                      </p>
-                    )}
-                    {quickFilterDisabledReason && (
-                      <QuickFilterDisabledNotice reason={quickFilterDisabledReason} />
-                    )}
-                  </div>
-                ) : undefined
-              }
-            >
-              <HighlightedSearchInput
-                ref={searchInputRef}
-                searchPage="decisions"
-                showSearchIcon={false}
-                containerClassName="sm:rounded-r-none"
-                className="sm:rounded-r-none"
-                searchFeatures={searchValidationFeatures}
-                placeholder={t('pages.decisions.filterPlaceholder')}
-                value={searchDraft}
-                error={queryError}
-                onChange={(e) => {
-                  searchDraftRef.current = e.target.value;
-                  setSearchDraft(e.target.value);
-                  updateSearchSelectionFromInput(e.target);
-                }}
-                onClick={(e) => updateSearchSelectionFromInput(e.currentTarget)}
-                onKeyUp={(e) => updateSearchSelectionFromInput(e.currentTarget)}
-                onSelect={(e) => updateSearchSelectionFromInput(e.currentTarget)}
-                aria-invalid={queryError ? 'true' : 'false'}
-                aria-describedby={queryError ? 'decisions-search-error' : undefined}
-              />
-            </CollapsibleSearchControls>
-            <SavedFiltersMenu page="decisions" query={searchDraft} onApply={applySavedFilter} />
-            <QuickFilters {...quickFilterProps} onOpenChange={setQuickFiltersOpen} />
-          </div>
+            <HighlightedSearchInput
+              ref={searchInputRef}
+              searchPage="decisions"
+              showSearchIcon={false}
+              containerClassName="rounded-r-none"
+              className="rounded-r-none"
+              searchFeatures={searchValidationFeatures}
+              placeholder={t('pages.decisions.filterPlaceholder')}
+              value={searchDraft}
+              error={queryError}
+              onChange={(e) => {
+                searchDraftRef.current = e.target.value;
+                setSearchDraft(e.target.value);
+                updateSearchSelectionFromInput(e.target);
+              }}
+              onClick={(e) => updateSearchSelectionFromInput(e.currentTarget)}
+              onKeyUp={(e) => updateSearchSelectionFromInput(e.currentTarget)}
+              onSelect={(e) => updateSearchSelectionFromInput(e.currentTarget)}
+              aria-invalid={queryError ? 'true' : 'false'}
+              aria-describedby={queryError ? 'decisions-search-error' : undefined}
+            />
+          </CollapsibleSearchControls>
+          <SavedFiltersMenu page="decisions" query={searchDraft} onApply={applySavedFilter} />
+          <QuickFilters {...quickFilterProps} onOpenChange={setQuickFiltersOpen} />
         </div>
       </div>
 
       <div className="acrylic overflow-clip rounded-lg border" aria-busy={tableBusy}>
+        <div
+          data-testid="decisions-summary"
+          className="flex min-h-[1.5rem] flex-wrap items-center justify-end gap-x-2 gap-y-3 px-3 py-3 text-xs text-gray-600 sm:gap-y-1 sm:px-4 sm:py-3 sm:text-sm dark:text-gray-300"
+        >
+          {/* On phones the result count gets its own row below the buttons */}
+          <div className="order-last flex basis-full flex-wrap items-center gap-x-2 gap-y-1 sm:contents">
+            <span className="mr-auto">{summaryText}</span>
+            {alertIdFilter && (
+              <FilterContextAction
+                label={`${t('tableColumns.alert')} #${alertIdFilter.split(',').join(', #')}`}
+                onClear={() => removeParam('alert_id')}
+              />
+            )}
+            {simulationFilter !== 'all' && (
+              <FilterContextAction
+                label={t(
+                  simulationFilter === 'live' ? 'common.live' : 'pages.dashboard.simulation',
+                )}
+                onClear={() => removeParam('simulation')}
+              />
+            )}
+          </div>
+          {phone && <CompactTableToggle compact={compact} onChange={setCompact} />}
+          <span
+            className={`inline-flex items-center gap-2 text-xs transition-opacity ${backgroundLoading ? 'opacity-100' : 'opacity-0 max-sm:hidden'}`}
+            aria-live="polite"
+          >
+            <span
+              className="bg-primary-500 h-2 w-2 animate-pulse rounded-full"
+              aria-hidden="true"
+            />
+            {t('common.refreshing')}
+          </span>
+          {canManageEnforcement && (
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                onClick={() => {
+                  setPendingDeleteErrorInfo(null);
+                  setPendingDeleteAction({ kind: 'selected', refs: selectedFilteredDecisionRefs });
+                }}
+                aria-label={t('pages.decisions.deleteSelected')}
+                title={t('pages.decisions.deleteSelected')}
+                disabled={selectedDecisionCount === 0}
+                className="inline-flex shrink-0 items-center gap-2 rounded-md border border-red-300 px-2 py-2 text-sm font-medium text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:border-gray-200 disabled:bg-transparent disabled:text-gray-500 max-sm:size-9 max-sm:justify-center sm:px-3 dark:border-red-800 dark:text-red-400 dark:hover:bg-red-950/30 dark:disabled:border-gray-700 dark:disabled:text-gray-400"
+              >
+                <Trash2 size={15} className="max-sm:size-[18px]" aria-hidden="true" />
+                <span className="max-sm:sr-only">{t('pages.decisions.deleteSelected')}</span>
+              </button>
+              <button
+                onClick={openAddDecision}
+                title={t('pages.decisions.addDecision')}
+                className="bg-primary-600 hover:bg-primary-700 inline-flex shrink-0 items-center gap-2 rounded-md border border-transparent px-2 py-2 text-sm font-medium text-white transition-colors max-sm:size-9 max-sm:justify-center sm:px-3"
+              >
+                <Gavel size={15} className="max-sm:size-[18px]" aria-hidden="true" />
+                <span className="max-sm:sr-only">{t('pages.decisions.addDecision')}</span>
+              </button>
+            </div>
+          )}
+        </div>
         <HorizontalScrollArea>
           <table
             ref={decisionTableRef}
-            {...decisionColumnWidths.tableProps}
-            className="min-w-full divide-y divide-gray-200 dark:divide-gray-700"
+            {...(compact ? {} : decisionColumnWidths.tableProps)}
+            className={`${compact ? 'w-full table-fixed' : ''} ${RESULT_TABLE_CLASS_NAME}`}
           >
-            <TableColumnGroup columnWidths={decisionColumnWidths} />
+            {!compact && <TableColumnGroup columnWidths={decisionColumnWidths} />}
             <thead className="bg-gray-50 dark:bg-gray-900/50">
               <tr>
                 {canManageEnforcement && (
-                  <th className="px-6 py-3 text-left text-xs font-medium tracking-wider text-gray-500 uppercase dark:text-gray-400">
+                  <th className="w-10 py-3 text-left">
                     <input
                       ref={selectAllDecisionsRef}
                       type="checkbox"
@@ -1620,23 +1891,32 @@ export function Decisions() {
                     />
                   </th>
                 )}
-                {visibleDecisionColumns.map((columnId) => {
-                  const column = decisionColumnDefinitionById.get(columnId);
-                  if (!column) {
-                    return null;
-                  }
+                {compact ? (
+                  <th className="py-2 text-left text-xs text-gray-600 dark:text-gray-300">
+                    <div className="flex justify-between gap-2">
+                      <span className="truncate">{compactDecisionHeader[0]}</span>
+                      <span className="truncate">{compactDecisionHeader[1]}</span>
+                    </div>
+                  </th>
+                ) : (
+                  visibleDecisionColumns.map((columnId) => {
+                    const column = decisionColumnDefinitionById.get(columnId);
+                    if (!column) {
+                      return null;
+                    }
 
-                  return (
-                    <ResizableColumnHeader
-                      key={columnId}
-                      columnId={columnId}
-                      label={t(`tableColumns.${column.id}`, { defaultValue: column.label })}
-                      columnWidths={decisionColumnWidths}
-                      className="px-6 py-3 text-left text-xs font-medium tracking-wider text-gray-500 uppercase dark:text-gray-400"
-                    />
-                  );
-                })}
-                {canManageEnforcement && (
+                    return (
+                      <ResizableColumnHeader
+                        key={columnId}
+                        columnId={columnId}
+                        label={t(`tableColumns.${column.id}`, { defaultValue: column.label })}
+                        columnWidths={decisionColumnWidths}
+                        className="px-6 py-3 text-left text-xs font-medium tracking-wider text-gray-500 uppercase dark:text-gray-400"
+                      />
+                    );
+                  })
+                )}
+                {showDecisionActions && (
                   <th
                     className={`px-6 py-3 text-right text-xs font-medium tracking-wider text-gray-500 uppercase dark:text-gray-400 ${STICKY_ACTIONS_HEADER_CLASS_NAME}`}
                   >
@@ -1682,7 +1962,8 @@ export function Decisions() {
                   return (
                     <tr
                       key={`${rowKey}-${decision.detail.duration}`}
-                      className={rowClasses}
+                      aria-selected={isSelected}
+                      className={`${rowClasses} aria-selected:bg-primary-50 dark:aria-selected:bg-primary-900/40`}
                       ref={isLastElement ? lastDecisionElementRef : null}
                     >
                       {canManageEnforcement && (
@@ -1697,256 +1978,234 @@ export function Decisions() {
                           />
                         </td>
                       )}
-                      {visibleDecisionColumns.map((columnId) => {
-                        switch (columnId) {
-                          case 'instance':
-                            return (
-                              <td
-                                key={columnId}
-                                className="px-6 py-4 text-sm whitespace-nowrap text-gray-900 dark:text-gray-100"
-                              >
-                                <Badge variant="secondary">
-                                  {decision.instance_name || decision.instance_id || 'default'}
-                                </Badge>
-                              </td>
-                            );
-                          case 'id':
-                            return (
-                              <td
-                                key={columnId}
-                                className="px-6 py-4 font-mono text-sm whitespace-nowrap text-gray-900 dark:text-gray-100"
-                              >
-                                #{decision.id}
-                              </td>
-                            );
-                          case 'time':
-                            return (
-                              <td
-                                key={columnId}
-                                className="px-6 py-4 text-sm whitespace-nowrap text-gray-900 dark:text-gray-100"
-                              >
-                                <TimeDisplay timestamp={decision.created_at} />
-                              </td>
-                            );
-                          case 'scenario':
-                            return (
-                              <td
-                                key={columnId}
-                                className="max-w-[200px] px-6 py-4 text-sm text-gray-900 dark:text-gray-100"
-                                title={decision.detail.reason}
-                              >
-                                <ScenarioName
-                                  name={decision.detail.reason}
-                                  showLink={true}
-                                  simulated={simulationsEnabled && isSimulatedDecision(decision)}
-                                />
-                              </td>
-                            );
-                          case 'target':
-                            return (
-                              <td
-                                key={columnId}
-                                className="max-w-[180px] px-6 py-4 text-sm text-gray-900 dark:text-gray-100"
-                              >
-                                <TargetDisplay
-                                  target={decision.detail.target}
-                                  targetCount={decision.detail.target_count}
-                                />
-                              </td>
-                            );
-                          case 'country':
-                            return (
-                              <td
-                                key={columnId}
-                                className="px-6 py-4 align-middle text-sm text-gray-900 dark:text-gray-100"
-                              >
-                                {decision.detail.country &&
-                                decision.detail.country !== 'Unknown' ? (
-                                  <div
-                                    className="flex items-center gap-2"
-                                    title={decision.detail.country}
-                                  >
-                                    <CountryFlag code={decision.detail.country} />
-                                    <span>{getCountryName(decision.detail.country, language)}</span>
-                                  </div>
-                                ) : (
-                                  '-'
-                                )}
-                              </td>
-                            );
-                          case 'city':
-                            return (
-                              <td
-                                key={columnId}
-                                className="max-w-[160px] truncate px-6 py-4 text-sm text-gray-900 dark:text-gray-100"
-                                title={decision.detail.city}
-                              >
-                                {decision.detail.city || '-'}
-                              </td>
-                            );
-                          case 'region':
-                            return (
-                              <td
-                                key={columnId}
-                                className="max-w-[180px] truncate px-6 py-4 text-sm text-gray-900 dark:text-gray-100"
-                                title={decision.detail.region}
-                              >
-                                {decision.detail.region || '-'}
-                              </td>
-                            );
-                          case 'as':
-                            return (
-                              <td
-                                key={columnId}
-                                className="max-w-[150px] truncate px-6 py-4 text-sm text-gray-900 dark:text-gray-100"
-                                title={decision.detail.as}
-                              >
-                                {decision.detail.as && decision.detail.as !== 'Unknown'
-                                  ? decision.detail.as
-                                  : '-'}
-                              </td>
-                            );
-                          case 'source':
-                            return (
-                              <td
-                                key={columnId}
-                                className="max-w-[200px] truncate px-6 py-4 font-mono text-sm text-gray-900 dark:text-gray-100"
-                                title={decision.value}
-                              >
-                                {decision.value}
-                              </td>
-                            );
-                          case 'action':
-                            return (
-                              <td
-                                key={columnId}
-                                className="px-6 py-4 text-sm text-gray-900 dark:text-gray-100"
-                              >
-                                <Badge variant="danger">{decision.detail.action || 'ban'}</Badge>
-                              </td>
-                            );
-                          case 'expiration':
-                            return (
-                              <td
-                                key={columnId}
-                                className="px-6 py-4 text-sm whitespace-nowrap text-gray-900 dark:text-gray-100"
-                              >
-                                {isExpired ? '0s' : decisionDuration}
-                                {isExpired && (
-                                  <span className="ml-2 text-xs text-red-500 dark:text-red-400">
-                                    {t('pages.decisions.expired')}
-                                  </span>
-                                )}
-                              </td>
-                            );
-                          case 'machine':
-                            return (
-                              <td
-                                key={columnId}
-                                className="max-w-[120px] truncate px-6 py-4 text-sm text-gray-500 dark:text-gray-400"
-                                title={decision.machine}
-                              >
-                                {decision.machine || '-'}
-                              </td>
-                            );
-                          case 'origin':
-                            return (
-                              <td
-                                key={columnId}
-                                className="max-w-[120px] truncate px-6 py-4 text-sm text-gray-500 dark:text-gray-400"
-                                title={decision.detail.origin}
-                              >
-                                {decision.detail.origin || '-'}
-                              </td>
-                            );
-                          case 'message': {
-                            const message = formatAlertMessage(decision.message);
-                            return (
-                              <td
-                                key={columnId}
-                                className="max-w-[260px] truncate px-6 py-4 text-sm text-gray-900 dark:text-gray-100"
-                                title={message}
-                              >
-                                {message || '-'}
-                              </td>
-                            );
-                          }
-                          case 'kind':
-                            return (
-                              <td
-                                key={columnId}
-                                className="px-6 py-4 align-middle text-sm text-gray-900 dark:text-gray-100"
-                              >
-                                {decision.kind || '-'}
-                              </td>
-                            );
-                          case 'alert':
-                            return (
-                              <td key={columnId} className="px-6 py-4 text-sm whitespace-nowrap">
-                                {decision.detail.alert_id ? (
-                                  <Link
-                                    to={`/alerts?${new URLSearchParams({
-                                      id: String(decision.detail.alert_id),
-                                      instance: decision.instance_id || 'default',
-                                    }).toString()}`}
-                                    className="bg-primary-50 dark:bg-primary-900/20 text-primary-700 dark:text-primary-300 hover:bg-primary-100 dark:hover:bg-primary-900/30 border-primary-200 dark:border-primary-800 inline-flex items-center gap-2 rounded-full border px-2 py-1 transition-colors"
-                                    title={t('pages.decisions.viewAlert', {
-                                      id: decision.detail.alert_id,
-                                    })}
-                                  >
-                                    <Shield size={14} className="fill-current" />
-                                    <span className="text-xs font-semibold">
-                                      {t('tableColumns.alert')}
+                      {compact ? (
+                        <td>{renderCompactDecision(decision, isExpired, decisionDuration)}</td>
+                      ) : (
+                        visibleDecisionColumns.map((columnId) => {
+                          switch (columnId) {
+                            case 'instance':
+                              return (
+                                <td
+                                  key={columnId}
+                                  className="px-6 py-4 text-sm whitespace-nowrap text-gray-900 dark:text-gray-100"
+                                >
+                                  <Badge variant="secondary">
+                                    {decision.instance_name || decision.instance_id || 'default'}
+                                  </Badge>
+                                </td>
+                              );
+                            case 'id':
+                              return (
+                                <td
+                                  key={columnId}
+                                  className="px-6 py-4 font-mono text-sm whitespace-nowrap text-gray-900 dark:text-gray-100"
+                                >
+                                  #{decision.id}
+                                </td>
+                              );
+                            case 'time':
+                              return (
+                                <td
+                                  key={columnId}
+                                  className="px-6 py-4 text-sm whitespace-nowrap text-gray-900 dark:text-gray-100"
+                                >
+                                  <TimeDisplay timestamp={decision.created_at} />
+                                </td>
+                              );
+                            case 'scenario':
+                              return (
+                                <td
+                                  key={columnId}
+                                  className="max-w-[200px] px-6 py-4 text-sm text-gray-900 dark:text-gray-100"
+                                  title={decision.detail.reason}
+                                >
+                                  <ScenarioName
+                                    name={decision.detail.reason}
+                                    showLink={true}
+                                    simulated={simulationsEnabled && isSimulatedDecision(decision)}
+                                  />
+                                </td>
+                              );
+                            case 'target':
+                              return (
+                                <td
+                                  key={columnId}
+                                  className="max-w-[180px] px-6 py-4 text-sm text-gray-900 dark:text-gray-100"
+                                >
+                                  <TargetDisplay
+                                    target={decision.detail.target}
+                                    targetCount={decision.detail.target_count}
+                                  />
+                                </td>
+                              );
+                            case 'country':
+                              return (
+                                <td
+                                  key={columnId}
+                                  className="px-6 py-4 align-middle text-sm text-gray-900 dark:text-gray-100"
+                                >
+                                  {decision.detail.country &&
+                                  decision.detail.country !== 'Unknown' ? (
+                                    <div
+                                      className="flex items-center gap-2"
+                                      title={decision.detail.country}
+                                    >
+                                      <CountryFlag code={decision.detail.country} />
+                                      <span>
+                                        {getCountryName(decision.detail.country, language)}
+                                      </span>
+                                    </div>
+                                  ) : (
+                                    '-'
+                                  )}
+                                </td>
+                              );
+                            case 'city':
+                              return (
+                                <td
+                                  key={columnId}
+                                  className="max-w-[160px] truncate px-6 py-4 text-sm text-gray-900 dark:text-gray-100"
+                                  title={decision.detail.city}
+                                >
+                                  {decision.detail.city || '-'}
+                                </td>
+                              );
+                            case 'region':
+                              return (
+                                <td
+                                  key={columnId}
+                                  className="max-w-[180px] truncate px-6 py-4 text-sm text-gray-900 dark:text-gray-100"
+                                  title={decision.detail.region}
+                                >
+                                  {decision.detail.region || '-'}
+                                </td>
+                              );
+                            case 'as':
+                              return (
+                                <td
+                                  key={columnId}
+                                  className="max-w-[150px] truncate px-6 py-4 text-sm text-gray-900 dark:text-gray-100"
+                                  title={decision.detail.as}
+                                >
+                                  {decision.detail.as && decision.detail.as !== 'Unknown'
+                                    ? decision.detail.as
+                                    : '-'}
+                                </td>
+                              );
+                            case 'source':
+                              return (
+                                <td
+                                  key={columnId}
+                                  className="max-w-[200px] truncate px-6 py-4 font-mono text-sm text-gray-900 dark:text-gray-100"
+                                  title={decision.value}
+                                >
+                                  {decision.value}
+                                </td>
+                              );
+                            case 'action':
+                              return (
+                                <td
+                                  key={columnId}
+                                  className="px-6 py-4 text-sm text-gray-900 dark:text-gray-100"
+                                >
+                                  <Badge variant="danger">{decision.detail.action || 'ban'}</Badge>
+                                </td>
+                              );
+                            case 'expiration':
+                              return (
+                                <td
+                                  key={columnId}
+                                  className="px-6 py-4 text-sm whitespace-nowrap text-gray-900 dark:text-gray-100"
+                                >
+                                  {isExpired ? '0s' : decisionDuration}
+                                  {isExpired && (
+                                    <span className="ml-2 text-xs text-red-500 dark:text-red-400">
+                                      {t('pages.decisions.expired')}
                                     </span>
-                                    <ExternalLink size={12} className="ml-0.5" />
-                                  </Link>
-                                ) : (
-                                  <span className="text-gray-400">-</span>
-                                )}
-                              </td>
-                            );
-                          default:
-                            return null;
-                        }
-                      })}
-                      {canManageEnforcement && (
+                                  )}
+                                </td>
+                              );
+                            case 'machine':
+                              return (
+                                <td
+                                  key={columnId}
+                                  className="max-w-[120px] truncate px-6 py-4 text-sm text-gray-500 dark:text-gray-400"
+                                  title={decision.machine}
+                                >
+                                  {decision.machine || '-'}
+                                </td>
+                              );
+                            case 'origin':
+                              return (
+                                <td
+                                  key={columnId}
+                                  className="max-w-[120px] truncate px-6 py-4 text-sm text-gray-500 dark:text-gray-400"
+                                  title={decision.detail.origin}
+                                >
+                                  {decision.detail.origin || '-'}
+                                </td>
+                              );
+                            case 'message': {
+                              const message = formatAlertMessage(decision.message);
+                              return (
+                                <td
+                                  key={columnId}
+                                  className="max-w-[260px] truncate px-6 py-4 text-sm text-gray-900 dark:text-gray-100"
+                                  title={message}
+                                >
+                                  {message || '-'}
+                                </td>
+                              );
+                            }
+                            case 'kind':
+                              return (
+                                <td
+                                  key={columnId}
+                                  className="px-6 py-4 align-middle text-sm text-gray-900 dark:text-gray-100"
+                                >
+                                  {decision.kind || '-'}
+                                </td>
+                              );
+                            case 'alert':
+                              return (
+                                <td key={columnId} className="px-6 py-4 text-sm whitespace-nowrap">
+                                  {decision.detail.alert_id ? (
+                                    renderAlertLink(decision)
+                                  ) : (
+                                    <span className="text-gray-400">-</span>
+                                  )}
+                                </td>
+                              );
+                            default:
+                              return null;
+                          }
+                        })
+                      )}
+                      {showDecisionActions && (
                         <td
                           className={`px-6 py-4 text-right text-sm font-medium whitespace-nowrap ${isExpired ? STICKY_ACTIONS_EXPIRED_CELL_CLASS_NAME : STICKY_ACTIONS_CELL_CLASS_NAME}`}
                         >
                           <div className="flex items-center justify-end gap-2">
-                            {decision.value && (
+                            <ExternalLinksMenu
+                              links={decisionLinksFor(decision)}
+                              subject={t('components.externalLinks.subjectDecision', {
+                                id: decision.id,
+                              })}
+                            />
+                            {canManageEnforcement && decision.value && (
                               <button
                                 onClick={() => {
                                   setPendingDeleteErrorInfo(null);
                                   setPendingDeleteAction({ kind: 'ip', ip: decision.value || '' });
                                 }}
-                                className="relative z-10 cursor-pointer rounded-full p-2 text-red-600 transition-colors hover:bg-red-50 hover:text-red-900 dark:text-red-400 dark:hover:bg-red-900/20 dark:hover:text-red-300"
+                                className="relative z-10 cursor-pointer rounded-md p-2 text-red-600 transition-colors hover:bg-red-50 hover:text-red-900 dark:text-red-400 dark:hover:bg-red-900/20 dark:hover:text-red-300"
                                 title={t('common.deleteAllForIp', { value: decision.value })}
                                 aria-label={t('common.deleteAllForIp', { value: decision.value })}
                               >
                                 <ShieldBan size={16} aria-hidden="true" />
                               </button>
                             )}
-                            <button
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                requestDelete(decision);
-                              }}
-                              disabled={isExpired}
-                              className={`relative z-10 cursor-pointer rounded-full p-2 transition-colors ${isExpired ? 'cursor-not-allowed bg-gray-100 text-gray-300 dark:bg-gray-800 dark:text-gray-600' : 'text-red-600 hover:bg-red-50 hover:text-red-900 dark:text-red-400 dark:hover:bg-red-900/20 dark:hover:text-red-300'}`}
-                              title={
-                                isExpired
-                                  ? t('pages.decisions.alreadyExpired')
-                                  : t('pages.decisions.deleteDecision')
-                              }
-                              aria-label={
-                                isExpired
-                                  ? t('pages.decisions.alreadyExpired')
-                                  : t('pages.decisions.deleteDecision')
-                              }
-                            >
-                              <Trash2 size={16} />
-                            </button>
+                            {canDeleteDecision && renderDeleteDecisionButton(decision, isExpired)}
                           </div>
                         </td>
                       )}
@@ -2027,7 +2286,8 @@ export function Decisions() {
 
       {showAddModal && (
         <AddDecisionModal
-          initialDecision={{ ip: '', duration: '4h', reason: 'manual' }}
+          initialDecision={{ ip: '', duration: defaultDecisionDuration, reason: 'manual' }}
+          defaultDuration={defaultDecisionDuration}
           instances={instances}
           multipleInstances={multipleInstances}
           currentInstanceId={

@@ -1,19 +1,23 @@
+import { Menu } from 'lucide-react';
 import { useState, useEffect, useRef } from 'react';
 import { Outlet, useLocation } from 'react-router-dom';
 
+import { useRefresh } from '../contexts/useRefresh';
 import { useToast } from '../contexts/useToast';
 import { useHistoryBackedOverlay } from '../lib/historyOverlay';
 import { useI18n } from '../lib/i18n';
-import { useTheme } from '../lib/theme';
 import { BackToTop } from './BackToTop';
+import { LapiStatus } from './LapiStatus';
+import { LastRefresh, RefreshControls } from './RefreshControls';
 import { Sidebar } from './Sidebar';
+import { SyncIncompleteNotice } from './SyncIncompleteNotice';
 import { Toast } from './Toast';
 
 export function Layout() {
   const { t } = useI18n();
   const { toasts, removeToast } = useToast();
+  const { manualRefreshEnabled = false, syncWarningVisible = false } = useRefresh();
   const pageTopRef = useRef<HTMLDivElement | null>(null);
-  const [theme, setTheme] = useTheme();
   const [isMenuOpen, setIsMenuOpen] = useState(() => {
     if (typeof window !== 'undefined') {
       // The saved value is the desktop preference; the mobile drawer always starts closed
@@ -61,6 +65,10 @@ export function Layout() {
   };
 
   const location = useLocation();
+  const isDashboard = location.pathname === '/';
+  const showsSyncWarning =
+    syncWarningVisible &&
+    (isDashboard || location.pathname === '/alerts' || location.pathname === '/decisions');
 
   const getPageTitle = (): string => {
     switch (location.pathname) {
@@ -98,8 +106,6 @@ export function Layout() {
         onClose={closeMenu}
         onToggle={toggleMenu}
         replaceOnNavigate={menuHistory.isActive}
-        theme={theme}
-        setTheme={setTheme}
       />
 
       <main
@@ -111,37 +117,32 @@ export function Layout() {
           className="pointer-events-none absolute top-80 left-0 h-px w-px"
           aria-hidden="true"
         />
-        <div className="acrylic sticky top-0 z-30 border-b">
-          <div className="px-4 lg:px-8">
-            <div className="flex h-16 items-center gap-4">
-              {/* Mobile hamburger button */}
-              <button
-                onClick={toggleMenu}
-                className="rounded-lg border border-gray-200 bg-white p-2 text-gray-500 shadow-sm transition-colors hover:bg-gray-100 lg:hidden dark:border-gray-700 dark:bg-gray-800 dark:text-gray-400 dark:hover:bg-gray-700"
-                aria-label={t('components.layout.openMenu')}
-              >
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  width="20"
-                  height="20"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                >
-                  <line x1="4" x2="20" y1="12" y2="12" />
-                  <line x1="4" x2="20" y1="6" y2="6" />
-                  <line x1="4" x2="20" y1="18" y2="18" />
-                </svg>
-              </button>
-              <h1 className="text-2xl font-bold text-gray-900 dark:text-white">{getPageTitle()}</h1>
-            </div>
+        <header className="acrylic sticky top-0 z-30 flex min-h-14 items-center gap-x-3 border-b px-4 py-2 max-[380px]:px-2 max-sm:gap-x-1.5 sm:min-h-[67px] lg:px-7">
+          <button
+            onClick={toggleMenu}
+            className="-ml-2 rounded-lg p-2 hover:bg-gray-100 lg:hidden dark:hover:bg-gray-700"
+            aria-label={t('components.layout.openMenu')}
+            aria-expanded={isMenuOpen}
+          >
+            <Menu size={20} />
+          </button>
+          <h1 className="min-w-0 flex-1 truncate text-xl font-semibold tracking-tight max-[400px]:text-lg sm:text-2xl">
+            {getPageTitle()}
+          </h1>
+          <div className="flex shrink-0 items-center gap-3 max-sm:gap-1.5">
+            <LapiStatus />
+            {manualRefreshEnabled ? (
+              <RefreshControls />
+            ) : (
+              <LastRefresh
+                compactOnMobile
+                className="flex items-center gap-1 text-xs text-gray-600 md:gap-2 dark:text-gray-300"
+              />
+            )}
           </div>
-        </div>
-
-        <div className="p-4 lg:p-8">
+        </header>
+        <div className="p-4 lg:p-7 lg:[@media(max-height:850px)]:py-3">
+          {showsSyncWarning && <SyncIncompleteNotice />}
           <Outlet />
         </div>
         <BackToTop visibilityTargetRef={pageTopRef} />

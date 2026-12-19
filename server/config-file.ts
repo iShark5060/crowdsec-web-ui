@@ -9,6 +9,11 @@ import {
   stringify as stringifyYaml,
 } from 'yaml';
 
+import {
+  DEFAULT_MANUAL_DECISION_DURATION,
+  isValidDefaultDecisionDuration,
+} from '../shared/contracts';
+import { parseDurationMs } from '../shared/duration';
 import { validateStatisticsSettings, type StatisticsSettings } from '../shared/statistics';
 import type { RuntimeConfig } from './config';
 import { ConfigurationEnvironmentError } from './config-error';
@@ -33,6 +38,8 @@ export interface ParsedConfigFile {
   updateCheckEnabled?: boolean;
   updateCheckUrl?: string;
   manualDecisionScenarios: string[];
+  /** Set only when the config file or a CONFIG_ variable sets it, which locks it in Settings. */
+  manualDecisionDefaultDuration?: string;
 }
 
 export const DEFAULT_SQLITE_JOURNAL_SIZE_LIMIT_BYTES = 128 * 1024 * 1024;
@@ -239,6 +246,20 @@ function setDuration(
   setString(env, input, key, envName, label);
 }
 
+// Node.js runs a setTimeout with a longer delay after 1ms instead.
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+/** Rejects a duration used as a timer delay that Node.js cannot schedule. */
+function assertTimerDuration(input: UnknownRecord, key: string, label: string): void {
+  if (typeof input[key] !== 'string') return;
+  const ms = parseDurationMs(input[key].trim());
+  if (ms !== null && ms > MAX_TIMER_DELAY_MS) {
+    throw new Error(
+      `Configuration error: ${label}.${key} must be at most ${MAX_TIMER_DELAY_MS}ms (about 24 days), the longest timer Node.js supports.`,
+    );
+  }
+}
+
 function setBoolean(
   env: NodeJS.ProcessEnv,
   input: UnknownRecord,
@@ -347,6 +368,7 @@ export function parseApplicationConfig(
       'journalSizeLimit',
       'queryTimeout',
       'analyticsQueryTimeout',
+      'maintenanceTimeout',
     ],
     'storage',
   );
@@ -364,6 +386,8 @@ export function parseApplicationConfig(
     'storage',
     false,
   );
+  assertTimerDuration(storage, 'maintenanceTimeout', 'storage');
+  setDuration(env, storage, 'maintenanceTimeout', 'DB_MAINTENANCE_TIMEOUT', 'storage', false);
   const sqliteWalEnabled =
     storage.walEnabled === undefined ? true : boolean(storage.walEnabled, 'storage.walEnabled');
   const sqliteIncrementalVacuumEnabled =
@@ -386,6 +410,7 @@ export function parseApplicationConfig(
       'allowlistsSidebarVisible',
       'metricsSidebarVisible',
       'statisticsSidebarVisible',
+      'syncWarningVisible',
     ],
     'ui',
   );
@@ -400,6 +425,7 @@ export function parseApplicationConfig(
   setBoolean(env, ui, 'allowlistsSidebarVisible', 'UI_ALLOWLISTS_SIDEBAR_VISIBLE', 'ui');
   setBoolean(env, ui, 'metricsSidebarVisible', 'UI_METRICS_SIDEBAR_VISIBLE', 'ui');
   setBoolean(env, ui, 'statisticsSidebarVisible', 'UI_STATISTICS_SIDEBAR_VISIBLE', 'ui');
+  setBoolean(env, ui, 'syncWarningVisible', 'UI_SYNC_WARNING_VISIBLE', 'ui');
 
   const auth = section(root, 'auth');
   knownKeys(
@@ -426,6 +452,7 @@ export function parseApplicationConfig(
       'scope',
       'groupsClaim',
       'adminGroups',
+      'operatorGroups',
       'readOnlyGroups',
       'unmatchedRole',
       'endSession',
@@ -447,6 +474,7 @@ export function parseApplicationConfig(
   setString(env, oidc, 'scope', 'AUTH_OIDC_SCOPE', 'auth.oidc');
   setString(env, oidc, 'groupsClaim', 'AUTH_OIDC_GROUPS_CLAIM', 'auth.oidc');
   setArray(env, oidc, 'adminGroups', 'AUTH_OIDC_ADMIN_GROUPS', 'auth.oidc');
+  setArray(env, oidc, 'operatorGroups', 'AUTH_OIDC_OPERATOR_GROUPS', 'auth.oidc');
   setArray(env, oidc, 'readOnlyGroups', 'AUTH_OIDC_READ_ONLY_GROUPS', 'auth.oidc');
   setString(env, oidc, 'unmatchedRole', 'AUTH_OIDC_UNMATCHED_ROLE', 'auth.oidc');
   setBoolean(env, oidc, 'endSession', 'AUTH_OIDC_END_SESSION', 'auth.oidc');
@@ -562,7 +590,13 @@ export function parseApplicationConfig(
     );
   }
   const manualDecisionScenarios =
-    parseManualDecisionScenarios(crowdsec.manualDecisions, 'crowdsec.manualDecisions') ?? [];
+    parseManualDecisionScenarios(crowdsec.manualDecisions, 'crowdsec.manualDecisions', [
+      'scenarios',
+      'defaultDuration',
+    ]) ?? [];
+  const manualDecisionDefaultDuration = parseManualDecisionDefaultDuration(
+    crowdsec.manualDecisions,
+  );
 
   const sync = crowdsec.sync === undefined ? {} : record(crowdsec.sync, 'crowdsec.sync');
   const syncKeys = {
@@ -651,7 +685,21 @@ export function parseApplicationConfig(
     updateCheckEnabled,
     updateCheckUrl,
     manualDecisionScenarios,
+    ...(manualDecisionDefaultDuration ? { manualDecisionDefaultDuration } : {}),
   };
+}
+
+function parseManualDecisionDefaultDuration(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  const defaultDuration = record(value, 'crowdsec.manualDecisions').defaultDuration;
+  if (defaultDuration === undefined) return undefined;
+  const duration = typeof defaultDuration === 'string' ? defaultDuration.trim() : '';
+  if (!isValidDefaultDecisionDuration(duration)) {
+    throw new Error(
+      'Configuration error: crowdsec.manualDecisions.defaultDuration must be a positive whole number followed by s, m, h or d, such as 4h.',
+    );
+  }
+  return duration;
 }
 
 export function readApplicationConfig(file: string): unknown {
@@ -722,6 +770,7 @@ export const CONFIG_KEY_ORDER = new Map<string, readonly string[]>([
       'journalSizeLimit',
       'queryTimeout',
       'analyticsQueryTimeout',
+      'maintenanceTimeout',
     ],
   ],
   [
@@ -734,6 +783,7 @@ export const CONFIG_KEY_ORDER = new Map<string, readonly string[]>([
       'allowlistsSidebarVisible',
       'metricsSidebarVisible',
       'statisticsSidebarVisible',
+      'syncWarningVisible',
     ],
   ],
   ['updates', ['enabled', 'checkUrl']],
@@ -748,6 +798,7 @@ export const CONFIG_KEY_ORDER = new Map<string, readonly string[]>([
       'scope',
       'groupsClaim',
       'adminGroups',
+      'operatorGroups',
       'readOnlyGroups',
       'unmatchedRole',
       'endSession',
@@ -771,7 +822,7 @@ export const CONFIG_KEY_ORDER = new Map<string, readonly string[]>([
     ],
   ],
   ['crowdsec.alertFilters.legacy', ['origins', 'extraScenarios']],
-  ['crowdsec.manualDecisions', ['scenarios']],
+  ['crowdsec.manualDecisions', ['scenarios', 'defaultDuration']],
   [
     'crowdsec.sync',
     [
@@ -1033,6 +1084,7 @@ export function generateApplicationConfig(
       journalSizeLimit: formatByteSize(config.sqliteJournalSizeLimitBytes),
       queryTimeout: duration(config.dbQueryTimeoutMs),
       analyticsQueryTimeout: duration(config.dbAnalyticsQueryTimeoutMs),
+      maintenanceTimeout: duration(config.dbMaintenanceTimeoutMs),
     },
     ui: {
       timeZone: config.timeZone || 'browser',
@@ -1042,6 +1094,7 @@ export function generateApplicationConfig(
       allowlistsSidebarVisible: config.allowlistsSidebarVisible,
       metricsSidebarVisible: config.metricsSidebarVisible,
       statisticsSidebarVisible: config.statisticsSidebarVisible,
+      syncWarningVisible: config.syncWarningVisible,
     },
     auth: {
       enabled: config.dashboardAuth.enabled === null ? 'auto' : config.dashboardAuth.enabled,
@@ -1076,6 +1129,7 @@ export function generateApplicationConfig(
         scope: config.dashboardAuth.oidcScope,
         groupsClaim: config.dashboardAuth.oidcGroupsClaim,
         adminGroups: config.dashboardAuth.oidcAdminGroups,
+        operatorGroups: config.dashboardAuth.oidcOperatorGroups,
         readOnlyGroups: config.dashboardAuth.oidcReadOnlyGroups,
         unmatchedRole: config.dashboardAuth.oidcUnmatchedRole,
         ...(config.dashboardAuth.oidcEndSession !== null
@@ -1182,6 +1236,7 @@ const CONFIG_VALUE_ENV = [
   ['CONFIG_STORAGE_JOURNAL_SIZE_LIMIT', ['storage', 'journalSizeLimit']],
   ['CONFIG_STORAGE_QUERY_TIMEOUT', ['storage', 'queryTimeout']],
   ['CONFIG_STORAGE_ANALYTICS_QUERY_TIMEOUT', ['storage', 'analyticsQueryTimeout']],
+  ['CONFIG_STORAGE_MAINTENANCE_TIMEOUT', ['storage', 'maintenanceTimeout']],
   ['CONFIG_UI_TIME_ZONE', ['ui', 'timeZone']],
   ['CONFIG_UI_TIME_FORMAT', ['ui', 'timeFormat']],
   ['CONFIG_UI_DATE_FORMAT', ['ui', 'dateFormat']],
@@ -1189,6 +1244,7 @@ const CONFIG_VALUE_ENV = [
   ['CONFIG_UI_ALLOWLISTS_SIDEBAR_VISIBLE', ['ui', 'allowlistsSidebarVisible']],
   ['CONFIG_UI_METRICS_SIDEBAR_VISIBLE', ['ui', 'metricsSidebarVisible']],
   ['CONFIG_UI_STATISTICS_SIDEBAR_VISIBLE', ['ui', 'statisticsSidebarVisible']],
+  ['CONFIG_UI_SYNC_WARNING_VISIBLE', ['ui', 'syncWarningVisible']],
   ['CONFIG_AUTH_ENABLED', ['auth', 'enabled']],
   ['CONFIG_AUTH_PASSWORD_LOGIN_ENABLED', ['auth', 'passwordLogin', 'enabled']],
   ['CONFIG_AUTH_OIDC_ISSUER_URL', ['auth', 'oidc', 'issuerUrl']],
@@ -1196,6 +1252,7 @@ const CONFIG_VALUE_ENV = [
   ['CONFIG_AUTH_OIDC_SCOPE', ['auth', 'oidc', 'scope']],
   ['CONFIG_AUTH_OIDC_GROUPS_CLAIM', ['auth', 'oidc', 'groupsClaim']],
   ['CONFIG_AUTH_OIDC_ADMIN_GROUPS', ['auth', 'oidc', 'adminGroups']],
+  ['CONFIG_AUTH_OIDC_OPERATOR_GROUPS', ['auth', 'oidc', 'operatorGroups']],
   ['CONFIG_AUTH_OIDC_READ_ONLY_GROUPS', ['auth', 'oidc', 'readOnlyGroups']],
   ['CONFIG_AUTH_OIDC_UNMATCHED_ROLE', ['auth', 'oidc', 'unmatchedRole']],
   ['CONFIG_AUTH_OIDC_END_SESSION', ['auth', 'oidc', 'endSession']],
@@ -1229,6 +1286,10 @@ const CONFIG_VALUE_ENV = [
     ['crowdsec', 'alertFilters', 'legacy', 'extraScenarios'],
   ],
   ['CONFIG_CROWDSEC_MANUAL_DECISIONS_SCENARIOS', ['crowdsec', 'manualDecisions', 'scenarios']],
+  [
+    'CONFIG_CROWDSEC_MANUAL_DECISIONS_DEFAULT_DURATION',
+    ['crowdsec', 'manualDecisions', 'defaultDuration'],
+  ],
   ['CONFIG_CROWDSEC_SYNC_LOOKBACK', ['crowdsec', 'sync', 'lookback']],
   ['CONFIG_CROWDSEC_SYNC_REFRESH_INTERVAL', ['crowdsec', 'sync', 'refreshInterval']],
   ['CONFIG_CROWDSEC_SYNC_MANUAL_REFRESH_ENABLED', ['crowdsec', 'sync', 'manualRefreshEnabled']],
@@ -1278,6 +1339,7 @@ const CONFIG_SECRET_ENV = [
 
 const CONFIG_ARRAY_ENV = [
   ['CONFIG_AUTH_OIDC_ADMIN_GROUPS', ['auth', 'oidc', 'adminGroups']],
+  ['CONFIG_AUTH_OIDC_OPERATOR_GROUPS', ['auth', 'oidc', 'operatorGroups']],
   ['CONFIG_AUTH_OIDC_READ_ONLY_GROUPS', ['auth', 'oidc', 'readOnlyGroups']],
   ['CONFIG_CROWDSEC_ALERT_FILTERS_INCLUDE_ORIGINS', ['crowdsec', 'alertFilters', 'includeOrigins']],
   ['CONFIG_CROWDSEC_ALERT_FILTERS_EXCLUDE_ORIGINS', ['crowdsec', 'alertFilters', 'excludeOrigins']],
@@ -2119,6 +2181,8 @@ function initialConfigReference(document: UnknownRecord): UnknownRecord {
     },
     crowdsec: {
       ...crowdsec,
+      // Commented out unless set, so Settings can change it.
+      manualDecisions: { defaultDuration: DEFAULT_MANUAL_DECISION_DURATION, ...manualDecisions },
       alertFilters: {
         includeOrigins: [],
         excludeOrigins: [],

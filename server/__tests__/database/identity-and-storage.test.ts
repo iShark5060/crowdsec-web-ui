@@ -86,7 +86,7 @@ describe('CrowdsecDatabase identity and storage', () => {
 
     const requestedAt = '2026-07-15T12:00:00.000Z';
     const queue = original.transaction(() => {
-      original.queueAlertDeletion(1, ['10'], requestedAt);
+      original.queueAlertDeletion('default\u00001', ['10'], requestedAt);
       original.deleteDecisionsByAlertId(1);
       original.deleteAlert(1);
     });
@@ -94,9 +94,9 @@ describe('CrowdsecDatabase identity and storage', () => {
     original.close();
 
     const reopened = new CrowdsecDatabase({ cachePath: dbPath });
-    expect(reopened.getAlertDeletionTombstone(1)).toEqual(
+    expect(reopened.getAlertDeletionTombstone('default\u00001')).toEqual(
       expect.objectContaining({
-        alert_id: '1',
+        alert_id: 'default\u00001',
         decision_ids_json: '["10"]',
         requested_at: requestedAt,
         completed_at: null,

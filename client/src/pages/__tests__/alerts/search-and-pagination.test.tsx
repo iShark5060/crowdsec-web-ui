@@ -30,19 +30,17 @@ async function expandAlertSearch() {
   expect(screen.getByRole('button', { name: 'Search syntax help' })).toBeInTheDocument();
   const collapseButton = screen.getByRole('button', { name: 'Collapse search' });
   expect(collapseButton).toHaveAttribute('aria-expanded', 'true');
-  expect(collapseButton).toHaveClass('sm:border-l-0');
+  const help = screen.getByRole('button', { name: 'Search syntax help' });
+  expect(help).toHaveClass('border-l-0');
   expect(collapseButton.previousElementSibling).toContainElement(input);
-  expect(input.parentElement).toHaveClass('sm:rounded-r-none');
-  expect(
-    screen.getByRole('button', { name: 'Search syntax help' }).compareDocumentPosition(input) &
-      Node.DOCUMENT_POSITION_FOLLOWING,
-  ).toBeTruthy();
+  expect(input.parentElement).toHaveClass('rounded-r-none');
+  expect(input.compareDocumentPosition(help) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(input.parentElement?.querySelector('.lucide-search')).toBeNull();
   return input;
 }
 
 describe('Alerts page search and pagination', () => {
-  test('supports advanced field search and shows the active search badge', async () => {
+  test('keeps an active query on the search button without a duplicate badge', async () => {
     render(
       <MemoryRouter initialEntries={['/alerts']}>
         <Alerts />
@@ -78,12 +76,18 @@ describe('Alerts page search and pagination', () => {
     const input = await expandAlertSearch();
     await userEvent.type(input, 'country:germany');
 
-    await waitFor(() => expect(screen.getByText('country:germany')).toBeInTheDocument());
+    expect(input).toHaveValue('country:germany');
     await waitFor(() => expect(screen.queryByText('5.6.7.8')).not.toBeInTheDocument());
 
     const highlightLayer = document.querySelector('[data-search-highlight-layer="true"]');
     expect(highlightLayer?.querySelector('[data-search-highlight-kind="field"]')).toHaveTextContent('country');
     expect(highlightLayer?.querySelector('[data-search-highlight-kind="comparator"]')).toHaveTextContent(':');
+    await userEvent.click(screen.getByRole('button', { name: 'Collapse search' }));
+    expect(screen.getByRole('button', { name: 'Expand search' })).toHaveAccessibleDescription('country:germany');
+    expect(screen.queryByText('country:germany')).not.toBeInTheDocument();
+    expect(await expandAlertSearch()).toHaveValue('country:germany');
+    await userEvent.click(screen.getByRole('button', { name: 'Clear Search' }));
+    await waitFor(() => expect(screen.getByText('5.6.7.8')).toBeInTheDocument());
   });
 
   test('applies a saved query while an earlier edit is debouncing', async () => {
@@ -144,13 +148,15 @@ describe('Alerts page search and pagination', () => {
     const input = await expandAlertSearch();
     await userEvent.type(input, 'date>=2026-03-24');
 
-    await waitFor(() => expect(screen.getByText('date>=2026-03-24')).toBeInTheDocument());
+    await waitFor(() => expect(vi.mocked(api.fetchAlertsPaginated).mock.calls.at(-1)?.[2]?.q).toBe('date>=2026-03-24'));
     expect(screen.queryByText(/Search syntax error/i)).not.toBeInTheDocument();
   });
 
   test('records a Quick Filter query only after the drawer closes', async () => {
     const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => Response.json({ recent: [] }));
     vi.stubGlobal('fetch', fetchMock);
+    // The page also loads its external links; only the recent filter writes matter here.
+    const recentWrites = () => fetchMock.mock.calls.filter(([input]) => String(input).includes('/api/search-filters'));
     render(
       <MemoryRouter initialEntries={['/alerts']}>
         <Alerts />
@@ -162,10 +168,10 @@ describe('Alerts page search and pagination', () => {
     fireEvent.change(screen.getByLabelText('From'), { target: { value: '2026-03-24T10:30' } });
     await waitFor(() => expect(vi.mocked(api.fetchAlertsPaginated).mock.calls.at(-1)?.[2]?.q).toBeTruthy());
     await new Promise((resolve) => setTimeout(resolve, 1700));
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(recentWrites()).toHaveLength(0);
     await userEvent.click(within(drawer).getByRole('button', { name: 'Close filters' }));
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1), { timeout: 2500 });
-    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)).query).toBe(
+    await waitFor(() => expect(recentWrites()).toHaveLength(1), { timeout: 2500 });
+    expect(JSON.parse(String(recentWrites()[0]?.[1]?.body)).query).toBe(
       vi.mocked(api.fetchAlertsPaginated).mock.calls.at(-1)?.[2]?.q,
     );
   });
@@ -209,6 +215,8 @@ describe('Alerts page search and pagination', () => {
 
     const disabledFilters = await screen.findByRole('button', { name: /^Filters:/ });
     expect(disabledFilters).toBeDisabled();
+    expect(screen.queryByPlaceholderText('Filter alerts...')).toBeNull();
+    await expandAlertSearch();
     expect(screen.getByText(/The `:` operator performs a broad match/)).toBeInTheDocument();
     expect(screen.getByPlaceholderText('Filter alerts...')).toBeInTheDocument();
     expect(
@@ -453,7 +461,7 @@ describe('Alerts page search and pagination', () => {
     await userEvent.type(input, '2026-03-24');
 
     await waitFor(() => expect(screen.getByPlaceholderText('Filter alerts...')).toHaveValue('date>=2026-03-24'));
-    await waitFor(() => expect(screen.getByText('date>=2026-03-24')).toBeInTheDocument());
+    await waitFor(() => expect(vi.mocked(api.fetchAlertsPaginated).mock.calls.at(-1)?.[2]?.q).toBe('date>=2026-03-24'));
   });
 
   test('alert snippet insertion ignores stale input selections while the modal has focus', async () => {

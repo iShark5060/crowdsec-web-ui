@@ -1,6 +1,7 @@
 import { describe, expect, test, vi } from 'vitest';
 
 import type { CreateAppOptions } from '../../app';
+import { CrowdsecDatabase } from '../../database';
 import {
   createController,
   destroyTempDir,
@@ -198,15 +199,12 @@ describe('createApp synchronization runtime', () => {
 
       bootstrapReleased = true;
       releaseBootstrap();
-      for (
-        let attempt = 0;
-        attempt < 100 &&
-        !logSpy.mock.calls.some((call) => String(call[0]).includes('Bootstrap recovery completed successfully'));
-        attempt += 1
-      ) {
-        await vi.advanceTimersByTimeAsync(100);
-        await new Promise((resolve) => realSetTimeout(resolve, 5));
-      }
+      // The query worker runs in real time; waitFor allows for that and advances the fake timers.
+      await vi.waitFor(() =>
+        expect(
+          logSpy.mock.calls.some((call) => String(call[0]).includes('Bootstrap recovery completed successfully')),
+        ).toBe(true),
+      );
       expect(controller.getSyncStatus().state).toBe('complete');
     } finally {
       if (!bootstrapReleased) {
@@ -235,33 +233,18 @@ describe('createApp synchronization runtime', () => {
         CROWDSEC_HEARTBEAT_INTERVAL: '0',
         CROWDSEC_BOOTSTRAP_RETRY_DELAY: '5m',
       },
-      fetchResolver: () => (lapiDown ? Response.json({ message: 'unavailable' }, { status: 503 }) : undefined),
+      fetchResolver: (_url) => (lapiDown ? Response.json({ message: 'unavailable' }, { status: 503 }) : undefined),
     });
     const realSetTimeout = globalThis.setTimeout;
     const scheduledDelays = () =>
       logSpy.mock.calls
         .map((call) => /^Next bootstrap attempt scheduled in (\S+):/.exec(String(call[0]))?.[1])
         .filter((delay): delay is string => delay !== undefined);
-    const realDelay = (ms: number) => new Promise<void>((resolve) => realSetTimeout(resolve, ms));
-    // SQLite calls arm timeouts on this same fake clock. A multi-minute jump
-    // expires them while the worker is still running, so let that work finish
-    // before moving the clock, and never jump past the shortest worker timeout.
     const settle = async (ms: number) => {
-      await realDelay(50);
-      let left = ms;
-      while (left > 0) {
-        const step = Math.min(left, 4_000);
-        await vi.advanceTimersByTimeAsync(step);
-        left -= step;
-        // A real pause lets the worker answer before the next slice. Without
-        // it the fake clock and the in-flight query wait on each other.
-        await realDelay(20);
-      }
+      await vi.advanceTimersByTimeAsync(ms);
+      await new Promise((resolve) => realSetTimeout(resolve, 5));
     };
-    // Real time also moves this clock, so the 100ms pause between sync windows
-    // elapses while SQLite finishes. Jumping that pause by hand deadlocks the
-    // in-flight sync.
-    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.useFakeTimers();
 
     try {
       controller.startBackgroundTasks();
@@ -273,20 +256,21 @@ describe('createApp synchronization runtime', () => {
       expect(scheduledDelays()).toEqual(['5m', '10m', '15m', '15m']);
 
       lapiDown = false;
-      const recovered = () =>
-        logSpy.mock.calls.some((call) => String(call[0]).includes('Bootstrap recovery completed successfully'));
       await settle(15 * 60_000);
-      for (let attempt = 0; attempt < 50 && !recovered(); attempt += 1) await realDelay(100);
-      expect(recovered()).toBe(true);
+      // The database workers run in real time; waitFor allows for that and advances the fake timers.
+      await vi.waitFor(() =>
+        expect(
+          logSpy.mock.calls.some((call) => String(call[0]).includes('Bootstrap recovery completed successfully')),
+        ).toBe(true),
+      );
       expect(controller.getSyncStatus().state).toBe('complete');
 
       lapiDown = true;
       const cacheCleared = controller.fetch(
         new Request('http://localhost/crowdsec/api/cache/clear', { method: 'POST' }),
       );
-      for (let attempt = 0; attempt < 100 && scheduledDelays().length < 5; attempt += 1) await realDelay(100);
+      await vi.waitFor(() => expect(scheduledDelays()).toEqual(['5m', '10m', '15m', '15m', '5m']));
       await cacheCleared;
-      expect(scheduledDelays()).toEqual(['5m', '10m', '15m', '15m', '5m']);
     } finally {
       controller.stopBackgroundTasks();
       vi.useRealTimers();
@@ -297,7 +281,7 @@ describe('createApp synchronization runtime', () => {
       database.close();
       destroyTempDir();
     }
-  }, 60_000);
+  });
 
   test('does not start a refresh after cache data is visible while bootstrap is still finalizing', async () => {
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);

@@ -3,6 +3,7 @@ import BetterSqlite3 from 'better-sqlite3';
 import { matchesIpSearchValue } from '../shared/search';
 import { installTimestampedConsole } from './logging';
 import { withoutUnavailableIndexHints } from './query-index-fallback';
+import { SQLITE_MEMORY_PRAGMAS } from './sqlite-memory';
 import type { WorkerReadyMessage } from './worker-lifecycle';
 
 const workerData = JSON.parse(process.argv[2]);
@@ -36,9 +37,7 @@ const database = new BetterSqlite3(dbPath, {
 database.pragma('foreign_keys = ON');
 database.pragma('query_only = ON');
 database.pragma('busy_timeout = 1000');
-database.pragma('cache_size = -32000');
-database.pragma('temp_store = MEMORY');
-database.pragma('mmap_size = 268435456');
+for (const pragma of SQLITE_MEMORY_PRAGMAS) database.pragma(pragma);
 
 try {
   database.function(
@@ -75,8 +74,28 @@ process.on('message', (request: WorkerRequest) => {
   process.send?.(response);
 });
 
+const STATEMENT_CACHE_LIMIT = 64;
+type PreparedStatement = ReturnType<typeof database.prepare>;
+const preparedStatements = new Map<string, PreparedStatement>();
+
+function getPreparedStatement(sql: string): PreparedStatement {
+  const cached = preparedStatements.get(sql);
+  if (cached) {
+    preparedStatements.delete(sql);
+    preparedStatements.set(sql, cached);
+    return cached;
+  }
+  const statement = database.prepare(sql);
+  preparedStatements.set(sql, statement);
+  if (preparedStatements.size > STATEMENT_CACHE_LIMIT) {
+    const oldest = preparedStatements.keys().next().value;
+    if (oldest !== undefined) preparedStatements.delete(oldest);
+  }
+  return statement;
+}
+
 function executeQuery(request: WorkerRequest): unknown {
-  const statement = database.prepare(request.sql);
+  const statement = getPreparedStatement(request.sql);
   return request.method === 'all'
     ? statement.all(...request.params)
     : statement.get(...request.params);

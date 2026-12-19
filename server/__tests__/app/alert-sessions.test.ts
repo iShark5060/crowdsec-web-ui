@@ -28,6 +28,9 @@ function scanRow(id: number, minutes: number, overrides: Partial<AlertSessionSca
     kind: 'waf',
     scenario: 'crowdsecurity/vpatch-env-access',
     target: 'example.com',
+    stop_at: null,
+    machine_id: 'machine-1',
+    machine_alias: null,
     ...overrides,
   };
 }
@@ -40,6 +43,25 @@ function walk(rows: AlertSessionScanRow[]) {
 }
 
 describe('AlertSessionWalker', () => {
+  test('bounds a page without losing older alerts that extend its last session', () => {
+    const walker = new AlertSessionWalker(2);
+    const rows = [
+      scanRow(5, 0),
+      scanRow(4, 1, { source_ip: '2.2.2.2' }),
+      scanRow(3, 5, { source_ip: '3.3.3.3' }),
+      scanRow(2, 31, { source_ip: '2.2.2.2' }),
+      scanRow(1, 62, { source_ip: '2.2.2.2' }),
+    ];
+    walker.add(rows[0]);
+    walker.add(rows[1]);
+    expect(walker.hasMore).toBe(false);
+    for (const row of rows.slice(2)) walker.add(row);
+    walker.finish();
+    expect(walker.hasMore).toBe(true);
+    expect(walker.toScans()).toEqual(walk(rows).slice(0, 2));
+    expect(walker.toScans()[1].alertIds).toEqual([4, 2]);
+  });
+
   test('keeps alerts exactly one gap apart in a session and splits beyond it', () => {
     const gapMinutes = ALERT_SESSION_GAP_MS / 60_000;
     const sessions = walk([scanRow(4, 0), scanRow(3, gapMinutes), scanRow(2, gapMinutes * 2 + 1)]);
@@ -49,6 +71,29 @@ describe('AlertSessionWalker', () => {
       [2, 1],
     ]);
     expect(sessions[0]).toMatchObject({ firstSeen: minutesBefore(gapMinutes), lastSeen: minutesBefore(0) });
+  });
+
+  test('ends a session when the last of its alerts ends, even an older one', () => {
+    const sessions = walk([
+      scanRow(3, 0, { stop_at: minutesBefore(-1) }),
+      scanRow(2, 10, { stop_at: minutesBefore(-20) }),
+      scanRow(1, 20, { stop_at: 'not a time' }),
+    ]);
+
+    expect(sessions[0]).toMatchObject({ lastSeen: minutesBefore(0), endedAt: minutesBefore(-20) });
+    expect(walk([scanRow(1, 0, { stop_at: minutesBefore(5) })])[0].endedAt).toBe(minutesBefore(0));
+  });
+
+  test('names the machine only when every alert of the session came from it', () => {
+    expect(
+      walk([
+        scanRow(2, 0, { machine_id: 'machine-1', machine_alias: 'edge' }),
+        scanRow(1, 1, { machine_id: 'machine-2', machine_alias: 'edge' }),
+      ])[0].machine,
+    ).toBe('edge');
+    expect(walk([scanRow(2, 0), scanRow(1, 1, { machine_id: 'machine-2' })])[0].machine).toBeNull();
+    expect(walk([scanRow(2, 0), scanRow(1, 1, { machine_id: null })])[0].machine).toBeNull();
+    expect(walk([scanRow(1, 0, { machine_id: 'unknown' })])[0].machine).toBeNull();
   });
 
   test('measures the gap between alerts rather than from the start of the session', () => {
@@ -260,6 +305,7 @@ describe('alert sessions API', () => {
       ['1.1.1.1', 2],
     ]);
     expect(body.data[2]).toMatchObject({ first_seen: ago(100), last_seen: ago(99), scenario_count: 2 });
+
     expect(body.data[2].latest.id).toBe(2);
     expect(body.pagination).toEqual({
       page: 1,
@@ -268,6 +314,23 @@ describe('alert sessions API', () => {
       total_alerts: 4,
       unfiltered_total_alerts: 4,
     });
+  });
+
+  test('reports when a session ended and the machine all of its alerts share', async () => {
+    const { controller } = seededController([
+      sessionAlert(1, 20, { start_at: ago(20), stop_at: ago(2), machine_id: 'edge-1' }),
+      sessionAlert(2, 10, { start_at: ago(10), stop_at: ago(9), machine_id: 'edge-1' }),
+      sessionAlert(3, 5, { source: { ip: '2.2.2.2', value: '2.2.2.2', scope: 'Ip' }, machine_id: 'edge-1' }),
+      sessionAlert(4, 4, { source: { ip: '2.2.2.2', value: '2.2.2.2', scope: 'Ip' }, machine_id: 'edge-2' }),
+    ]);
+
+    const body = await fetchSessions(controller);
+
+    expect(body.data.map((session) => [session.latest.source?.ip, session.machine])).toEqual([
+      ['2.2.2.2', null],
+      ['1.1.1.1', 'edge-1'],
+    ]);
+    expect(body.data[1]).toMatchObject({ last_seen: ago(10), ended_at: ago(2) });
   });
 
   test('uses the first page when no page is requested', async () => {
@@ -389,6 +452,22 @@ describe('alert sessions API', () => {
     expect(scanCount()).toBe(1);
   });
 
+  test('reports overflow at the last cached page even if the first batch exhausts the database', async () => {
+    const { controller } = seededController(
+      Array.from({ length: 201 }, (_, index) =>
+        sessionAlert(index + 1, index, {
+          source: { ip: `10.2.1.${index + 1}`, scope: 'Ip' },
+        }),
+      ),
+    );
+    const fourth = await fetchSessions(controller, '?page=4&page_size=50');
+    const fifth = await fetchSessions(controller, '?page=5&page_size=50');
+    expect(fourth.data).toHaveLength(50);
+    expect(fourth.pagination.has_more).toBe(true);
+    expect(fifth.data.map((session) => session.latest.source?.ip)).toEqual(['10.2.1.201']);
+    expect(fifth.pagination.has_more).toBe(false);
+  });
+
   test('stops reading once a page of sessions is complete', async () => {
     const { controller, facetQueryWorker } = seededController([sessionAlert(1, 1)]);
     const allSpy = vi.spyOn(facetQueryWorker, 'all');
@@ -428,6 +507,24 @@ describe('alert sessions API', () => {
 
     expect(response.status).toBe(400);
   });
+
+  test.each(['?page=1&page_size=10', '/sessions'])(
+    'handles a shared count timeout for concurrent alerts%s requests',
+    async (suffix) => {
+      const { controller, queryWorker } = seededController([sessionAlert(1, 1)]);
+      let rejectCount!: (error: Error) => void;
+      const count = new Promise<never>((_, reject) => {
+        rejectCount = reject;
+      });
+      const get = vi.spyOn(queryWorker, 'get').mockReturnValueOnce(count);
+      const request = () => controller.fetch(new Request(`http://localhost/crowdsec/api/alerts${suffix}`));
+      const responses = Promise.all([request(), request()]);
+      await vi.waitFor(() => expect(get).toHaveBeenCalled());
+      rejectCount(new QueryWorkerTimeoutError(1));
+      expect((await responses).map((response) => response.status)).toEqual([504, 504]);
+      expect((await request()).status).toBe(200);
+    },
+  );
 
   test('maps query worker timeouts to 504', async () => {
     const { controller, facetQueryWorker } = seededController([sessionAlert(1, 1)]);

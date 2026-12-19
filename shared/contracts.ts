@@ -182,7 +182,14 @@ export interface LapiHealthInstance {
   connected: boolean;
   last_check: string | null;
   offline_since: string | null;
+  /** Result of the instance's latest cache sync; `syncing` while one runs. Independent of `connected`. */
+  sync_state: SyncState;
+  /** End of the latest LAPI window committed to the cache, or null before the first sync. */
+  synced_through: string | null;
 }
+
+/** Sync fields of one instance in `GET /api/health/lapi`. */
+export type LapiHealthSync = Pick<LapiHealthInstance, 'sync_state' | 'synced_through'>;
 
 /** `GET /api/health/lapi`: returned with 200 when `connected`, otherwise 503. */
 export interface LapiHealthResponse {
@@ -325,7 +332,10 @@ export interface SlimAlert {
   id: string | number;
   instance_id?: string;
   instance_name?: string;
+  /** When the alert's events started, or when it was created without a start time. */
   created_at: string;
+  /** When the alert's last event was seen. */
+  stop_at?: string;
   scenario?: string;
   kind?: string;
   reason?: string;
@@ -359,7 +369,12 @@ export interface AlertSession {
   key: string;
   alert_count: number;
   first_seen: string;
+  /** When the newest alert started. */
   last_seen: string;
+  /** When the last of its alerts ended, which an older alert can make later than `last_seen`. */
+  ended_at?: string;
+  /** The machine that raised every alert, or null when they differ or none is known. */
+  machine?: string | null;
   scenario_groups: AlertSessionScenarioGroup[];
   scenario_count: number;
   targets: AlertSessionTarget[];
@@ -745,7 +760,8 @@ export type ManagedConfigSetting =
   | 'manual_refresh_enabled'
   | 'allowlists_sidebar_visible'
   | 'metrics_sidebar_visible'
-  | 'statistics_sidebar_visible';
+  | 'statistics_sidebar_visible'
+  | 'manual_decision_default_duration';
 
 /** Where the application config sets a value that Settings cannot change. */
 export interface ManagedSettingSource {
@@ -781,12 +797,19 @@ export interface ConfigResponse {
   metrics_sidebar_visible?: boolean;
   allowlists_sidebar_visible?: boolean;
   statistics_sidebar_visible?: boolean;
+  /** Whether the data pages warn when an instance's last sync ended partial or failed. */
+  sync_warning_visible?: boolean;
   manual_decision_scenario_settings?: ManualDecisionScenarioSettings;
+  /** Duration the Add Decision form starts with, such as 4h. */
+  manual_decision_default_duration?: string;
   deployment_mode?: 'load-test';
   load_test_profile?: string;
   permissions?: {
-    mode: 'admin' | 'read-only';
+    mode: 'admin' | 'operator' | 'read-only';
+    /** Adds decisions, deletes alerts, and runs bulk deletions and cleanups. */
     can_manage_enforcement: boolean;
+    /** Deletes a single decision; also granted to operators. */
+    can_delete_decision?: boolean;
     can_manage_settings?: boolean;
   };
 }
@@ -816,6 +839,10 @@ export interface ManualDecisionScenarioSettings {
 
 export interface UpdateManualDecisionScenariosRequest {
   scenarios: string[];
+}
+
+export interface UpdateManualDecisionDefaultDurationRequest {
+  duration: string;
 }
 
 export type CrowdsecMetricsBouncerMode = 'live' | 'stream' | 'mixed' | 'unknown';
@@ -1006,6 +1033,8 @@ export interface CrowdsecMetricsResponse {
 }
 
 export const DEFAULT_MANUAL_DECISION_SCENARIO = 'manual/web-ui';
+/** Duration the Add Decision form starts with unless Settings or the config set another. */
+export const DEFAULT_MANUAL_DECISION_DURATION = '4h';
 /** Prefix of the alert message the Web UI writes when it adds a manual decision. */
 export const MANUAL_DECISION_MESSAGE_PREFIX = 'Manual decision from Web UI';
 
@@ -1024,6 +1053,14 @@ const DECISION_SCENARIO_PATTERN = /^[\w.-]+\/[\w.-]+$/;
 
 export function isValidDecisionScenario(scenario: string): boolean {
   return scenario.length <= 256 && DECISION_SCENARIO_PATTERN.test(scenario);
+}
+
+const DECISION_DURATION_PATTERN = /^(\d{1,6})[smhd]$/;
+
+/** Whether a default decision duration is a whole, positive number of seconds, minutes, hours or days, such as 4h. */
+export function isValidDefaultDecisionDuration(duration: string): boolean {
+  const match = DECISION_DURATION_PATTERN.exec(duration);
+  return match !== null && Number.parseInt(match[1], 10) > 0;
 }
 
 export interface AddDecisionRequest {

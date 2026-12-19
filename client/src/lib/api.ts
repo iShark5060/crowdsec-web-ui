@@ -38,12 +38,14 @@ import type {
   UpdateAllowlistsSidebarPreferenceRequest,
   UpdateStatisticsSidebarPreferenceRequest,
   UpdateManualDecisionScenariosRequest,
+  UpdateManualDecisionDefaultDurationRequest,
   UpdateManualRefreshSettingRequest,
   UpsertNotificationChannelRequest,
   UpsertNotificationRuleRequest,
 } from '../types';
 import { apiUrl } from './basePath';
 import { sessionFetch } from './sessionFetch';
+import type { ThemeMode } from './theme';
 
 const inFlightGetRequests = new Map<string, Promise<unknown>>();
 const recentGetResponses = new Map<string, { expiresAt: number; value: unknown }>();
@@ -59,9 +61,20 @@ function resetRequestCachesIfFetchChanged(): void {
   recentGetResponses.clear();
 }
 
-function clearGetCaches(): void {
+/** Forgets recent and running reads, such as when a change or another role makes them outdated. */
+export function clearGetCaches(): void {
   inFlightGetRequests.clear();
   recentGetResponses.clear();
+}
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number,
+  ) {
+    super(message);
+    this.name = 'ApiError';
+  }
 }
 
 async function requestJson<T>(
@@ -71,7 +84,7 @@ async function requestJson<T>(
 ): Promise<T> {
   const response = await sessionFetch(url, init);
   if (!response.ok) {
-    throw new Error(defaultMsg || 'Request failed');
+    throw new ApiError(defaultMsg || 'Request failed', response.status);
   }
   return response.json() as Promise<T>;
 }
@@ -95,10 +108,13 @@ async function fetchJson<T>(input: string, init?: RequestInit, defaultMsg?: stri
 
     const request = requestJson<T>(url, init, defaultMsg)
       .then((value) => {
-        recentGetResponses.set(url, {
-          expiresAt: Date.now() + RECENT_GET_CACHE_MS,
-          value,
-        });
+        // A read that was forgotten or replaced meanwhile may answer with outdated data.
+        if (inFlightGetRequests.get(url) === request) {
+          recentGetResponses.set(url, {
+            expiresAt: Date.now() + RECENT_GET_CACHE_MS,
+            value,
+          });
+        }
         return value;
       })
       .finally(() => {
@@ -624,6 +640,23 @@ export async function updateManualDecisionScenarios(
   );
 }
 
+export async function updateManualDecisionDefaultDuration(
+  data: UpdateManualDecisionDefaultDurationRequest,
+): Promise<{
+  success: boolean;
+  manual_decision_default_duration: string;
+}> {
+  return sendJson(
+    '/api/config/manual-decision-default-duration',
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    },
+    'Failed to update manual decision default duration',
+  );
+}
+
 export async function updateLanguagePreference(language: string): Promise<{
   success: boolean;
   language: string;
@@ -651,6 +684,21 @@ export async function updateFontPreference(font: string): Promise<{
       body: JSON.stringify({ font }),
     },
     'Failed to update font preference',
+  );
+}
+
+export async function updateThemePreference(theme: ThemeMode): Promise<{
+  success: boolean;
+  theme: ThemeMode;
+}> {
+  return sendJson(
+    '/api/config/theme',
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ theme }),
+    },
+    'Failed to update theme preference',
   );
 }
 

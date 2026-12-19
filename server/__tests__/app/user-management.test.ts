@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest';
 
+import { SESSION_ROLE_HEADER } from '../../../shared/session-role';
 import { createAuthSessionCookie, createController } from './harness';
 
 type Controller = ReturnType<typeof createController>['controller'];
@@ -136,6 +137,11 @@ test('administrators change roles, disable accounts and reset passwords', async 
     new Request('http://localhost/crowdsec/api/config', { headers: { cookie: operatorCookie } }),
   );
   expect(operatorConfig.status).toBe(200);
+  expect(operatorConfig.headers.get(SESSION_ROLE_HEADER)).toBe('read-only');
+  // A denied request states the role too, so a demoted browser learns about it.
+  const denied = await controller.fetch(new Request(`${BASE}/users`, { headers: { cookie: operatorCookie } }));
+  expect(denied.status).toBe(403);
+  expect(denied.headers.get(SESSION_ROLE_HEADER)).toBe('read-only');
 
   const promoted = await controller.fetch(jsonRequest(`/users/${operatorId}`, 'PATCH', { role: 'admin' }, adminCookie));
   expect(promoted.status).toBe(200);
@@ -143,6 +149,7 @@ test('administrators change roles, disable accounts and reset passwords', async 
   const promotedConfig = await controller.fetch(
     new Request('http://localhost/crowdsec/api/config', { headers: { cookie: operatorCookie } }),
   );
+  expect(promotedConfig.headers.get(SESSION_ROLE_HEADER)).toBe('admin');
   expect(((await promotedConfig.json()) as { permissions: { mode: string } }).permissions.mode).toBe('admin');
 
   const disabled = await controller.fetch(
@@ -153,6 +160,7 @@ test('administrators change roles, disable accounts and reset passwords', async 
     new Request('http://localhost/crowdsec/api/config', { headers: { cookie: operatorCookie } }),
   );
   expect(afterDisable.status).toBe(401);
+  expect(afterDisable.headers.get(SESSION_ROLE_HEADER)).toBeNull();
   const disabledLogin = await login(controller, 'operator', 'Initial123');
   expect(disabledLogin.status).toBe(403);
 
@@ -349,12 +357,14 @@ test('display preferences are saved per user', async () => {
   const readStatus = async (cookie: string) =>
     (await controller.fetch(new Request(`${BASE}/status`, { headers: { cookie } }))).json();
 
-  // Read-only users may change their own sidebar, language and font.
+  // Read-only users may change their own display preferences.
   expect((await put('allowlists-sidebar', { visible: false }, viewerCookie)).status).toBe(200);
   expect((await put('metrics-sidebar', { visible: false }, viewerCookie)).status).toBe(200);
   expect((await put('statistics-sidebar', { visible: false }, viewerCookie)).status).toBe(200);
   expect((await put('language', { language: 'de' }, viewerCookie)).status).toBe(200);
   expect((await put('font', { font: 'inter' }, viewerCookie)).status).toBe(200);
+  expect((await put('theme', { theme: 'dark' }, viewerCookie)).status).toBe(200);
+  expect((await put('theme', { theme: 'invalid' }, viewerCookie)).status).toBe(400);
   expect((await put('font', { font: '../evil' }, viewerCookie)).status).toBe(400);
 
   expect(await readConfig(viewerCookie)).toMatchObject({
@@ -367,7 +377,9 @@ test('display preferences are saved per user', async () => {
     metrics_sidebar_visible: true,
     statistics_sidebar_visible: true,
   });
-  expect(await readStatus(viewerCookie)).toMatchObject({ preferences: { language: 'de', font: 'inter' } });
+  expect(await readStatus(viewerCookie)).toMatchObject({
+    preferences: { language: 'de', font: 'inter', theme: 'dark' },
+  });
   expect(await readStatus(adminCookie)).toMatchObject({ preferences: {} });
   // A read-only user's language does not change the instance-wide notification language.
   expect(database.getMeta('language')?.value).not.toBe('de');

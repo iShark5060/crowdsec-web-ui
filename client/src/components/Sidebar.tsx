@@ -5,21 +5,15 @@ import {
   ListChecks,
   Bell,
   X,
-  Sun,
-  Moon,
-  Monitor,
   ArrowUpCircle,
   BarChart3,
   ChartLine,
-  Menu,
-  PanelLeftClose,
+  ChevronLeft,
   Settings as SettingsIcon,
   LogOut,
-  RefreshCw,
-  ChevronDown,
   Boxes,
 } from 'lucide-react';
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 
 import { compileAlertSearch, compileDecisionSearch } from '../../../shared/search';
@@ -27,30 +21,22 @@ import { useAuth } from '../contexts/AuthContext';
 import { useBranding } from '../contexts/useBranding';
 import { useNotificationUnreadCount } from '../contexts/useNotificationUnreadCount';
 import { useRefresh } from '../contexts/useRefresh';
-import { useOptionalToast } from '../contexts/useToast';
+import { getAlertInstance, isAlertsPathname, setAlertInstance } from '../lib/alertLocation';
 import { fetchConfig } from '../lib/api';
 import { apiUrl } from '../lib/basePath';
-import { useDateTime } from '../lib/dateTime';
 import { useI18n } from '../lib/i18n';
+import { userRoleLabelKey } from '../lib/roles';
 import { sessionFetch } from '../lib/sessionFetch';
-import type { ThemeMode } from '../lib/theme';
 import type { InstanceSummary, UpdateCheckResponse } from '../types';
-import type { ManualRefreshMode } from '../types';
 import { AppLogo } from './AppLogo';
+import { AppVersion } from './AppVersion';
 import { InstanceIcon } from './InstanceIcon';
 import { Badge } from './ui/Badge';
 import { DropdownSelect } from './ui/DropdownSelect';
-import { Modal } from './ui/Modal';
 
-const THEME_OPTIONS = [
-  { mode: 'light', Icon: Sun, labelKey: 'components.sidebar.lightMode' },
-  { mode: 'system', Icon: Monitor, labelKey: 'components.sidebar.systemMode' },
-  { mode: 'dark', Icon: Moon, labelKey: 'components.sidebar.darkMode' },
-] as const;
 const METRICS_SIDEBAR_PREFERENCE_EVENT = 'metrics-sidebar-preference-changed';
 const ALLOWLISTS_SIDEBAR_PREFERENCE_EVENT = 'allowlists-sidebar-preference-changed';
 const STATISTICS_SIDEBAR_PREFERENCE_EVENT = 'statistics-sidebar-preference-changed';
-const MANUAL_REFRESH_SETTING_EVENT = 'manual-refresh-setting-changed';
 // Custom names wrap instead of being cut off; long ones use a smaller font.
 const LONG_APP_NAME_LENGTH = 24;
 
@@ -60,8 +46,6 @@ interface SidebarProps {
   onToggle: () => void;
   /** The open drawer is backed by a history entry that navigations should replace. */
   replaceOnNavigate?: boolean;
-  theme: ThemeMode;
-  setTheme: (mode: ThemeMode) => void;
 }
 
 function normalizeUpdateStatus(status: UpdateCheckResponse): UpdateCheckResponse {
@@ -103,35 +87,18 @@ function compareReleaseVersions(left: string, right: string): number {
   return 0;
 }
 
-export function Sidebar({
-  isOpen,
-  onClose,
-  onToggle,
-  replaceOnNavigate = false,
-  theme,
-  setTheme,
-}: SidebarProps) {
+export function Sidebar({ isOpen, onClose, onToggle, replaceOnNavigate = false }: SidebarProps) {
   const { authEnabled, logout, user } = useAuth();
-  const { lastUpdated, refreshSignal, isSyncing, refreshNow } = useRefresh();
+  const { refreshSignal } = useRefresh();
   const { unreadCount } = useNotificationUnreadCount();
   const { t } = useI18n();
   const { appName } = useBranding();
-  const appNameSize =
-    appName.length > LONG_APP_NAME_LENGTH
-      ? 'text-lg lg:max-2xl:text-base 2xl:text-xl'
-      : 'text-xl lg:max-2xl:text-lg 2xl:text-2xl';
-  const { formatTime } = useDateTime();
+  const appNameSize = appName.length > LONG_APP_NAME_LENGTH ? 'text-sm' : 'text-[15px]';
   const [updateStatus, setUpdateStatus] = useState<UpdateCheckResponse | null>(null);
   const [showMetricsNav, setShowMetricsNav] = useState(false);
   const [showAllowlistsNav, setShowAllowlistsNav] = useState(true);
   const [showStatisticsNav, setShowStatisticsNav] = useState(true);
   const [loadTestProfile, setLoadTestProfile] = useState<string | null>(null);
-  const [manualRefreshEnabled, setManualRefreshEnabled] = useState(false);
-  const [refreshMenuOpen, setRefreshMenuOpen] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const [confirmFullRefresh, setConfirmFullRefresh] = useState(false);
-  const refreshMenuRef = useRef<HTMLDivElement>(null);
-  const toast = useOptionalToast();
   const location = useLocation();
   const navigate = useNavigate();
   const [instances, setInstances] = useState<InstanceSummary[]>([]);
@@ -173,7 +140,20 @@ export function Sidebar({
   const changeInstance = (instanceId: string) => {
     window.localStorage.setItem('crowdsec-web-ui:instance-scope', instanceId);
     const params = new URLSearchParams(location.search);
-    params.set('instance', instanceId);
+    // A linked alert belongs to one instance: keep it when the new scope includes
+    // that instance and drop it when another one is selected.
+    const alertInstance =
+      params.has('alert_id') || params.has('id') ? getAlertInstance(params) : null;
+    if (alertInstance && (instanceId === 'all' || instanceId === alertInstance)) {
+      setAlertInstance(params, alertInstance, instanceId);
+    } else {
+      if (alertInstance) {
+        params.delete('alert_id');
+        params.delete('id');
+      }
+      params.delete('alert_instance');
+      params.set('instance', instanceId);
+    }
     // Keep the drawer's history entry so Back still closes it
     navigate(
       `${location.pathname}?${params.toString()}`,
@@ -182,7 +162,14 @@ export function Sidebar({
   };
 
   useEffect(() => {
-    if (instances.length <= 1 || requestedInstance) return;
+    // An alert link without an instance needs an explicit choice: a saved list
+    // preference could identify a different alert with the same upstream ID.
+    if (
+      instances.length <= 1 ||
+      requestedInstance ||
+      (isAlertsPathname(location.pathname) && new URLSearchParams(location.search).has('id'))
+    )
+      return;
     const stored = window.localStorage.getItem('crowdsec-web-ui:instance-scope');
     const restored =
       stored && (stored === 'all' || instances.some((instance) => instance.id === stored))
@@ -256,11 +243,6 @@ export function Sidebar({
           setShowMetricsNav(config.metrics_sidebar_visible !== false);
           setShowAllowlistsNav(config.allowlists_sidebar_visible !== false);
           setShowStatisticsNav(config.statistics_sidebar_visible !== false);
-          setManualRefreshEnabled(config.manual_refresh_enabled === true);
-          if (config.manual_refresh_enabled !== true) {
-            setRefreshMenuOpen(false);
-            setConfirmFullRefresh(false);
-          }
           setLoadTestProfile(
             config.deployment_mode === 'load-test' ? config.load_test_profile || 'default' : null,
           );
@@ -277,79 +259,19 @@ export function Sidebar({
     window.addEventListener(METRICS_SIDEBAR_PREFERENCE_EVENT, loadSidebarConfig);
     window.addEventListener(ALLOWLISTS_SIDEBAR_PREFERENCE_EVENT, loadSidebarConfig);
     window.addEventListener(STATISTICS_SIDEBAR_PREFERENCE_EVENT, loadSidebarConfig);
-    window.addEventListener(MANUAL_REFRESH_SETTING_EVENT, loadSidebarConfig);
 
     return () => {
       cancelled = true;
       window.removeEventListener(METRICS_SIDEBAR_PREFERENCE_EVENT, loadSidebarConfig);
       window.removeEventListener(ALLOWLISTS_SIDEBAR_PREFERENCE_EVENT, loadSidebarConfig);
       window.removeEventListener(STATISTICS_SIDEBAR_PREFERENCE_EVENT, loadSidebarConfig);
-      window.removeEventListener(MANUAL_REFRESH_SETTING_EVENT, loadSidebarConfig);
     };
   }, []);
 
-  useEffect(() => {
-    if (!refreshMenuOpen) return;
-
-    const closeMenu = (event: MouseEvent) => {
-      if (!refreshMenuRef.current?.contains(event.target as Node)) setRefreshMenuOpen(false);
-    };
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setRefreshMenuOpen(false);
-    };
-    document.addEventListener('mousedown', closeMenu);
-    document.addEventListener('keydown', closeOnEscape);
-    return () => {
-      document.removeEventListener('mousedown', closeMenu);
-      document.removeEventListener('keydown', closeOnEscape);
-    };
-  }, [refreshMenuOpen]);
-
-  useEffect(() => {
-    if (isOpen) return;
-    const timeoutId = window.setTimeout(() => setRefreshMenuOpen(false), 0);
-    return () => window.clearTimeout(timeoutId);
-  }, [isOpen]);
-
-  const runRefresh = async (mode: ManualRefreshMode) => {
-    setRefreshMenuOpen(false);
-    setRefreshing(true);
-    try {
-      if (refreshNow) {
-        await refreshNow(mode);
-      } else {
-        const response = await sessionFetch(apiUrl('/api/cache/refresh'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ mode }),
-        });
-        const data = (await response.json().catch(() => ({}))) as { error?: string };
-        if (!response.ok) throw new Error(data.error || t('components.sidebar.refresh.failed'));
-      }
-      toast?.addToast(t('components.sidebar.refresh.completed'), 'success');
-    } catch (error) {
-      toast?.addToast(
-        error instanceof Error ? error.message : t('components.sidebar.refresh.failed'),
-        'danger',
-      );
-    } finally {
-      setRefreshing(false);
-    }
-  };
-
-  const refreshBusy = refreshing || isSyncing;
-
-  const formatLastUpdatedTime = (date: Date | null) => {
-    if (!date) return '';
-    return formatTime(date, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  };
-
-  const logo = (
-    <AppLogo
-      alt={t('components.sidebar.logoAlt', { appName })}
-      className="h-10 w-10 lg:max-2xl:h-8 lg:max-2xl:w-8"
-    />
+  const toggleLabel = t(
+    isOpen ? 'components.sidebar.aria.collapseMenu' : 'components.sidebar.aria.expandMenu',
   );
+  const logo = <AppLogo alt={t('components.sidebar.logoAlt', { appName })} className="size-8" />;
 
   const renderUnreadBadge = (compact = false) => {
     if (unreadCount <= 0) {
@@ -372,15 +294,28 @@ export function Sidebar({
 
   return (
     <>
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-expanded={isOpen}
+        aria-label={toggleLabel}
+        title={toggleLabel}
+        className={`group fixed top-[33px] z-[10000] hidden size-10 -translate-x-1/2 -translate-y-1/2 items-center justify-center transition-[left] duration-300 ease-in-out lg:flex ${isOpen ? 'left-[360px] lg:max-2xl:left-[272px]' : 'left-16'}`}
+      >
+        <span className="group-hover:border-primary-400 group-hover:text-primary-600 dark:group-hover:text-primary-300 grid size-7 place-items-center rounded-full border border-gray-300 bg-white text-gray-600 shadow-sm dark:border-gray-600 dark:bg-gray-800 dark:text-gray-200">
+          <ChevronLeft size={16} className={isOpen ? '' : 'rotate-180'} />
+        </span>
+      </button>
       {/* Full Sidebar */}
       <aside
-        className={`acrylic fixed top-0 left-0 z-[9999] flex h-[100dvh] w-[360px] flex-col border-r transition-transform duration-300 ease-in-out lg:max-2xl:w-[272px] ${isOpen ? 'translate-x-0' : '-translate-x-full'} `}
+        inert={!isOpen}
+        className={`acrylic fixed top-0 left-0 z-[9999] flex h-[100dvh] w-[360px] max-w-full flex-col overflow-y-auto border-r transition-transform duration-300 ease-in-out lg:max-2xl:w-[272px] ${isOpen ? 'translate-x-0' : '-translate-x-full'} `}
       >
-        <div className="flex items-center justify-between gap-2 p-4 lg:max-2xl:p-3 2xl:p-5">
-          <div className="flex min-w-0 items-center gap-2 2xl:gap-3">
+        <div className="flex min-h-[67px] shrink-0 items-center justify-between gap-1 border-b border-gray-200 px-4 py-3 dark:border-gray-700">
+          <div className="flex min-w-0 items-center gap-2">
             {isOpen ? logo : null}
             <h1
-              className={`min-w-0 [overflow-wrap:anywhere] break-words ${appNameSize} from-primary-600 to-primary-400 bg-gradient-to-r bg-clip-text leading-tight font-bold text-transparent`}
+              className={`min-w-0 [overflow-wrap:anywhere] break-words ${appNameSize} from-primary-600 to-primary-400 bg-gradient-to-r bg-clip-text leading-tight font-bold tracking-tight text-transparent`}
               title={appName}
             >
               {appName}
@@ -389,30 +324,20 @@ export function Sidebar({
           {/* Close button on mobile */}
           <button
             onClick={onClose}
-            className="flex-shrink-0 rounded-md p-2 text-gray-500 hover:bg-gray-100 lg:hidden dark:text-gray-400 dark:hover:bg-gray-700"
+            className="-mr-2 flex-shrink-0 rounded-md p-2 text-gray-500 hover:bg-gray-100 lg:hidden dark:text-gray-400 dark:hover:bg-gray-700"
             aria-label={t('components.sidebar.aria.closeMenu')}
           >
             <X size={20} />
           </button>
-          {/* Collapse button on desktop */}
-          <button
-            onClick={onToggle}
-            className="hidden flex-shrink-0 rounded-md p-2 text-gray-500 hover:bg-gray-100 lg:flex dark:text-gray-400 dark:hover:bg-gray-700"
-            aria-label={t('components.sidebar.aria.collapseMenu')}
-          >
-            <PanelLeftClose size={20} />
-          </button>
         </div>
         {instances.length > 1 && (
-          <div className="px-4 pb-3 lg:max-2xl:px-3">
-            <label
-              className="mb-1 block text-xs font-semibold tracking-wide text-gray-500 uppercase"
-              htmlFor="crowdsec-instance-selector"
-            >
+          <div className="px-3 pt-4">
+            <label className="sr-only" htmlFor="crowdsec-instance-selector">
               {t('components.sidebar.instance')}
             </label>
             <DropdownSelect
               id="crowdsec-instance-selector"
+              variant="sidebar"
               label={t('components.sidebar.instance')}
               value={currentInstance}
               onChange={changeInstance}
@@ -436,7 +361,7 @@ export function Sidebar({
             />
           </div>
         )}
-        <nav className="flex-1 space-y-2 px-4 lg:max-2xl:space-y-1 lg:max-2xl:px-3">
+        <nav className="flex-1 space-y-1 p-3 pt-5">
           {links.map((link) => (
             <NavLink
               key={link.to}
@@ -451,115 +376,59 @@ export function Sidebar({
                 }
               }}
               className={({ isActive }) =>
-                `group flex items-center gap-3 rounded-lg px-4 py-3 transition-all duration-200 lg:max-2xl:px-3 lg:max-2xl:py-2.5 lg:max-2xl:text-sm ${
+                `flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm transition-colors ${
                   isActive
-                    ? 'bg-primary-50 dark:bg-primary-900/20 text-primary-600 dark:text-primary-400'
+                    ? 'bg-primary-50 text-primary-600 dark:bg-primary-900/20 dark:text-primary-400'
                     : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-700/50 dark:hover:text-gray-200'
                 }`
               }
             >
               <div className="flex min-w-0 items-center gap-3">
-                <link.icon className="h-5 w-5 lg:max-2xl:h-[18px] lg:max-2xl:w-[18px]" />
-                <span className="font-medium">{t(link.label)}</span>
+                <link.icon className="size-5 shrink-0 stroke-[1.5]" />
+                <span className="min-w-0 font-medium break-words">{t(link.label)}</span>
               </div>
               {link.to === '/notifications' ? renderUnreadBadge() : null}
             </NavLink>
           ))}
         </nav>
-        <div className="flex flex-col gap-4 border-t border-gray-200 p-4 lg:max-2xl:gap-3 lg:max-2xl:p-3 dark:border-gray-700">
-          <div
-            role="radiogroup"
-            aria-label={t('components.sidebar.theme')}
-            className="grid grid-cols-3 rounded-lg bg-gray-50 p-1 dark:bg-gray-900/50"
-          >
-            {THEME_OPTIONS.map(({ mode, Icon, labelKey }) => (
-              <button
-                key={mode}
-                type="button"
-                role="radio"
-                aria-checked={theme === mode}
-                onClick={() => setTheme(mode)}
-                className={`flex min-h-9 items-center justify-center rounded-md transition-colors ${
-                  theme === mode
-                    ? 'bg-white text-gray-900 shadow-sm dark:bg-gray-700 dark:text-white'
-                    : 'text-gray-500 hover:bg-gray-200 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-700 dark:hover:text-white'
-                }`}
-                aria-label={t(labelKey)}
-                title={t(labelKey)}
-              >
-                <Icon size={16} />
-              </button>
-            ))}
-          </div>
-
-          <div className="flex items-center justify-between gap-3 rounded-lg bg-gray-50 p-3 dark:bg-gray-900/50">
-            <div className="min-w-0">
-              <p className="text-xs font-semibold tracking-wider text-gray-500 uppercase">
-                {t('components.sidebar.lastRefresh')}
-              </p>
-              <p className="mt-1 truncate font-mono text-xs text-gray-400 dark:text-gray-500">
-                {lastUpdated
-                  ? formatLastUpdatedTime(lastUpdated)
-                  : t('components.sidebar.lastRefreshNever')}
-              </p>
-            </div>
-            <div className="flex shrink-0 items-center gap-1">
-              {manualRefreshEnabled && (
-                <div ref={refreshMenuRef} className="relative flex items-center">
-                  <button
-                    type="button"
-                    onClick={() => void runRefresh('delta')}
-                    disabled={refreshBusy}
-                    className="flex min-h-11 min-w-11 items-center justify-center rounded-l-md text-gray-500 transition-colors hover:bg-gray-200 hover:text-gray-900 disabled:cursor-wait disabled:opacity-60 dark:text-gray-400 dark:hover:bg-gray-700 dark:hover:text-white"
-                    aria-label={t('components.sidebar.refresh.deltaNow')}
-                    title={t('components.sidebar.refresh.deltaNow')}
-                  >
-                    <RefreshCw
-                      size={18}
-                      className={refreshing && !isSyncing ? 'motion-safe:animate-spin' : undefined}
-                    />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setRefreshMenuOpen((open) => !open)}
-                    disabled={refreshBusy}
-                    className="flex min-h-11 min-w-9 items-center justify-center rounded-r-md border-l border-gray-200 text-gray-500 transition-colors hover:bg-gray-200 hover:text-gray-900 disabled:cursor-wait disabled:opacity-60 dark:border-gray-700 dark:text-gray-400 dark:hover:bg-gray-700 dark:hover:text-white"
-                    aria-label={t('components.sidebar.refresh.chooseType')}
-                    aria-haspopup="menu"
-                    aria-expanded={refreshMenuOpen}
-                  >
-                    <ChevronDown size={15} />
-                  </button>
-                  {refreshMenuOpen && (
-                    <div
-                      role="menu"
-                      className="acrylic absolute right-0 bottom-full z-20 mb-2 w-52 overflow-hidden rounded-lg border p-1"
+        <div className="flex flex-col gap-4 border-t border-gray-200 p-4 dark:border-gray-700">
+          {/* Update Notification */}
+          {updateStatus?.update_available && (
+            <div className="rounded-lg border border-blue-200 bg-blue-50 p-3 text-xs dark:border-blue-800 dark:bg-blue-900/20">
+              <ArrowUpCircle className="size-4 shrink-0" />
+              <div className="flex min-w-0 flex-wrap gap-x-2">
+                <p className="font-medium text-blue-800 dark:text-blue-200">
+                  {t('components.sidebar.updateAvailable')}
+                </p>
+                <p className="text-blue-600 dark:text-blue-400">
+                  {updateStatus.release_url ? (
+                    <a
+                      href={updateStatus.release_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="underline hover:text-blue-800 dark:hover:text-blue-200"
                     >
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => void runRefresh('latest')}
-                        className="flex min-h-11 w-full items-center rounded-md px-3 text-left text-sm font-medium text-gray-700 hover:bg-gray-100 dark:text-gray-200 dark:hover:bg-gray-700"
-                      >
-                        {t('components.sidebar.refresh.latestNow')}
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setRefreshMenuOpen(false);
-                          setConfirmFullRefresh(true);
-                        }}
-                        className="flex min-h-11 w-full items-center rounded-md px-3 text-left text-sm font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/30"
-                      >
-                        {t('components.sidebar.refresh.fullNow')}
-                      </button>
-                    </div>
+                      v{updateStatus.remote_version}
+                    </a>
+                  ) : updateStatus.remote_version ? (
+                    <>
+                      {t('components.sidebar.newVersion')}:{' '}
+                      <span className="rounded bg-blue-100 px-1 font-mono dark:bg-blue-800">
+                        dev-{updateStatus.remote_version}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      {t('components.sidebar.newVersionAvailableForTag')}{' '}
+                      <span className="rounded bg-blue-100 px-1 font-mono dark:bg-blue-800">
+                        {updateStatus.tag}
+                      </span>
+                    </>
                   )}
-                </div>
-              )}
+                </p>
+              </div>
             </div>
-          </div>
+          )}
 
           {authEnabled && user && (
             <div className="flex items-center justify-between gap-3 rounded-lg bg-gray-50 p-3 dark:bg-gray-900/50">
@@ -567,85 +436,34 @@ export function Sidebar({
                 <p className="truncate text-sm font-semibold text-gray-700 dark:text-gray-200">
                   {user.username}
                 </p>
-                <p className="text-xs text-gray-500">
-                  {user.role === 'read-only' ? 'Read-only' : 'Admin'}
+                <p
+                  className={`text-xs ${user.role === 'read-only' ? 'text-amber-600 dark:text-amber-400' : 'text-gray-500'}`}
+                >
+                  {t(userRoleLabelKey(user.role))}
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => void logout()}
                 className="shrink-0 rounded-md p-1.5 text-gray-500 transition-colors hover:bg-gray-200 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-700 dark:hover:text-white"
-                aria-label="Sign out"
-                title="Sign out"
+                aria-label={t('pages.passwordChange.signOut')}
+                title={t('pages.passwordChange.signOut')}
               >
                 <LogOut size={18} />
               </button>
             </div>
           )}
 
-          {/* Update Notification */}
-          {updateStatus?.update_available && (
-            <div className="rounded-lg border border-blue-200 bg-blue-50 p-3 dark:border-blue-800 dark:bg-blue-900/20">
-              <div className="flex items-start gap-3">
-                <ArrowUpCircle className="mt-0.5 h-5 w-5 flex-shrink-0 text-blue-600 dark:text-blue-400" />
-                <div className="min-w-0 flex-1">
-                  <p className="mb-1 text-sm font-medium text-blue-800 dark:text-blue-200">
-                    {t('components.sidebar.updateAvailable')}
-                  </p>
-                  <p className="text-xs text-blue-600 dark:text-blue-400">
-                    {updateStatus.release_url ? (
-                      <a
-                        href={updateStatus.release_url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="underline hover:text-blue-800 dark:hover:text-blue-200"
-                      >
-                        v{updateStatus.remote_version}
-                      </a>
-                    ) : updateStatus.remote_version ? (
-                      <>
-                        {t('components.sidebar.newVersion')}:{' '}
-                        <span className="rounded bg-blue-100 px-1 font-mono dark:bg-blue-800">
-                          dev-{updateStatus.remote_version}
-                        </span>
-                      </>
-                    ) : (
-                      <>
-                        {t('components.sidebar.newVersionAvailableForTag')}{' '}
-                        <span className="rounded bg-blue-100 px-1 font-mono dark:bg-blue-800">
-                          {updateStatus.tag}
-                        </span>
-                      </>
-                    )}
-                  </p>
-                </div>
-              </div>
-            </div>
-          )}
-
-          <p className="flex flex-col items-center gap-1 text-center text-xs text-gray-400 dark:text-gray-500">
+          <p
+            className={`flex flex-wrap items-center gap-1 text-[11px] text-gray-400 dark:text-gray-500 ${!loadTestProfile && import.meta.env.VITE_VERSION ? 'justify-center' : 'justify-between'}`}
+          >
             {loadTestProfile ? (
               <span>
                 {t('components.sidebar.loadTest')}:{' '}
                 <span className="font-mono">{loadTestProfile}</span>
               </span>
             ) : import.meta.env.VITE_VERSION ? (
-              <>
-                <a
-                  href={
-                    import.meta.env.VITE_BRANCH === 'dev'
-                      ? `${import.meta.env.VITE_REPO_URL}/commit/${import.meta.env.VITE_COMMIT_HASH}`
-                      : `${import.meta.env.VITE_REPO_URL}/releases/tag/${import.meta.env.VITE_VERSION}`
-                  }
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="hover:text-primary-500 font-mono transition-colors"
-                >
-                  {import.meta.env.VITE_BRANCH === 'dev' ? 'dev-' : 'v'}
-                  {import.meta.env.VITE_VERSION}
-                </a>
-                <span>{import.meta.env.VITE_BUILD_DATE}</span>
-              </>
+              <AppVersion />
             ) : (
               <>
                 <span>{t('components.sidebar.development')}</span>
@@ -665,54 +483,14 @@ export function Sidebar({
         </div>
       </aside>
 
-      <Modal
-        isOpen={manualRefreshEnabled && confirmFullRefresh}
-        onClose={() => setConfirmFullRefresh(false)}
-        title={t('components.sidebar.refresh.fullConfirmTitle')}
-      >
-        <p className="text-sm leading-6 text-gray-600 dark:text-gray-300">
-          {t('components.sidebar.refresh.fullConfirmDescription')}
-        </p>
-        <div className="mt-6 flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
-          <button
-            type="button"
-            onClick={() => setConfirmFullRefresh(false)}
-            className="min-h-11 rounded-lg border border-gray-300 px-4 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-700"
-          >
-            {t('common.cancel')}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setConfirmFullRefresh(false);
-              void runRefresh('full');
-            }}
-            className="min-h-11 rounded-lg bg-red-600 px-4 text-sm font-semibold text-white hover:bg-red-700"
-          >
-            {t('components.sidebar.refresh.confirmFull')}
-          </button>
-        </div>
-      </Modal>
-
       {/* Collapsed sidebar desktop and tablet */}
       <aside
-        className={`acrylic fixed top-0 left-0 z-[9998] hidden h-[100dvh] w-16 flex-col border-r transition-transform duration-300 ease-in-out lg:flex ${isOpen ? '-translate-x-full' : 'translate-x-0'} `}
+        inert={isOpen}
+        className={`acrylic fixed top-0 left-0 z-[9998] hidden h-[100dvh] w-16 flex-col overflow-y-auto border-r transition-transform duration-300 ease-in-out lg:flex ${isOpen ? '-translate-x-full' : 'translate-x-0'} `}
       >
-        {/* Logo mini and expand button */}
-        <div className="flex flex-col items-center gap-3 p-4">
-          {!isOpen ? (
-            <AppLogo alt={t('components.sidebar.logoAlt', { appName })} className="h-8 w-8" />
-          ) : null}
-          <button
-            onClick={onToggle}
-            className="rounded-md p-2 text-gray-500 hover:bg-gray-100 dark:text-gray-400 dark:hover:bg-gray-700"
-            aria-label={t('components.sidebar.aria.expandMenu')}
-            title={t('components.sidebar.aria.expandMenu')}
-          >
-            <Menu size={20} />
-          </button>
+        <div className="mb-4 flex min-h-[67px] shrink-0 items-center justify-center border-b border-gray-200 dark:border-gray-700">
+          {!isOpen ? logo : null}
         </div>
-
         {/* Nav icons */}
         <nav className="flex-1 space-y-2 px-2">
           {links.map((link) => (
@@ -722,7 +500,7 @@ export function Sidebar({
               className={({ isActive }) =>
                 `group relative flex items-center justify-center rounded-lg p-3 transition-all duration-200 ${
                   isActive
-                    ? 'bg-primary-50 dark:bg-primary-900/20 text-primary-600 dark:text-primary-400'
+                    ? 'bg-primary-50 text-primary-600 dark:bg-primary-900/20 dark:text-primary-400'
                     : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-700/50 dark:hover:text-gray-200'
                 }`
               }

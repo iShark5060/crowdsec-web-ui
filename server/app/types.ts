@@ -1,10 +1,10 @@
 import type {
   DashboardGranularity,
   DashboardSimulationFilter,
-  DashboardStatsTotals,
   FacetField,
 } from '../../shared/contracts';
 import type { DashboardAttackLocationAccumulator } from '../dashboard-locations';
+import type { RecordTable } from '../utils/record-table';
 
 export interface PageRequest {
   page: number;
@@ -21,6 +21,8 @@ export interface FacetRequest {
 
 export interface AlertListFilters {
   instanceId: string;
+  /** Instances a limited user may see; unset for users who see every instance. */
+  scopeInstanceIds?: string[];
   q: string;
   ip: string;
   country: string;
@@ -37,6 +39,8 @@ export interface AlertListFilters {
 
 export interface DecisionListFilters {
   instanceId: string;
+  /** Instances a limited user may see; unset for users who see every instance. */
+  scopeInstanceIds?: string[];
   q: string;
   alertIds: string[];
   country: string;
@@ -54,6 +58,8 @@ export interface DecisionListFilters {
 
 export interface DashboardStatsFilters {
   instanceId: string;
+  /** Instances a limited user may see; unset for users who see every instance. */
+  scopeInstanceIds?: string[];
   q: string;
   decisionQ: string;
   country: string;
@@ -75,9 +81,10 @@ export interface DashboardStatsCache {
   primaryOnly: boolean;
   changeEpoch: number;
   changeRevision: number;
-  alerts: DashboardAlertStatsRecord[];
-  decisions: DashboardDecisionStatsRecord[];
-  totals: DashboardStatsTotals;
+  alerts: RecordTable<DashboardAlertStatsRecord>;
+  decisions: RecordTable<DashboardDecisionStatsRecord>;
+  /** False when every decision row already carries a valid 2-letter country code. */
+  hasDecisionsWithoutCountry?: boolean;
 }
 
 export interface DashboardAlertStatsRecord {

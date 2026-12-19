@@ -98,12 +98,14 @@ export function createService(
     crowdsecUpdateChecker?: CrowdsecUpdateChecker;
     getLapiStatus?: () => LapiStatus;
     getLapiStatuses?: () => Array<{ instanceId: string; instanceName: string; status: LapiStatus }>;
+    lapiInstance?: { id: string; name: string };
     debugPayloads?: boolean;
     instanceAware?: boolean;
     instances?: Array<{ id: string; name: string }>;
+    database?: CrowdsecDatabase;
   } = {},
 ) {
-  const database = createTestDatabase();
+  const database = options.database ?? createTestDatabase();
   const service = createNotificationService({
     database,
     fetchImpl: options.fetchImpl,
@@ -111,6 +113,7 @@ export function createService(
     crowdsecUpdateChecker: options.crowdsecUpdateChecker,
     getLapiStatus: options.getLapiStatus,
     getLapiStatuses: options.getLapiStatuses,
+    lapiInstance: options.lapiInstance,
     outboundGuard: { assertHostAllowed: async () => {}, assertUrlAllowed: async () => {}, lookup: dns.lookup, fetch },
     secretStore: createNotificationSecretStore(),
     debugPayloads: options.debugPayloads,

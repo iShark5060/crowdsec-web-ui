@@ -12,9 +12,11 @@ import {
   updateLanguagePreference,
   updateManualRefreshSetting,
   updateMetricsSidebarPreference,
+  updateThemePreference,
 } from '../../../lib/api';
 import { DateTimeContext, createDateTimeContextValue } from '../../../lib/dateTime';
 import { FontContext } from '../../../lib/font';
+import { ThemeContext } from '../../../lib/theme';
 import { Provide } from '../../../test/Provide';
 import { Settings } from '../../Settings';
 import { setLanguagePreferenceMock, useAuthMock } from './harness';
@@ -238,6 +240,34 @@ describe('Settings general and password', () => {
     await waitFor(() => expect(setLanguagePreferenceMock).toHaveBeenCalledWith('de', { sync: false }));
     expect(updateLanguagePreference).toHaveBeenCalledWith('de');
   });
+
+  test.each([true, false])(
+    'applies the theme on save and syncs only with an account (auth enabled: %s)',
+    async (authEnabled) => {
+      useAuthMock.mockReturnValue({ ...useAuthMock(), authEnabled });
+      vi.mocked(updateThemePreference).mockClear();
+      const user = userEvent.setup();
+      const setTheme = vi.fn();
+      render(
+        <Provide context={ThemeContext} value={['system', setTheme]}>
+          <SettingsRouter>
+            <Settings />
+          </SettingsRouter>
+        </Provide>,
+      );
+
+      const theme = await screen.findByLabelText('Theme');
+      expect(theme).toHaveValue('system');
+      await user.selectOptions(theme, 'dark');
+      expect(updateThemePreference).not.toHaveBeenCalled();
+      expect(setTheme).not.toHaveBeenCalled();
+
+      await user.click(screen.getByRole('button', { name: 'Save' }));
+      await waitFor(() => expect(setTheme).toHaveBeenCalledWith('dark'));
+      if (authEnabled) expect(updateThemePreference).toHaveBeenCalledWith('dark');
+      else expect(updateThemePreference).not.toHaveBeenCalled();
+    },
+  );
 
   test('only applies font changes when saved', async () => {
     const user = userEvent.setup();

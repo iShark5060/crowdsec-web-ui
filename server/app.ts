@@ -7,12 +7,14 @@ import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { compress } from 'hono/compress';
 
+import { DEFAULT_MANUAL_DECISION_DURATION } from '../shared/contracts';
 import type {
   AlertRecord,
   BulkDeleteResult,
   DashboardStatsResponse,
   FacetResponse,
   LapiHealthStatus,
+  LapiHealthSync,
   LapiStatus,
   SyncStatus,
 } from '../shared/contracts';
@@ -39,37 +41,37 @@ import {
   addDashboardAlertBuckets,
   addDashboardDecision,
   addDashboardDecisionCountry,
-  compareDashboardDecisionRank,
   createDashboardDecisionAccumulator,
   createDashboardStatsAccumulator,
-  dashboardBuckets,
   dashboardCountryList,
   dashboardIpList,
   dashboardMachineList,
   dashboardWorldMapData,
   getDashboardBucketKey,
-  getDashboardBucketKeys,
   matchesDashboardAlertFilters,
   matchesDashboardDecisionFilters,
   matchesDashboardSimulationFilter,
   normalizeDashboardCoordinate,
   normalizeDashboardCountryCode,
   requiresDashboardAlertIpJoin,
-  selectDashboardDecisionPrimary,
   topDashboardEntries,
 } from './app/dashboard-stats';
 import { createDeletionService } from './app/deletion-service';
 import { registerExportRoutes } from './app/export-routes';
-import { buildLapiHealth, registerHealthRoutes } from './app/health-routes';
+import { registerExternalLinkRoutes } from './app/external-links';
+import { lapiConnectionStatus, registerHealthRoutes } from './app/health-routes';
+import { createInstanceAccess } from './app/instance-access';
 import { createMapLayerService, registerMapLayerRoutes } from './app/map-layers';
 import {
   loadManualDecisionScenarios,
+  loadManualDecisionDefaultDuration,
   loadMetricsSidebarVisible,
   loadAllowlistsSidebarVisible,
   loadStatisticsSidebarVisible,
   loadPersistedConfig,
   resolveNotificationSecretKey,
   saveManualDecisionScenarios,
+  saveManualDecisionDefaultDuration,
   saveMetricsSidebarVisible,
   saveAllowlistsSidebarVisible,
   saveStatisticsSidebarVisible,
@@ -181,6 +183,10 @@ import {
   decisionFromRow,
 } from './normalized-record';
 import { createNotificationService } from './notifications';
+import {
+  LEGACY_LAPI_OUTAGE_INCIDENT_KEY,
+  lapiOutageIncidentKey,
+} from './notifications/incident-keys';
 import type { MqttPublishConfig } from './notifications/mqtt-client';
 import { createNotificationOutboundGuard } from './notifications/outbound-guard';
 import { createNotificationSecretStore } from './notifications/secret-store';
@@ -314,6 +320,7 @@ interface SyncHistorySummary {
   cachedDecisions: number;
   changed: boolean;
   syncedThrough: string;
+  committedThrough: string | null;
 }
 
 interface InstanceSyncRuntime {
@@ -344,17 +351,18 @@ interface ReconcileWindowState {
 const API_BODY_LIMIT_BYTES = 1024 * 1024;
 // Applies the saved theme before first paint, so a dark-mode refresh doesn't
 // flash the light background while the app bundle loads. Mirrors
-// readStoredMode() in client/src/lib/theme.ts: a missing or unknown value means
-// "system". Runs as an inline script under the page's CSP nonce.
+// client/src/lib/theme.ts: a missing or unknown value means "system", and the
+// login and setup pages always follow the system. Runs as an inline script under the page's CSP nonce.
 export const THEME_BOOTSTRAP_SCRIPT =
-  "(function(){try{var m=localStorage.getItem('theme');var d=m==='dark'||(m!=='light'&&window.matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.classList.toggle('dark',d);}catch(e){}})();";
+  "(function(){try{var m=/\\/(login|setup)\\/?$/.test(location.pathname)?null:localStorage.getItem('theme');var d=m==='dark'||(m!=='light'&&window.matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.classList.toggle('dark',d);}catch(e){}})();";
 const delay = (ms: number): Promise<void> =>
   new Promise((resolve) => {
     if (ms === 0) setImmediate(resolve);
     else setTimeout(resolve, ms);
   });
-const DASHBOARD_LOOP_YIELD_INTERVAL = 250;
-const DASHBOARD_INDEX_BATCH_SIZE = 250;
+// Let list requests handle worker replies between short chart aggregation batches.
+const DASHBOARD_LOOP_YIELD_INTERVAL = 1_000;
+const DASHBOARD_INDEX_BATCH_SIZE = 2_000;
 // Keep worker-message overhead reasonable while bounding each transaction so
 // interactive writes do not sit behind a long cache batch in the shared queue.
 const SYNC_WRITE_BATCH_SIZE = 100;
@@ -469,6 +477,35 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     database.setMeta('multi_instance_cache_schema_ready', 'true');
   }
   const primaryInstance = config.instances[0];
+  // Deletions queued by versions that did not key them by instance are the primary instance's at the
+  // time. Those versions recorded it only in the cache, so it is read before the new one is recorded;
+  // with a new cache it is unknown, and those deletions are stopped instead of sent to a guessed LAPI.
+  const previousPrimaryId = database.wasFresh
+    ? null
+    : database.getMeta('multi_instance_primary_id')?.value || null;
+  const legacyDeletions = database.assignLegacyAlertDeletions(
+    previousPrimaryId,
+    new Date().toISOString(),
+  );
+  if (legacyDeletions.assigned > 0) {
+    console.log(
+      `[deletion-queue] Assigned ${legacyDeletions.assigned} queued alert deletion(s) to instance "${previousPrimaryId}".`,
+    );
+  }
+  if (legacyDeletions.abandoned > 0) {
+    console.warn(
+      `[deletion-queue] Stopped ${legacyDeletions.abandoned} queued alert deletion(s) from an earlier version: the instance they were queued for is unknown. Delete those alerts again if needed.`,
+    );
+  }
+  // Those versions also kept a single instance's ongoing outage without its instance. Given it, the
+  // outage continues: no second outage notification, and its recovery is reported. With the instance
+  // unknown it is left, and resolved silently.
+  if (previousPrimaryId) {
+    database.renameActiveNotificationIncidents(
+      LEGACY_LAPI_OUTAGE_INCIDENT_KEY,
+      lapiOutageIncidentKey(previousPrimaryId),
+    );
+  }
   database.setMeta('multi_instance_primary_id', primaryInstance.id);
   for (const instance of config.instances) {
     const key = `crowdsec_instance_url:${instance.id}`;
@@ -565,6 +602,7 @@ export function createApp(options: CreateAppOptions = {}): AppController {
       walEnabled: config.sqliteWalEnabled,
       incrementalVacuumEnabled: config.sqliteIncrementalVacuumEnabled,
       journalSizeLimitBytes: config.sqliteJournalSizeLimitBytes,
+      maintenanceTimeoutMs: config.dbMaintenanceTimeoutMs,
     });
   const attackLocationResolver =
     options.attackLocationResolver ||
@@ -586,6 +624,7 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     updateChecker: checkForUpdates,
     crowdsecUpdateChecker: checkCrowdsecUpdates,
     getLapiStatus: () => lapiClient.getStatus(),
+    lapiInstance: { id: primaryInstance.id, name: primaryInstance.name },
     ...(config.instances.length > 1
       ? {
           getLapiStatuses: () =>
@@ -611,11 +650,15 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     database,
     basePath: config.basePath,
     instanceReadOnly: config.readOnly,
+    instanceIds: config.instances.map((instance) => instance.id),
     writeDatabase: (operation) => syncWorker.runExclusive(operation),
     configEnvironmentOverrides: config.configEnvironmentOverrides,
     // The audit logger needs the auth module to name the actor, so it is created afterwards.
     recordAudit: (context, event) => auditLog.record(context, event),
   });
+  const instanceAccess = createInstanceAccess(config, (context) =>
+    dashboardAuth.getSession(context),
+  );
   const auditLog = createAuditLogger({
     enabled: config.auditEnabled,
     logFile: config.auditLogFile,
@@ -662,8 +705,10 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     ]),
   );
 
-  function aggregateLapiStatus(): LapiHealthStatus {
-    return buildLapiHealth(config.instances, lapiClients).status;
+  function aggregateLapiStatus(
+    instances: RuntimeConfig['instances'] = config.instances,
+  ): LapiHealthStatus {
+    return lapiConnectionStatus(instances, lapiClients);
   }
 
   function instanceName(instanceId: string): string {
@@ -700,6 +745,10 @@ export function createApp(options: CreateAppOptions = {}): AppController {
       instance.id === primaryInstance.id ? cache.lastUpdate : null,
     ]),
   );
+  // End of the newest LAPI window each instance's cache holds, as health checks
+  // report it. Unlike instanceLastUpdates, the delta cursor, a historical sync
+  // never moves it past a window that failed.
+  const instanceCoverage = new Map<string, string | null>(instanceLastUpdates);
   // Keep the LAPI cursor separate from the timestamp exposed to clients. The
   // cursor marks the authoritative end of the fetched window, while this value
   // only advances after all post-import maintenance is complete and the new
@@ -717,6 +766,12 @@ export function createApp(options: CreateAppOptions = {}): AppController {
         console.error('Cache update listener failed:', error);
       }
     }
+  }
+  /** Publishes a cache change made outside a sync as a new revision, so open pages refetch. */
+  function publishCacheChange(instanceIds: string[]): void {
+    const revision = new Date().toISOString();
+    cacheRefreshCompletedAt = revision;
+    publishCacheUpdate(revision, instanceIds);
   }
   const dashboardStatsCaches = new Map<string, DashboardStatsCache>();
   let dashboardStatsCacheVersion = 0;
@@ -763,6 +818,11 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     ? config.statisticsSidebarVisible
     : loadStatisticsSidebarVisible(database);
   let manualDecisionScenarios = loadManualDecisionScenarios(database);
+  // A duration set by the application config wins over one saved in Settings.
+  let manualDecisionDefaultDuration =
+    config.manualDecisionDefaultDuration ??
+    loadManualDecisionDefaultDuration(database) ??
+    DEFAULT_MANUAL_DECISION_DURATION;
   const reconcileConfigFingerprint = crypto
     .createHash('sha256')
     .update(
@@ -804,17 +864,38 @@ export function createApp(options: CreateAppOptions = {}): AppController {
   let pendingAlertDeletionRerunRequested = false;
   let pendingAlertDeletionStopped = false;
   const instanceRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  const instanceRefreshPromises = new Map<string, Promise<void>>();
+  const instanceRefreshPromises = new Map<string, Promise<string | null>>();
   const historicalInstanceSyncPending = new Set<string>();
   const instanceNetworkWaiters: Array<() => void> = [];
   let activeInstanceNetworkSyncs = 0;
   const maxConcurrentInstanceNetworkSyncs = 2;
 
-  function aggregateHistoricalSyncStatus(): SyncStatus {
+  /** Sync state and cache coverage of every instance, for the public readiness check. */
+  function lapiSyncHealth(): Map<string, LapiHealthSync> {
+    const aggregate = aggregateHistoricalSyncStatus();
+    const states = aggregate.instances
+      ? new Map(aggregate.instances.map((instance) => [instance.instance_id, instance.state]))
+      : new Map([[primaryInstance.id, aggregate.state]]);
+    return new Map(
+      config.instances.map((instance) => [
+        instance.id,
+        {
+          sync_state: states.get(instance.id) ?? 'idle',
+          synced_through: instanceCoverage.get(instance.id) ?? null,
+        },
+      ]),
+    );
+  }
+
+  /** Sync status of the given instances; a limited user only learns about their own instances. */
+  function aggregateHistoricalSyncStatus(
+    scope: RuntimeConfig['instances'] = config.instances,
+  ): SyncStatus {
     if (config.instances.length === 1)
       return { ...syncStatus, allowlists: allowlistService?.getSyncProgress(primaryInstance.id) };
 
-    const instances = config.instances.map((instance) => {
+    const limited = scope.length !== config.instances.length;
+    const instances = scope.map((instance) => {
       const status = instanceSyncStatuses.get(instance.id) || syncStatus;
       const waiting = historicalInstanceSyncPending.has(instance.id) && !status.isSyncing;
       const primaryCacheReady =
@@ -841,7 +922,12 @@ export function createApp(options: CreateAppOptions = {}): AppController {
         allowlists: allowlistService?.getSyncProgress(instance.id),
       };
     });
-    const isSyncing = syncStatus.isSyncing || historicalInstanceSyncPending.size > 0;
+    const isSyncing = limited
+      ? instances.some(
+          (instance) =>
+            instance.isSyncing || historicalInstanceSyncPending.has(instance.instance_id),
+        )
+      : syncStatus.isSyncing || historicalInstanceSyncPending.size > 0;
     const errors = instances.flatMap((instance) =>
       (instance.errors || []).map((error) => `${instance.instance_name}: ${error}`),
     );
@@ -867,7 +953,14 @@ export function createApp(options: CreateAppOptions = {}): AppController {
       progress: Math.round(
         instances.reduce((total, instance) => total + instance.progress, 0) / instances.length,
       ),
-      message: isSyncing ? '' : syncStatus.message,
+      // The primary instance's message may describe an instance a limited user cannot see.
+      message: isSyncing
+        ? ''
+        : limited
+          ? instances.length === 1
+            ? instances[0].message
+            : ''
+          : syncStatus.message,
       startedAt: startedAtValues.sort()[0] || null,
       completedAt: isSyncing ? null : completedAtValues.sort().at(-1) || null,
       state,
@@ -1170,6 +1263,7 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     enrichAlertLocations,
     enrichAlertRecordLocations,
     enrichDecisionLocations,
+    alertLocationKey,
     getAlertCoordinatesByIds,
     getAlertKindsByIds,
     buildDashboardStats,
@@ -1202,7 +1296,6 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     alertFieldCondition,
     alertFromRow,
     buildInstanceFacetLabelSql,
-    compareDashboardDecisionRank,
     compileAlertSearch,
     compileDecisionSearch,
     compileSearchNodeSql,
@@ -1211,7 +1304,6 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     createDashboardStatsAccumulator,
     createSqlWhere,
     decisionSearchCanSplitDuplicateGroup,
-    dashboardBuckets,
     dashboardCountryList,
     dashboardIpList,
     dashboardMachineList,
@@ -1231,7 +1323,6 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     getAlertSourceValue,
     getAlertTargetSummary,
     getDashboardBucketKey,
-    getDashboardBucketKeys,
     getDecisionListFiltersFromValues,
     getDecisionPageIndexHint,
     getEffectiveRequestTimeZoneValue,
@@ -1268,7 +1359,6 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     resolveAlertScenario,
     requiresDashboardAlertIpJoin,
     resolveMachineName,
-    selectDashboardDecisionPrimary,
     serializeSearchNode,
     targetFieldCondition,
     toDecisionListItem,
@@ -1336,7 +1426,8 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     processPendingAlertDeletions,
     deleteAlertsByIds,
     deleteAlertsByRefs,
-    deleteDecisionsByIdsInChunks,
+    deleteDecisionsByIds,
+    removeDeletedDecisionsFromCache,
     expireDecisionsByValueOnInstance,
     handleApiError,
   } = createDeletionService({
@@ -1352,6 +1443,7 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     lapiClient,
     lapiClients,
     normalizeAlertDetail,
+    publishCacheChange,
     queryWorker,
     runNotificationEvaluation: (...args: any[]) => syncService.runNotificationEvaluation(...args),
     syncWorker,
@@ -1484,6 +1576,7 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     hydrateAlertWithDecisions,
     initialHistorySyncs,
     instanceLastUpdates,
+    instanceCoverage,
     instanceNetworkWaiters,
     instanceSyncStatuses,
     invalidateDashboardStatsCache,
@@ -1599,6 +1692,7 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     basePath: config.basePath,
     instances: config.instances,
     lapiClients,
+    syncHealth: lapiSyncHealth,
   });
   dashboardAuth.registerRoutes(app);
   registerSavedFilterRoutes({
@@ -1619,11 +1713,28 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     return context.json({ error: 'Read-only mode is enabled', code: 'READ_ONLY' }, 403);
   };
 
+  // Removing a single decision is the one enforcement action operators may take.
+  const ensureCanDeleteDecision = (context: HonoContext) => {
+    if (dashboardAuth.getPermissions(context).can_delete_decision) return null;
+    return context.json({ error: 'Read-only mode is enabled', code: 'READ_ONLY' }, 403);
+  };
+
   registerBrandingRoutes({
     app,
     basePath: config.basePath,
     database,
     auth: dashboardAuth,
+    ensureCanManageSettings,
+    writeDatabase: (operation) => syncWorker.runExclusive(operation),
+  });
+
+  registerExternalLinkRoutes({
+    app,
+    basePath: config.basePath,
+    database,
+    auth: dashboardAuth,
+    instanceAccess,
+    configuredInstanceIds: () => config.instances.map((instance) => instance.id),
     ensureCanManageSettings,
     writeDatabase: (operation) => syncWorker.runExclusive(operation),
   });
@@ -1678,6 +1789,12 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     set manualDecisionScenarios(value: string[]) {
       manualDecisionScenarios = value;
     },
+    get manualDecisionDefaultDuration() {
+      return manualDecisionDefaultDuration;
+    },
+    set manualDecisionDefaultDuration(value: string) {
+      manualDecisionDefaultDuration = value;
+    },
     get cacheRefreshCompletedAt() {
       return cacheRefreshCompletedAt;
     },
@@ -1687,6 +1804,7 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     cache,
     initialHistorySyncs,
     instanceLastUpdates,
+    instanceCoverage,
     syncWatermarkEligible,
     staleDashboardStatsResponseCache,
     get lastDashboardStatsFilters() {
@@ -1722,11 +1840,7 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     queryWorker,
     syncWorker,
     runConsistentDatabaseRefresh,
-    onChange: (instanceIds) => {
-      const revision = new Date().toISOString();
-      cacheRefreshCompletedAt = revision;
-      publishCacheUpdate(revision, instanceIds);
-    },
+    onChange: publishCacheChange,
   });
   registerAllowlistRoutes({
     app,
@@ -1735,12 +1849,14 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     ensurePublishedRevisionRead,
     allowlistService,
     isValidIpOrRange,
+    instanceAccess,
   });
   registerMapLayerRoutes({
     app,
     basePath: config.basePath,
     ensureAuth,
     ensurePublishedRevisionRead,
+    instanceAccess,
     mapLayerService: createMapLayerService({
       config,
       queryWorker,
@@ -1765,6 +1881,7 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     statistics,
     ensureAuth,
     ensureCanManageSettings,
+    instanceAccess,
     manualDecisionScenarios: () =>
       Object.fromEntries(
         config.instances.map((instance) => [
@@ -1795,12 +1912,13 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     createEmptyDashboardStatsResponse,
     createSqlWhere,
     dashboardAuth,
+    instanceAccess,
     database,
     deleteAlertFromLapi,
     deleteAlertsByIds,
     deleteAlertsByRefs,
     deleteDecisionFromLapi,
-    deleteDecisionsByIdsInChunks,
+    deleteDecisionsByIds,
     deleteEntriesByIpOnInstance,
     enrichAlertLocations,
     enrichAlertRecordLocations,
@@ -1808,10 +1926,12 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     ensureAuth,
     ensureBootstrapReady,
     ensureCanManageEnforcement,
+    ensureCanDeleteDecision,
     ensureCanManageSettings,
     ensurePublishedRevisionRead,
     fetchCrowdsecMetrics,
     fetchCrowdsecMetricsSamples,
+    alertLocationKey,
     getAlertCoordinatesByIds,
     getAlertKindsByIds,
     getAlertListFilters,
@@ -1857,11 +1977,13 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     resetReconcileWindowState,
     refreshFullHistory,
     refreshLatestWindow,
+    removeDeletedDecisionsFromCache,
     resolveOperationInstances,
     runConsistentDatabaseRefresh,
     runNotificationEvaluation,
     saveLanguagePreference,
     saveManualDecisionScenarios,
+    saveManualDecisionDefaultDuration,
     saveMetricsSidebarVisible,
     saveAllowlistsSidebarVisible,
     saveStatisticsSidebarVisible,
@@ -1987,10 +2109,24 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     app.get('/', (context) => context.redirect(`${config.basePath}/`));
   }
 
-  async function syncInstanceDelta(instanceId: string): Promise<void> {
-    if (instanceRefreshPromises.has(instanceId)) return instanceRefreshPromises.get(instanceId)!;
+  /**
+   * Syncs an instance's recent alerts and decisions. Resolves to the error that stopped it, or null.
+   * An explicit (manual) refresh does not join a sync already running, which may have started before
+   * the data the user expects: it waits for it and runs its own, and it notifies pages even when
+   * nothing changed. With latestWindow it also refetches the whole current reconcile window, which
+   * finds alerts created after the delta cursor passed their start.
+   */
+  async function syncInstanceDelta(
+    instanceId: string,
+    options: { explicit?: boolean; latestWindow?: boolean } = {},
+  ): Promise<string | null> {
+    if (options.explicit) {
+      while (instanceRefreshPromises.has(instanceId)) await instanceRefreshPromises.get(instanceId);
+    } else if (instanceRefreshPromises.has(instanceId)) {
+      return instanceRefreshPromises.get(instanceId)!;
+    }
     const instance = config.instances.find((candidate) => candidate.id === instanceId);
-    if (!instance) return;
+    if (!instance) return `Unknown CrowdSec instance ${instanceId}`;
     const runtime = getInstanceSyncRuntime(instanceId);
     const promise = withInstanceNetworkSlot(async () => {
       const { client, status } = runtime;
@@ -2015,7 +2151,13 @@ export function createApp(options: CreateAppOptions = {}): AppController {
           : Math.max(now - runtime.lookbackMs, now - overlapMs);
         const reconcilePlan = await planDueReconcileWindows(now, runtime);
         const headWindow = reconcilePlan.windows.find((window: { head?: boolean }) => window.head);
-        const start = Math.min(normalStart, headWindow?.start ?? normalStart);
+        const latestWindowStart = options.latestWindow
+          ? Math.max(
+              now - runtime.lookbackMs,
+              Math.floor(now / runtime.reconcileWindowMs) * runtime.reconcileWindowMs,
+            )
+          : normalStart;
+        const start = Math.min(normalStart, headWindow?.start ?? normalStart, latestWindowStart);
         const reconcileStateBeforeRefresh = structuredClone(getReconcileWindowState(instanceId));
         const committedRefresh = await runConsistentDatabaseRefresh(async () => {
           const deltaSummary = await syncAlertWindow(
@@ -2049,6 +2191,11 @@ export function createApp(options: CreateAppOptions = {}): AppController {
           );
           await syncWorker.refreshDecisionDuplicateFlags(new Date().toISOString());
           await finishReconcilePlan(reconcilePlan, instanceId);
+          if (options.latestWindow && !headWindow) {
+            // The widened delta covered the whole current window, as the head reconcile would.
+            getReconcileWindowState(instanceId).headLastSuccess = now;
+            await saveReconcileWindowState(undefined, instanceId);
+          }
           await advanceSyncWatermark(instanceId, now);
           return { deltaSummary, reconcileSummary };
         }).catch((error: unknown) => {
@@ -2059,21 +2206,23 @@ export function createApp(options: CreateAppOptions = {}): AppController {
         try {
           const { deltaSummary, reconcileSummary } = committedRefresh.result;
           const changed = deltaSummary.changed || reconcileSummary.changed;
+          // An explicit refresh always notifies pages, even without new data.
+          const publishRevision = changed || options.explicit === true;
           const reconcileError =
             reconcileSummary.lastError ||
             (reconcileSummary.errors[0] ? new Error(reconcileSummary.errors[0]) : null);
           if (reconcileError) client.updateStatus(false, reconcileError);
           else client.updateStatus(true);
-          status.state = 'complete';
+          syncService.settleRefreshStatus(instanceId, null, reconcileError);
           status.progress = 100;
           status.message = `${instance.name} sync complete`;
-          status.errors = [];
           instanceLastUpdates.set(instanceId, new Date(now).toISOString());
+          instanceCoverage.set(instanceId, new Date(now).toISOString());
           prepareDashboardStatsAfterRefreshInBackground(
             changed,
             instanceId,
             `${instance.name} update`,
-            changed
+            publishRevision
               ? undefined
               : () => {
                   const revision = new Date().toISOString();
@@ -2081,7 +2230,7 @@ export function createApp(options: CreateAppOptions = {}): AppController {
                   publishCacheUpdate(revision, [instanceId]);
                 },
           );
-          if (changed) {
+          if (publishRevision) {
             const revision = new Date().toISOString();
             cacheRefreshCompletedAt = revision;
             publishedRevision = revision;
@@ -2097,12 +2246,13 @@ export function createApp(options: CreateAppOptions = {}): AppController {
         }
         if (publishedRevision) publishCacheUpdate(publishedRevision, [instanceId]);
         await allowlistService.syncInstance(instanceId);
+        return null;
       } catch (error: any) {
         client.updateStatus(false, error);
-        status.state = 'failed';
+        syncService.settleRefreshStatus(instanceId, error || new Error(String(error)));
         status.progress = 0;
         status.message = `${instance.name} sync failed`;
-        status.errors = [error?.message || String(error)];
+        return status.errors![0];
       } finally {
         status.isSyncing = false;
         status.completedAt = new Date().toISOString();
