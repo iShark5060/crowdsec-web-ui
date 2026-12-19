@@ -2206,8 +2206,8 @@ packages:
     resolution: {integrity: sha512-1BC0BVFhS/p0qtw6enp8e+8OD0UrK0oFLztSjNzhcKA3WDuJxxAPXzPuPtKkjEY9UUoEWlX/8fgKeu2S8i9JTA==}
     engines: {node: '>= 0.4'}
 
-  is-data-view@1.0.2:
-    resolution: {integrity: sha512-RKtWF8pGmS87i2D6gqQu/l7EYRlVdfzemCJN/P3UOs//x1QE7mfhvzHIApBTRf7axvT6DMGwSwBXYCT0nfB9xw==}
+  is-data-view@1.0.3:
+    resolution: {integrity: sha512-S6GyzbMh57fT6hRt6C6E9mRQFkt5GFoXjHNb1ZjP07qkaj4QqFuvPtsMDLOy94KcbqlH44x7ikUEOXuRn+c3lQ==}
     engines: {node: '>= 0.4'}
 
   is-date-object@1.1.0:
@@ -2508,8 +2508,8 @@ packages:
     resolution: {integrity: sha512-rJgTQnkUnH1sFw8yT6VSU3zD3sWmu6sZhIseY8VX+GRu3P6F7Fu+JNDoXfklElbLJSnc3FUQHVe4cU5hj+BcUg==}
     engines: {node: '>=0.10.0'}
 
-  object-inspect@1.13.4:
-    resolution: {integrity: sha512-W67iLl4J2EXEGTbfeHCffrjDfitvLANg0UlX3wFUUSTx92KXRFegMHUVgSqE+wvhAbi4WqjGg9czysTV2Epbew==}
+  object-inspect@1.14.0:
+    resolution: {integrity: sha512-IVgHNlp/jwQX271+Xzoq9LZNTWXxZK+cEOrGBOBxXNbn7fapnZ+Ts6TVMgNOuAezwG2wdtnMX97tTPK6VEnuOQ==}
     engines: {node: '>= 0.4'}
 
   object-keys@1.1.1:
@@ -3082,8 +3082,8 @@ packages:
     resolution: {integrity: sha512-mZ8eZekRw1Cv94xAigmXNwZJqvLz8VSt4w61TYkf61twqjTMog818vNzOIbnnuUeyWE5VrKQHG3607WVwRHEGQ==}
     engines: {node: '>=22.19.0'}
 
-  unzip-stream@0.3.4:
-    resolution: {integrity: sha512-PyofABPVv+d7fL7GOpusx7eRT9YETY2X04PhwbSipdj6bMxVCFJrr+nm0Mxqbf9hUiTin/UsnuFWBXlDZFy0Cw==}
+  unzip-stream@0.3.5:
+    resolution: {integrity: sha512-2Zm47qkOODh9kKG1DFqjwP86KNbDzEMjYLdMkk37xYzEk14w8S7uZJta4IAD2SemvLEHqS3OJKT1KPQB9yAdBQ==}
 
   use-debounce@10.1.1:
     resolution: {integrity: sha512-kvds8BHR2k28cFsxW8k3nc/tRga2rs1RHYCqmmGqb90MEeE++oALwzh2COiuBLO1/QXiOuShXoSN2ZpWnMmvuQ==}
@@ -4494,19 +4494,19 @@ snapshots:
     dependencies:
       call-bound: 1.0.4
       es-errors: 1.3.0
-      is-data-view: 1.0.2
+      is-data-view: 1.0.3
 
   data-view-byte-length@1.0.2:
     dependencies:
       call-bound: 1.0.4
       es-errors: 1.3.0
-      is-data-view: 1.0.2
+      is-data-view: 1.0.3
 
   data-view-byte-offset@1.0.1:
     dependencies:
       call-bound: 1.0.4
       es-errors: 1.3.0
-      is-data-view: 1.0.2
+      is-data-view: 1.0.3
 
   debug@4.4.3:
     dependencies:
@@ -4560,7 +4560,7 @@ snapshots:
       es-errors: 1.3.0
       es-object-atoms: 1.1.2
       is-callable: 1.2.7
-      object-inspect: 1.13.4
+      object-inspect: 1.14.0
 
   es-abstract@1.24.2:
     dependencies:
@@ -4590,7 +4590,7 @@ snapshots:
       internal-slot: 1.1.0
       is-array-buffer: 3.0.5
       is-callable: 1.2.7
-      is-data-view: 1.0.2
+      is-data-view: 1.0.3
       is-negative-zero: 2.0.3
       is-regex: 1.2.1
       is-set: 2.0.3
@@ -4599,7 +4599,7 @@ snapshots:
       is-typed-array: 1.1.15
       is-weakref: 1.1.1
       math-intrinsics: 1.1.0
-      object-inspect: 1.13.4
+      object-inspect: 1.14.0
       object-keys: 1.1.1
       object.assign: 4.1.7
       own-keys: 1.0.2
@@ -4867,7 +4867,7 @@ snapshots:
 
   is-callable@1.2.7: {}
 
-  is-data-view@1.0.2:
+  is-data-view@1.0.3:
     dependencies:
       call-bound: 1.0.4
       get-intrinsic: 1.3.0
@@ -5048,7 +5048,7 @@ snapshots:
       debug: 4.4.3
       kdt: 0.1.0
       node-fetch: 3.3.2
-      unzip-stream: 0.3.4
+      unzip-stream: 0.3.5
     transitivePeerDependencies:
       - supports-color
 
@@ -5160,7 +5160,7 @@ snapshots:
 
   object-assign@4.1.1: {}
 
-  object-inspect@1.13.4: {}
+  object-inspect@1.14.0: {}
 
   object-keys@1.1.1: {}
 
@@ -5571,27 +5571,27 @@ snapshots:
   side-channel-list@1.0.1:
     dependencies:
       es-errors: 1.3.0
-      object-inspect: 1.13.4
+      object-inspect: 1.14.0
 
   side-channel-map@1.0.1:
     dependencies:
       call-bound: 1.0.4
       es-errors: 1.3.0
       get-intrinsic: 1.3.0
-      object-inspect: 1.13.4
+      object-inspect: 1.14.0
 
   side-channel-weakmap@1.0.2:
     dependencies:
       call-bound: 1.0.4
       es-errors: 1.3.0
       get-intrinsic: 1.3.0
-      object-inspect: 1.13.4
+      object-inspect: 1.14.0
       side-channel-map: 1.0.1
 
   side-channel@1.1.1:
     dependencies:
       es-errors: 1.3.0
-      object-inspect: 1.13.4
+      object-inspect: 1.14.0
       side-channel-list: 1.0.1
       side-channel-map: 1.0.1
       side-channel-weakmap: 1.0.2
@@ -5849,7 +5849,7 @@ snapshots:
 
   undici@8.14.1: {}
 
-  unzip-stream@0.3.4:
+  unzip-stream@0.3.5:
     dependencies:
       binary: 0.3.0
       mkdirp: 0.5.6

@@ -3,6 +3,7 @@ import { useState, type CSSProperties } from 'react';
 
 import {
   DEFAULT_ACCENT_COLOR,
+  DEFAULT_NEUTRAL_TONE,
   DEFAULT_BRANDING_THEME,
   MIN_ACCENT_CONTRAST,
   NEUTRAL_TONES,
@@ -232,7 +233,7 @@ export function BrandingColorsSettings({
                     {inheritsLight
                       ? t('pages.settings.sameAsLightMode')
                       : t('pages.settings.defaultNeutralTone', {
-                          tone: t('pages.settings.neutralTones.gray'),
+                          tone: t(`pages.settings.neutralTones.${DEFAULT_NEUTRAL_TONE}`),
                         })}
                   </option>
                   {NEUTRAL_TONES.map((tone) => (

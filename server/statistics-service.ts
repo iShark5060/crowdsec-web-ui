@@ -337,9 +337,11 @@ export class StatisticsService {
   }
 
   /** `manualScenarios` lists, by instance, the scenarios that label manual decisions rather than detected attacks. */
+  /** `instances` limits an `all` query to these instance IDs; by default it covers every configured instance. */
   async query(
     filters: StatisticsFilters,
     manualScenarios: Record<string, string[]> = {},
+    instances?: string[],
   ): Promise<StatisticsResponse> {
     if (!fs.existsSync(this.file))
       throw new Error(
@@ -351,7 +353,7 @@ export class StatisticsService {
       type: 'query',
       filters,
       retentionDays: settings.retentionDays,
-      instances: this.options.config.instances.map((i) => i.id),
+      instances: this.scopedInstances(instances),
       // Allow one missed or delayed job before the latest coverage counts as stale.
       freshnessMs: 2 * durationMs(settings.jobInterval),
       manualScenarios,
@@ -392,6 +394,7 @@ export class StatisticsService {
     filters: StatisticsFilters,
     request: StatisticsDetailRequest,
     manualScenarios: Record<string, string[]> = {},
+    instances?: string[],
   ): Promise<StatisticsDetails> {
     if (!fs.existsSync(this.file))
       throw new Error(
@@ -402,9 +405,14 @@ export class StatisticsService {
       filters,
       request,
       retentionDays: this.settings.retentionDays,
-      instances: this.options.config.instances.map((i) => i.id),
+      instances: this.scopedInstances(instances),
       manualScenarios,
     });
+  }
+
+  private scopedInstances(instances?: string[]): string[] {
+    const configured = this.options.config.instances.map((i) => i.id);
+    return instances ? configured.filter((id) => instances.includes(id)) : configured;
   }
 
   run(): Promise<void> {

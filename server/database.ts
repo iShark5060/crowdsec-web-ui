@@ -20,11 +20,16 @@ import {
   type NormalizedDecisionRow,
 } from './normalized-record';
 import {
+  LEGACY_LAPI_OUTAGE_INCIDENT_KEY,
+  lapiOutageIncidentKey,
+} from './notifications/incident-keys';
+import {
   deriveAlertIndexValues,
   deriveAlertIndexValuesFromRecord,
   deriveDecisionIndexValues,
   deriveDecisionIndexValuesFromRecord,
 } from './record-index';
+import { SQLITE_BULK_PRAGMAS, SQLITE_MEMORY_PRAGMAS } from './sqlite-memory';
 import { initStatisticsCaptureSchema } from './statistics-capture';
 import { normalizeIsoTimestamp, normalizeTimestampJson } from './utils/date-time';
 
@@ -68,12 +73,23 @@ const STATE_SETTING_KEYS = new Set([
   'allowlists_sidebar_visible',
   'statistics_sidebar_visible',
   'manual_decision_scenarios',
+  'manual_decision_default_duration',
   'refresh_interval_ms',
   'manual_refresh_enabled',
 ]);
 const STATE_SETTING_PREFIXES = ['auth_', 'branding_'];
 const DECISION_DUPLICATE_RANK_VERSION = '2';
 const DEFAULT_JOURNAL_SIZE_LIMIT_BYTES = 128 * 1024 * 1024;
+/** SQLite's default: checkpoint the WAL into the database once it holds 1000 pages. */
+export const DEFAULT_WAL_AUTOCHECKPOINT_PAGES = 1000;
+/**
+ * During a fresh bulk import, checkpoint only once the WAL holds 64k pages
+ * (256 MiB with 4 KiB pages). The import commits every 100 rows, and each
+ * default checkpoint copied the same hot pages back into the database again:
+ * that cost about 100 s of a 300k-alert import. The WAL stays bounded and is
+ * checkpointed once before the indexes are rebuilt.
+ */
+export const BULK_WAL_AUTOCHECKPOINT_PAGES = 65_536;
 const INCREMENTAL_VACUUM_META_KEY = 'sqlite_incremental_vacuum_at';
 const SQLITE_RECLAIM_WARNING_MIN_BYTES = 128 * 1024 * 1024;
 const SQLITE_RECLAIM_WARNING_MIN_RATIO = 0.25;
@@ -96,6 +112,7 @@ const SYNC_SECONDARY_INDEX_NAMES = [
   'idx_alerts_scenario_created_at',
   'idx_alerts_filters',
   'idx_alerts_instance_created',
+  'idx_alerts_instance_simulated_created',
   'idx_decisions_stop_at',
   'idx_decisions_alert_summary',
   'idx_decisions_value',
@@ -139,6 +156,7 @@ const CREATE_SYNC_SECONDARY_INDEXES_SQL = `
     region, city, machine, origins, message, upstream_id, simulated, created_at DESC, id DESC
   );
   CREATE INDEX IF NOT EXISTS idx_alerts_instance_created ON alerts(instance_id, created_at DESC, id DESC);
+  CREATE INDEX IF NOT EXISTS idx_alerts_instance_simulated_created ON alerts(instance_id, simulated, created_at DESC, id DESC);
   CREATE INDEX IF NOT EXISTS idx_decisions_stop_at ON decisions(stop_at);
   CREATE INDEX IF NOT EXISTS idx_decisions_alert_summary ON decisions(alert_id, origin, simulated, stop_at);
   CREATE INDEX IF NOT EXISTS idx_decisions_value ON decisions(value);
@@ -169,6 +187,11 @@ const CREATE_SYNC_SECONDARY_INDEXES_SQL = `
     instance_id, is_duplicate, created_at DESC, id DESC, stop_at
   );
 `;
+
+const CREATE_SYNC_SECONDARY_INDEX_STATEMENTS = CREATE_SYNC_SECONDARY_INDEXES_SQL.split(';')
+  .map((sql) => sql.trim())
+  .filter(Boolean)
+  .map((sql) => ({ sql, name: /INDEX IF NOT EXISTS (\w+)/.exec(sql)?.[1] ?? sql }));
 
 export interface AlertInsertParams {
   $id: string | number;
@@ -225,6 +248,9 @@ export interface SearchIndexRebuildScope {
   alertIds: Array<string | number>;
   decisionIds: Array<string | number>;
 }
+
+/** Reports the step a long maintenance operation has started, for timeout diagnostics. */
+export type MaintenancePhaseListener = (phase: string) => void;
 
 export interface DatabaseOptions {
   /** Directory of state.db, and of a legacy crowdsec.db to migrate. */
@@ -294,6 +320,10 @@ type RowWithRawData = {
 };
 export type AlertDataRow = NormalizedAlertRow;
 export type DecisionDataRow = NormalizedDecisionRow;
+/** A decision row that also carries the internal ID of its alert (`alert_id` is the upstream one). */
+export type DecisionWithInternalAlertRow = DecisionDataRow & {
+  internal_alert_id?: string | number | null;
+};
 /** Where the next page of a full export starts: the last row read. */
 export type ExportCursorRow = { created_at: string; internal_id: string | number };
 export type ExportBatchOptions = {
@@ -408,7 +438,7 @@ export interface AuthUserRow {
   totp_secret: string | null;
   totp_enabled: number;
   totp_last_step: number | null;
-  role: 'admin' | 'read-only';
+  role: 'admin' | 'operator' | 'read-only';
   auth_provider: 'password' | 'oidc';
   oidc_issuer: string | null;
   oidc_subject: string | null;
@@ -421,13 +451,15 @@ export interface AuthUserRow {
   oidc_linked_at: string | null;
   oidc_link_method: OidcLinkMethod | null;
   oidc_username: string | null;
-  oidc_role: 'admin' | 'read-only' | null;
+  oidc_role: 'admin' | 'operator' | 'read-only' | null;
   oidc_session_version: number;
   // Keeps automatic linking by username away from this account.
   oidc_auto_link_blocked: number;
   // The most recent completed sign-in, and the method it used. Session refreshes do not count.
   last_login_at: string | null;
   last_login_method: AuthUserLoginMethod | null;
+  // JSON array of the CrowdSec instance IDs a non-admin account may see; NULL means every instance.
+  instance_scope_json: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -443,7 +475,7 @@ export interface OidcUserUpsertParams {
   username: string;
   /** Set only when the provider sent the claim; `username` can also come from a fallback. */
   preferredUsername?: string;
-  role: 'admin' | 'read-only';
+  role: 'admin' | 'operator' | 'read-only';
   issuer: string;
   subject: string;
 }
@@ -470,13 +502,18 @@ export class CrowdsecDatabase {
   // because it was cleared or because a write skipped it. When neither
   // happened, ending the deferral needs no rebuild.
   private deferredSearchIndexStale = false;
+  private bulkMemoryProfileActive = false;
   private dashboardChangeTrackingDeferred = false;
   private decisionDuplicateFlagsDirty = true;
   private decisionDuplicateFlagsInitialized = false;
+  private decisionDuplicateRefreshStateLoaded = false;
   private lastDecisionDuplicateRefreshAt: string | null = null;
   private ownsDecisionDuplicateDirtyMarker = false;
   private decisionDuplicateDirtyKeys = new Map<string, DecisionDuplicateKeyRow>();
   private alertDeletionTombstones = new Set<string>();
+  private cachedPrimaryInstanceId: string | undefined = undefined;
+  private lastResolvedAlertKey: string | null = null;
+  private lastResolvedAlertInternalId = 0;
 
   private readonly insertAlertStatement: any;
   private readonly getAllAlertsStatement: any;
@@ -562,6 +599,12 @@ export class CrowdsecDatabase {
   private readonly deleteDecisionSearchRowStatement: any | null;
   private readonly insertDecisionSearchIndexStatement: any | null;
   private readonly upsertDecisionSearchRowStatement: any | null;
+  // Internal id lookups run for every imported alert and decision.
+  private readonly alertIdByUpstreamStatement: any;
+  private readonly alertInstanceByIdStatement: any;
+  private readonly minimumAlertIdStatement: any;
+  private readonly decisionIdByUpstreamStatement: any;
+  private readonly decisionInstanceByIdStatement: any;
 
   constructor(options: DatabaseOptions = {}) {
     const paths = resolveDatabasePaths(options);
@@ -709,6 +752,19 @@ export class CrowdsecDatabase {
 
     this.countAlertsStatement = this.db.query('SELECT COUNT(*) as count FROM alerts');
     this.countDecisionsStatement = this.db.query('SELECT COUNT(*) as count FROM decisions');
+    this.alertIdByUpstreamStatement = this.db.prepare(
+      'SELECT id FROM alerts WHERE instance_id = ? AND upstream_id = ?',
+    );
+    this.alertInstanceByIdStatement = this.db.prepare(
+      'SELECT instance_id FROM alerts WHERE id = ?',
+    );
+    this.minimumAlertIdStatement = this.db.prepare('SELECT MIN(id) AS minimum FROM alerts');
+    this.decisionIdByUpstreamStatement = this.db.prepare(
+      'SELECT id FROM decisions WHERE instance_id = ? AND upstream_id = ?',
+    );
+    this.decisionInstanceByIdStatement = this.db.prepare(
+      'SELECT instance_id FROM decisions WHERE id = ?',
+    );
 
     this.insertDecisionStatement = this.db.query(`
       INSERT INTO decisions (
@@ -789,7 +845,7 @@ export class CrowdsecDatabase {
       ORDER BY stop_at DESC
     `);
     this.getActiveDecisionsStatement = this.db.query(`
-      SELECT ${DECISION_RECORD_COLUMNS} FROM decisions
+      SELECT ${DECISION_RECORD_COLUMNS}, alert_id AS internal_alert_id FROM decisions
       WHERE stop_at > $now
       ORDER BY stop_at DESC
     `);
@@ -807,7 +863,7 @@ export class CrowdsecDatabase {
     `);
 
     this.getDecisionsSinceStatement = this.db.query(`
-      SELECT ${DECISION_RECORD_COLUMNS} FROM decisions
+      SELECT ${DECISION_RECORD_COLUMNS}, alert_id AS internal_alert_id FROM decisions
       WHERE created_at >= $since OR stop_at > $now
       ORDER BY stop_at DESC
     `);
@@ -837,8 +893,8 @@ export class CrowdsecDatabase {
     );
     this.countAuthUsersStatement = this.stateQuery('SELECT COUNT(*) as count FROM auth_users');
     this.createAuthUserStatement = this.stateQuery(`
-      INSERT INTO auth_users (username, password_hash, role, auth_provider, password_change_required, oidc_auto_link_blocked, created_at, updated_at)
-      VALUES ($username, $password_hash, $role, $auth_provider, $password_change_required, $oidc_auto_link_blocked, $created_at, $updated_at)
+      INSERT INTO auth_users (username, password_hash, role, auth_provider, password_change_required, oidc_auto_link_blocked, instance_scope_json, created_at, updated_at)
+      VALUES ($username, $password_hash, $role, $auth_provider, $password_change_required, $oidc_auto_link_blocked, $instance_scope_json, $created_at, $updated_at)
     `);
     this.getAuthUserByIdStatement = this.stateQuery('SELECT * FROM auth_users WHERE id = $id');
     this.getAuthUserByUsernameStatement = this.stateQuery(
@@ -883,7 +939,7 @@ export class CrowdsecDatabase {
           auth_provider = 'oidc',
           oidc_issuer = $oidc_issuer,
           oidc_subject = $oidc_subject,
-          session_version = CASE WHEN role IS NOT $role THEN session_version + 1 ELSE session_version END,
+          session_version = session_version + CASE WHEN oidc_subject IS NULL THEN 1 ELSE 0 END,
           updated_at = $updated_at
       WHERE id = $id
     `);
@@ -1170,9 +1226,11 @@ export class CrowdsecDatabase {
         .run(SYNC_WATERMARK_META_KEY, `${SYNC_WATERMARK_META_KEY}:%`);
       this.decisionDuplicateFlagsDirty = true;
       this.decisionDuplicateFlagsInitialized = false;
+      this.decisionDuplicateRefreshStateLoaded = false;
       this.lastDecisionDuplicateRefreshAt = null;
       this.ownsDecisionDuplicateDirtyMarker = false;
       this.decisionDuplicateDirtyKeys.clear();
+      this.lastResolvedAlertKey = null;
       this.db
         .prepare(`
         DELETE FROM meta
@@ -1194,10 +1252,16 @@ export class CrowdsecDatabase {
     }
   }
 
-  beginDeferredSearchIndexUpdates(dropSecondaryIndexes = true, clearSearchIndexes = true): void {
+  beginDeferredSearchIndexUpdates(
+    dropSecondaryIndexes = true,
+    clearSearchIndexes = true,
+    onPhase?: MaintenancePhaseListener,
+  ): void {
     if (!this.searchIndexUpdatesDeferred) this.deferredSearchIndexStale = false;
     this.searchIndexUpdatesDeferred = true;
     if (dropSecondaryIndexes) {
+      this.enterBulkMemoryProfile();
+      onPhase?.('pausing dashboard change tracking');
       const deferDashboardChanges = this.db.transaction(() => {
         this.db
           .prepare(`
@@ -1226,35 +1290,70 @@ export class CrowdsecDatabase {
       this.dashboardChangeTrackingDeferred = true;
     }
     if (this.searchIndexAvailable && clearSearchIndexes) {
+      onPhase?.('clearing search index');
       this.clearSearchIndexes();
       this.deferredSearchIndexStale = true;
     }
     if (dropSecondaryIndexes) {
+      onPhase?.('dropping secondary indexes');
       for (const indexName of SYNC_SECONDARY_INDEX_NAMES) {
         this.db.exec(`DROP INDEX IF EXISTS ${indexName}`);
       }
     }
   }
 
-  rebuildSearchIndexes(scope?: SearchIndexRebuildScope): void {
+  /** Gives sorts a larger cache for a bulk import. Returns false when the profile was already active. */
+  private enterBulkMemoryProfile(): boolean {
+    if (this.bulkMemoryProfileActive) return false;
+    for (const pragma of SQLITE_BULK_PRAGMAS) this.db.exec(`PRAGMA ${pragma}`);
+    this.db.exec(`PRAGMA wal_autocheckpoint = ${BULK_WAL_AUTOCHECKPOINT_PAGES}`);
+    this.bulkMemoryProfileActive = true;
+    return true;
+  }
+
+  private leaveBulkMemoryProfile(): void {
+    if (!this.bulkMemoryProfileActive) return;
+    this.bulkMemoryProfileActive = false;
+    try {
+      for (const pragma of SQLITE_MEMORY_PRAGMAS) this.db.exec(`PRAGMA ${pragma}`);
+      this.db.exec(`PRAGMA wal_autocheckpoint = ${DEFAULT_WAL_AUTOCHECKPOINT_PAGES}`);
+      this.db.exec('PRAGMA shrink_memory');
+    } catch {
+      // The connection may already be closed; a new one starts with the steady profile.
+    }
+  }
+
+  rebuildSearchIndexes(scope?: SearchIndexRebuildScope, onPhase?: MaintenancePhaseListener): void {
     try {
       if (scope) {
         this.rebuildScopedSearchIndexes(scope);
       } else {
-        this.db.exec(CREATE_SYNC_SECONDARY_INDEXES_SQL);
+        // Start the rebuild from an empty WAL: reading the tables through a
+        // large WAL and appending the new indexes to it made the rebuild slower.
+        if (this.bulkMemoryProfileActive) {
+          onPhase?.('checkpointing the write-ahead log');
+          this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+        }
+        // One statement per index, so a slow rebuild can name the index it is on.
+        for (const statement of CREATE_SYNC_SECONDARY_INDEX_STATEMENTS) {
+          onPhase?.(`secondary index ${statement.name}`);
+          this.db.exec(statement.sql);
+        }
         // A deferral that neither cleared the index nor skipped a write left
         // it complete. Rebuilding it anyway rewrites the whole index, which a
         // repeated bootstrap retry would do on every attempt.
         const indexStillComplete =
           this.searchIndexUpdatesDeferred && !this.deferredSearchIndexStale;
         if (this.searchIndexAvailable && !indexStillComplete) {
+          onPhase?.('clearing search index');
           this.clearSearchIndexes();
-          backfillSearchIndexes(this.db);
+          backfillSearchIndexes(this.db, onPhase);
         }
       }
     } finally {
       this.searchIndexUpdatesDeferred = false;
       this.deferredSearchIndexStale = false;
+      this.leaveBulkMemoryProfile();
       if (this.dashboardChangeTrackingDeferred) {
         const publishDashboardChanges = this.db.transaction(() => {
           this.db
@@ -1424,14 +1523,17 @@ export class CrowdsecDatabase {
     }
   }
 
+  /**
+   * Whether a queued deletion holds an instance's alert. Keys without an instance hold none: startup
+   * gives them the instance they were queued for, or one that matches no instance when it is unknown.
+   */
+  private isAlertDeletionTombstoned(instanceId: string, upstreamAlertId: string | number): boolean {
+    return this.alertDeletionTombstones.has(`${instanceId}\u0000${upstreamAlertId}`);
+  }
+
   insertAlert(params: AlertInsertParams): boolean {
     const instanceId = params.$instance_id || 'default';
-    const tombstoneId = `${instanceId}\u0000${params.$id}`;
-    if (
-      this.alertDeletionTombstones.has(tombstoneId) ||
-      (instanceId === 'default' && this.alertDeletionTombstones.has(String(params.$id)))
-    )
-      return false;
+    if (this.isAlertDeletionTombstoned(instanceId, params.$id)) return false;
     const rawData = params.$raw_data || '{}';
     const alert = params.$record || parseAlertPayload(rawData);
     const source = alert?.source || null;
@@ -1445,11 +1547,13 @@ export class CrowdsecDatabase {
       ? deriveAlertIndexValuesFromRecord(params.$record, fallback)
       : deriveAlertIndexValues(rawData, fallback);
     const { $record: _record, $raw_data: _rawData, ...dbParams } = params;
+    const upstreamId = String(params.$id);
+    const internalId = this.resolveAlertInternalId(instanceId, upstreamId);
     const result = this.insertAlertStatement.run({
       ...dbParams,
-      $id: String(params.$id),
+      $id: upstreamId,
       $instance_id: instanceId,
-      $internal_id: this.resolveAlertInternalId(instanceId, params.$id),
+      $internal_id: internalId,
       $created_at: index.historyAt,
       $start_at: normalizeOptionalTimestamp(alert?.start_at),
       $stop_at: normalizeOptionalTimestamp(alert?.stop_at),
@@ -1485,8 +1589,9 @@ export class CrowdsecDatabase {
       $simulated: index.simulated,
       $search_text: index.searchText,
     });
+    this.lastResolvedAlertKey = `${instanceId}\u0000${upstreamId}`;
+    this.lastResolvedAlertInternalId = internalId;
     if (result.changes > 0) {
-      const internalId = this.resolveAlertInternalId(instanceId, params.$id);
       this.upsertAlertSearchIndex(internalId, index.searchText);
       return true;
     }
@@ -1498,9 +1603,12 @@ export class CrowdsecDatabase {
   }
 
   getAlertsSince(since: string): RowWithRawData[] {
-    return alertRowsToLegacyPayloads(
-      this.getAlertsStatement.all({ $since: since }) as AlertDataRow[],
-    );
+    return alertRowsToLegacyPayloads(this.getAlertRowsSince(since));
+  }
+
+  /** The alerts since a time as stored rows, which keep the internal ID that tells instances apart. */
+  getAlertRowsSince(since: string): AlertDataRow[] {
+    return this.getAlertsStatement.all({ $since: since }) as AlertDataRow[];
   }
 
   getAlertsBetween(start: string, end: string): RowWithRawData[] {
@@ -1530,8 +1638,12 @@ export class CrowdsecDatabase {
   }
 
   updateAlertRawData(id: string | number, _rawData?: string, instanceId?: string): boolean {
-    const tombstoneId = instanceId ? `${instanceId}\u0000${id}` : String(id);
-    if (this.alertDeletionTombstones.has(tombstoneId)) return false;
+    if (
+      instanceId
+        ? this.isAlertDeletionTombstoned(instanceId, id)
+        : this.alertDeletionTombstones.has(String(id))
+    )
+      return false;
     const internalId = instanceId ? this.getAlertInternalId(instanceId, id) : id;
     if (internalId === null) return false;
     return (
@@ -1571,6 +1683,7 @@ export class CrowdsecDatabase {
       staleIds,
     );
     const alerts = runChunkedIdMutation(this.db, 'DELETE FROM alerts WHERE id IN', staleIds);
+    if (alerts > 0) this.lastResolvedAlertKey = null;
     this.deleteAlertSearchIndexes(staleIds);
     return { alerts, decisions };
   }
@@ -1620,17 +1733,13 @@ export class CrowdsecDatabase {
       changes += runChunkedIdMutation(this.db, 'DELETE FROM alerts WHERE id IN', ids);
       this.deleteAlertSearchIndexes(ids);
     }
+    if (changes > 0) this.lastResolvedAlertKey = null;
     return changes;
   }
 
   insertDecision(params: DecisionInsertParams): boolean {
     const instanceId = params.$instance_id || 'default';
-    const tombstoneId = `${instanceId}\u0000${params.$alert_id}`;
-    if (
-      this.alertDeletionTombstones.has(tombstoneId) ||
-      (instanceId === 'default' && this.alertDeletionTombstones.has(String(params.$alert_id)))
-    )
-      return false;
+    if (this.isAlertDeletionTombstoned(instanceId, params.$alert_id)) return false;
     const rawData = params.$raw_data || '{}';
     const decision = params.$record || parseDecisionPayload(rawData);
     const fallback = {
@@ -1643,13 +1752,17 @@ export class CrowdsecDatabase {
       ? deriveDecisionIndexValuesFromRecord(decision, fallback)
       : deriveDecisionIndexValues(rawData, fallback);
     const { $record: _record, $raw_data: _rawData, ...dbParams } = params;
+    const upstreamId = String(params.$id);
+    const upstreamAlertId = String(params.$alert_id);
+    const internalId = this.resolveDecisionInternalId(instanceId, upstreamId);
+    const internalAlertId = this.resolveAlertInternalId(instanceId, upstreamAlertId);
     const result = this.insertDecisionStatement.run({
       ...dbParams,
-      $id: String(params.$id),
-      $alert_id: String(params.$alert_id),
+      $id: upstreamId,
+      $alert_id: upstreamAlertId,
       $instance_id: instanceId,
-      $internal_id: this.resolveDecisionInternalId(instanceId, params.$id),
-      $internal_alert_id: this.resolveAlertInternalId(instanceId, params.$alert_id),
+      $internal_id: internalId,
+      $internal_alert_id: internalAlertId,
       $created_at: normalizeIsoTimestamp(params.$created_at),
       $stop_at: normalizeIsoTimestamp(params.$stop_at),
       $value: params.$value ?? readOptionalString(decision?.value),
@@ -1674,47 +1787,56 @@ export class CrowdsecDatabase {
         params.$value ?? readOptionalString(decision?.value),
         index.simulated,
       );
-      this.upsertDecisionSearchIndex(
-        this.resolveDecisionInternalId(instanceId, params.$id),
-        index.searchText,
-      );
+      this.upsertDecisionSearchIndex(internalId, index.searchText);
       return true;
     }
     return false;
   }
 
+  private getPrimaryInstanceId(): string {
+    if (this.cachedPrimaryInstanceId === undefined) {
+      this.cachedPrimaryInstanceId = this.getMeta('multi_instance_primary_id')?.value || 'default';
+    }
+    return this.cachedPrimaryInstanceId;
+  }
+
   private resolveAlertInternalId(instanceId: string, upstreamId: string | number): number {
-    const existing = this.db
-      .prepare('SELECT id FROM alerts WHERE instance_id = ? AND upstream_id = ?')
-      .get(instanceId, String(upstreamId)) as { id: number } | undefined;
-    if (existing) return Number(existing.id);
+    const rawId = String(upstreamId);
+    const cacheKey = `${instanceId}\u0000${rawId}`;
+    if (this.lastResolvedAlertKey === cacheKey) return this.lastResolvedAlertInternalId;
+    const existing = this.alertIdByUpstreamStatement.get(instanceId, rawId) as
+      | { id: number }
+      | undefined;
+    if (existing) {
+      const id = Number(existing.id);
+      this.lastResolvedAlertKey = cacheKey;
+      this.lastResolvedAlertInternalId = id;
+      return id;
+    }
     const numeric = Number(upstreamId);
-    const primaryId = this.getMeta('multi_instance_primary_id')?.value || 'default';
-    const numericOwner =
-      Number.isSafeInteger(numeric) && numeric > 0
-        ? (this.db.prepare('SELECT instance_id FROM alerts WHERE id = ?').get(numeric) as
-            | { instance_id: string }
-            | undefined)
-        : undefined;
-    if (instanceId === primaryId && Number.isSafeInteger(numeric) && numeric > 0 && !numericOwner)
-      return numeric;
-    const row = this.db.prepare('SELECT MIN(id) AS minimum FROM alerts').get() as {
-      minimum: number | null;
-    };
+    const primaryId = this.getPrimaryInstanceId();
+    if (instanceId === primaryId && Number.isSafeInteger(numeric) && numeric > 0) {
+      const numericOwner = this.alertInstanceByIdStatement.get(numeric) as
+        | { instance_id: string }
+        | undefined;
+      if (!numericOwner) return numeric;
+    }
+    const row = this.minimumAlertIdStatement.get() as { minimum: number | null };
     return row.minimum === null || row.minimum >= 0 ? -1 : row.minimum - 1;
   }
 
   private resolveDecisionInternalId(instanceId: string, upstreamId: string | number): string {
-    const existing = this.db
-      .prepare('SELECT id FROM decisions WHERE instance_id = ? AND upstream_id = ?')
-      .get(instanceId, String(upstreamId)) as { id: string } | undefined;
-    if (existing) return String(existing.id);
     const rawId = String(upstreamId);
-    const primaryId = this.getMeta('multi_instance_primary_id')?.value || 'default';
-    const owner = this.db.prepare('SELECT instance_id FROM decisions WHERE id = ?').get(rawId) as
+    const existing = this.decisionIdByUpstreamStatement.get(instanceId, rawId) as
+      | { id: string }
+      | undefined;
+    if (existing) return String(existing.id);
+    const primaryId = this.getPrimaryInstanceId();
+    if (instanceId !== primaryId) return `${instanceId}\u001f${rawId}`;
+    const owner = this.decisionInstanceByIdStatement.get(rawId) as
       | { instance_id: string }
       | undefined;
-    return instanceId === primaryId && !owner ? rawId : `${instanceId}\u001f${rawId}`;
+    return !owner ? rawId : `${instanceId}\u001f${rawId}`;
   }
 
   updateDecision(params: DecisionUpdateParams): void {
@@ -1759,8 +1881,9 @@ export class CrowdsecDatabase {
     return this.getAllDecisionsStatement.all() as DecisionDataRow[];
   }
 
-  getActiveDecisions(now: string): DecisionDataRow[] {
-    return this.getActiveDecisionsStatement.all({ $now: now }) as DecisionDataRow[];
+  /** Active decisions; `internal_alert_id` is the internal ID of their alert, unlike the upstream `alert_id`. */
+  getActiveDecisions(now: string): DecisionWithInternalAlertRow[] {
+    return this.getActiveDecisionsStatement.all({ $now: now }) as DecisionWithInternalAlertRow[];
   }
 
   deleteActiveAlertsMissing(
@@ -1780,12 +1903,16 @@ export class CrowdsecDatabase {
       staleIds,
     );
     const alerts = runChunkedIdMutation(this.db, 'DELETE FROM alerts WHERE id IN', staleIds);
+    if (alerts > 0) this.lastResolvedAlertKey = null;
     this.deleteAlertSearchIndexes(staleIds);
     return { alerts, decisions };
   }
 
-  getDecisionsSince(since: string, now: string): DecisionDataRow[] {
-    return this.getDecisionsSinceStatement.all({ $since: since, $now: now }) as DecisionDataRow[];
+  getDecisionsSince(since: string, now: string): DecisionWithInternalAlertRow[] {
+    return this.getDecisionsSinceStatement.all({
+      $since: since,
+      $now: now,
+    }) as DecisionWithInternalAlertRow[];
   }
 
   deleteOldDecisions(cutoff: string, limit?: number): number {
@@ -1853,6 +1980,7 @@ export class CrowdsecDatabase {
       normalizedIds,
     );
     const alerts = runChunkedIdMutation(this.db, 'DELETE FROM alerts WHERE id IN', normalizedIds);
+    if (alerts > 0) this.lastResolvedAlertKey = null;
     this.deleteAlertSearchIndexes(normalizedIds);
     return { alerts, decisions };
   }
@@ -2045,22 +2173,28 @@ export class CrowdsecDatabase {
     ).map((row) => String(row.id));
   }
 
-  getDecisionDataByAlertIds(alertIds: Array<string | number>): Map<string, DecisionDataRow[]> {
+  /**
+   * The decisions of alerts, keyed by the alerts' internal IDs. Upstream alert IDs repeat across
+   * instances, so only internal IDs tell which instance's alert a decision belongs to.
+   */
+  getDecisionDataByAlertInternalIds(
+    alertInternalIds: Array<string | number>,
+  ): Map<string, DecisionDataRow[]> {
     const result = new Map<string, DecisionDataRow[]>();
-    const uniqueIds = Array.from(new Set(alertIds.map(String)));
+    const uniqueIds = Array.from(new Set(alertInternalIds.map(String)));
     for (let offset = 0; offset < uniqueIds.length; offset += 900) {
       const chunk = uniqueIds.slice(offset, offset + 900);
       const placeholders = chunk.map(() => '?').join(',');
       const rows = this.db
         .prepare(`
-        SELECT ${DECISION_RECORD_COLUMNS}
+        SELECT ${DECISION_RECORD_COLUMNS}, alert_id AS internal_alert_id
         FROM decisions
         WHERE alert_id IN (${placeholders})
         ORDER BY created_at DESC, id DESC
       `)
-        .all(...chunk) as DecisionDataRow[];
+        .all(...chunk) as DecisionWithInternalAlertRow[];
       for (const row of rows) {
-        const key = String(row.alert_id);
+        const key = String(row.internal_alert_id);
         const items = result.get(key);
         if (items) items.push(row);
         else result.set(key, [row]);
@@ -2202,6 +2336,7 @@ export class CrowdsecDatabase {
 
   deleteAlert(id: string | number): void {
     this.deleteAlertStatement.run({ $id: id });
+    this.lastResolvedAlertKey = null;
     this.deleteAlertSearchIndex(id);
   }
 
@@ -2223,6 +2358,40 @@ export class CrowdsecDatabase {
       .prepare('INSERT OR IGNORE INTO alert_deletion_tombstones (alert_id) VALUES (?)')
       .run(String(alertId));
     this.alertDeletionTombstones.add(String(alertId));
+  }
+
+  /**
+   * Gives queue keys without an instance, written by versions before deletions were keyed by
+   * instance, the instance they were queued for: `ownerId`, the primary instance then. With no
+   * `ownerId` the instance is unknown: such deletions are stopped without being sent to any LAPI,
+   * and their tombstones hide no instance's alerts. Where both forms exist for one alert, the
+   * qualified row is kept.
+   */
+  assignLegacyAlertDeletions(
+    ownerId: string | null,
+    now: string,
+  ): { assigned: number; abandoned: number } {
+    const result = assignLegacyAlertDeletionKeys(this.db, ownerId, now);
+    const legacyTombstones = (
+      this.db.prepare('SELECT alert_id FROM alert_deletion_tombstones').all() as Array<{
+        alert_id: string;
+      }>
+    ).filter((row) => isLegacyAlertDeletionKey(row.alert_id));
+    if (legacyTombstones.length > 0) {
+      this.db.transaction(() => {
+        const qualify = this.db.prepare(
+          'INSERT OR IGNORE INTO alert_deletion_tombstones (alert_id) VALUES (?)',
+        );
+        const remove = this.db.prepare('DELETE FROM alert_deletion_tombstones WHERE alert_id = ?');
+        for (const { alert_id: legacyId } of legacyTombstones) {
+          qualify.run(`${ownerId ?? ''}\u0000${legacyId}`);
+          remove.run(legacyId);
+        }
+      })();
+    }
+    if (result.assigned + result.abandoned > 0 || legacyTombstones.length > 0)
+      this.refreshAlertDeletionTombstones();
+    return result;
   }
 
   // The deletion queue lives in state.db; the sync worker only sees cache.db, so the
@@ -2365,6 +2534,7 @@ export class CrowdsecDatabase {
     this.lastDecisionDuplicateRefreshAt = refreshAt;
     this.decisionDuplicateFlagsInitialized = refreshAt !== null && !dirty;
     this.decisionDuplicateFlagsDirty = dirty || refreshAt === null;
+    this.decisionDuplicateRefreshStateLoaded = true;
     this.ownsDecisionDuplicateDirtyMarker = false;
   }
 
@@ -2372,8 +2542,28 @@ export class CrowdsecDatabase {
     value: string | null | undefined,
     simulated: number | boolean | null | undefined,
   ): void {
-    if (!this.decisionDuplicateFlagsInitialized && this.decisionDuplicateDirtyKeys.size === 0) {
+    if (
+      !this.decisionDuplicateRefreshStateLoaded &&
+      !this.decisionDuplicateFlagsInitialized &&
+      this.decisionDuplicateDirtyKeys.size === 0
+    ) {
       this.loadDecisionDuplicateRefreshState();
+    }
+    if (!this.decisionDuplicateFlagsInitialized) {
+      // A full duplicate pass is already required; skip tracking individual keys
+      // so bulk imports do not retain hundreds of thousands of map entries.
+      if (!this.decisionDuplicateFlagsDirty) {
+        this.db
+          .prepare(`
+          INSERT INTO meta(key, value)
+          VALUES ('decision_duplicate_flags_dirty', 'true')
+          ON CONFLICT(key) DO UPDATE SET value = 'true'
+        `)
+          .run();
+        this.ownsDecisionDuplicateDirtyMarker = true;
+      }
+      this.decisionDuplicateFlagsDirty = true;
+      return;
     }
     const key: DecisionDuplicateKeyRow = {
       value: value ?? null,
@@ -2421,15 +2611,40 @@ export class CrowdsecDatabase {
     }
   }
 
-  refreshDecisionDuplicateFlags(now: string, force = false): number {
+  refreshDecisionDuplicateFlags(
+    now: string,
+    force = false,
+    onPhase?: MaintenancePhaseListener,
+    options: { initialSync?: boolean } = {},
+  ): number {
+    // The pass after a cache load can rank every decision. Inside a bulk import
+    // window the larger cache is already active and its owner restores it.
+    const ownsBulkProfile = options.initialSync === true && this.enterBulkMemoryProfile();
+    try {
+      return this.refreshDecisionDuplicateFlagsNow(now, force, onPhase);
+    } finally {
+      if (ownsBulkProfile) this.leaveBulkMemoryProfile();
+    }
+  }
+
+  private refreshDecisionDuplicateFlagsNow(
+    now: string,
+    force: boolean,
+    onPhase?: MaintenancePhaseListener,
+  ): number {
     // Fresh bulk imports drop every secondary index. Build only the narrow
     // ranking index immediately before this pass instead of maintaining it
     // across every imported row.
+    onPhase?.('duplicate index idx_decisions_duplicate_primary');
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_decisions_duplicate_primary
       ON decisions(value, simulated, stop_at DESC, id)
     `);
-    if (!this.decisionDuplicateFlagsInitialized && this.decisionDuplicateDirtyKeys.size === 0) {
+    if (
+      !this.decisionDuplicateRefreshStateLoaded &&
+      !this.decisionDuplicateFlagsInitialized &&
+      this.decisionDuplicateDirtyKeys.size === 0
+    ) {
       this.loadDecisionDuplicateRefreshState();
     }
     const mustRefreshAll =
@@ -2439,45 +2654,55 @@ export class CrowdsecDatabase {
         !this.ownsDecisionDuplicateDirtyMarker &&
         this.decisionDuplicateDirtyKeys.size === 0);
     if (mustRefreshAll) {
-      const result = this.db
-        .prepare(`
-      WITH ranked AS (
-        SELECT
-          id,
-          ROW_NUMBER() OVER (
-            PARTITION BY instance_id, value, simulated
-            ORDER BY
-              stop_at DESC,
-              CASE WHEN id GLOB '[0-9]*' THEN CAST(id AS INTEGER) ELSE -1 END DESC,
-              id DESC
-          ) AS duplicate_rank
-        FROM decisions
-        WHERE stop_at > ?
-      ), desired AS (
-        SELECT
-          decisions.id,
-          CASE WHEN ranked.duplicate_rank > 1 THEN 1 ELSE 0 END AS is_duplicate
-        FROM decisions
-        LEFT JOIN ranked ON ranked.id = decisions.id
-      )
-      UPDATE decisions
-      SET is_duplicate = desired.is_duplicate
-      FROM desired
-      WHERE decisions.id = desired.id
-        AND decisions.is_duplicate <> desired.is_duplicate
-      `)
-        .run(now);
+      onPhase?.('flagging duplicates across all decisions');
+      const refreshAll = this.db.transaction((timestamp: string) => {
+        const expired = this.db
+          .prepare(`
+          UPDATE decisions
+          SET is_duplicate = 0
+          WHERE is_duplicate <> 0
+            AND stop_at <= ?
+        `)
+          .run(timestamp).changes;
+        const active = this.db
+          .prepare(`
+          WITH ranked AS (
+            SELECT
+              id,
+              ROW_NUMBER() OVER (
+                PARTITION BY instance_id, value, simulated
+                ORDER BY
+                  stop_at DESC,
+                  CASE WHEN id GLOB '[0-9]*' THEN CAST(id AS INTEGER) ELSE -1 END DESC,
+                  id DESC
+              ) AS duplicate_rank
+            FROM decisions
+            WHERE stop_at > ?
+          )
+          UPDATE decisions
+          SET is_duplicate = CASE WHEN ranked.duplicate_rank > 1 THEN 1 ELSE 0 END
+          FROM ranked
+          WHERE decisions.id = ranked.id
+            AND decisions.is_duplicate <> (CASE WHEN ranked.duplicate_rank > 1 THEN 1 ELSE 0 END)
+        `)
+          .run(timestamp).changes;
+        return expired + active;
+      });
+      const changes = refreshAll(now);
       this.decisionDuplicateDirtyKeys.clear();
       this.decisionDuplicateFlagsDirty = false;
       this.decisionDuplicateFlagsInitialized = true;
+      this.decisionDuplicateRefreshStateLoaded = true;
       this.lastDecisionDuplicateRefreshAt = now;
       this.ownsDecisionDuplicateDirtyMarker = false;
+      onPhase?.('saving duplicate refresh state');
       this.persistDecisionDuplicateRefreshState(now);
-      return result.changes;
+      return changes;
     }
 
     const uniqueKeys = new Map<string, DecisionDuplicateKeyRow>(this.decisionDuplicateDirtyKeys);
     if (this.lastDecisionDuplicateRefreshAt) {
+      onPhase?.('collecting expired duplicate keys');
       // Expirations since the last refresh can number in the hundreds of
       // thousands (e.g. imported blocklists), so they are added one by one:
       // spreading them into a call would exceed the engine's argument limit.
@@ -2497,12 +2722,15 @@ export class CrowdsecDatabase {
     }
     if (uniqueKeys.size === 0 && !this.decisionDuplicateFlagsDirty) {
       this.lastDecisionDuplicateRefreshAt = now;
+      onPhase?.('saving duplicate refresh state');
       this.persistDecisionDuplicateRefreshState(now);
       return 0;
     }
     if (uniqueKeys.size === 0 && this.decisionDuplicateFlagsDirty) {
-      return this.refreshDecisionDuplicateFlags(now, true);
+      return this.refreshDecisionDuplicateFlagsNow(now, true, onPhase);
     }
+
+    onPhase?.(`flagging duplicates for ${uniqueKeys.size} changed values`);
 
     this.db.exec(`
       CREATE TEMP TABLE IF NOT EXISTS decision_duplicate_refresh_keys (
@@ -2584,6 +2812,7 @@ export class CrowdsecDatabase {
     this.decisionDuplicateFlagsInitialized = true;
     this.lastDecisionDuplicateRefreshAt = now;
     this.ownsDecisionDuplicateDirtyMarker = false;
+    onPhase?.('saving duplicate refresh state');
     this.persistDecisionDuplicateRefreshState(now);
     return changes;
   }
@@ -2623,6 +2852,9 @@ export class CrowdsecDatabase {
   setMeta(key: string, value: string): void {
     const statement = isStateSettingKey(key) ? this.setSettingStatement : this.setMetaStatement;
     statement.run(key, value);
+    if (key === 'multi_instance_primary_id') {
+      this.cachedPrimaryInstanceId = value || 'default';
+    }
   }
 
   isAuthMigrationDefaultDisabled(): boolean {
@@ -2641,10 +2873,12 @@ export class CrowdsecDatabase {
   createAuthUser(params: {
     username: string;
     passwordHash: string | null;
-    role: 'admin' | 'read-only';
+    role: 'admin' | 'operator' | 'read-only';
     authProvider: 'password' | 'oidc';
     passwordChangeRequired?: boolean;
     oidcAutoLinkBlocked?: boolean;
+    /** Instance IDs the account may see; omitted or null gives it every instance. */
+    instanceScope?: string[] | null;
   }): number {
     const now = new Date().toISOString();
     const result = this.createAuthUserStatement.run({
@@ -2654,6 +2888,7 @@ export class CrowdsecDatabase {
       $auth_provider: params.authProvider,
       $password_change_required: params.passwordChangeRequired ? 1 : 0,
       $oidc_auto_link_blocked: params.oidcAutoLinkBlocked ? 1 : 0,
+      $instance_scope_json: params.instanceScope ? JSON.stringify(params.instanceScope) : null,
       $created_at: now,
       $updated_at: now,
     }) as { lastInsertRowid?: number | bigint };
@@ -2711,11 +2946,24 @@ export class CrowdsecDatabase {
     ).count;
   }
 
-  updateAuthUserRole(id: number, role: 'admin' | 'read-only'): boolean {
+  updateAuthUserRole(id: number, role: 'admin' | 'operator' | 'read-only'): boolean {
     return (
       this.db
         .prepare('UPDATE auth_users SET role = ?, updated_at = ? WHERE id = ?')
         .run(role, new Date().toISOString(), id).changes > 0
+    );
+  }
+
+  /** Limits a non-admin account to the given instance IDs; null gives it every instance. */
+  updateAuthUserInstanceScope(id: number, instanceIds: string[] | null): boolean {
+    return (
+      this.db
+        .prepare('UPDATE auth_users SET instance_scope_json = ?, updated_at = ? WHERE id = ?')
+        .run(
+          instanceIds === null ? null : JSON.stringify(instanceIds),
+          new Date().toISOString(),
+          id,
+        ).changes > 0
     );
   }
 
@@ -2819,6 +3067,11 @@ export class CrowdsecDatabase {
     );
   }
 
+  /**
+   * Records an allowed SSO sign-in. The account's sessions on other devices stay signed in and
+   * follow the new role, which is read on every request. Only claiming an account that had no
+   * identity yet ends its earlier sessions.
+   */
   upsertOidcUser(params: OidcUserUpsertParams): AuthUserRow {
     const now = new Date().toISOString();
     let user = this.getAuthUserByOidcIdentity(params.issuer, params.subject);
@@ -2830,7 +3083,6 @@ export class CrowdsecDatabase {
         UPDATE auth_users
         SET oidc_username = $username,
             oidc_role = $role,
-            oidc_session_version = CASE WHEN oidc_role IS NOT $role THEN oidc_session_version + 1 ELSE oidc_session_version END,
             updated_at = $updated_at
         WHERE id = $id
       `)
@@ -3217,6 +3469,62 @@ export class CrowdsecDatabase {
     );
   }
 
+  /**
+   * Notifications a user limited to some instances may see: those about one of them, or about
+   * several that all belong to them. Notifications without an instance, such as update notices,
+   * are left out.
+   */
+  private notificationScopeCondition(instanceIds: string[]): { sql: string; params: string[] } {
+    if (instanceIds.length === 0) return { sql: '0 = 1', params: [] };
+    const placeholders = instanceIds.map(() => '?').join(',');
+    return {
+      sql: `(json_extract(metadata_json, '$.instance_id') IN (${placeholders})
+        OR (json_type(metadata_json, '$.instance_ids') = 'array'
+          AND json_array_length(metadata_json, '$.instance_ids') > 0
+          AND NOT EXISTS (
+            SELECT 1 FROM json_each(metadata_json, '$.instance_ids') AS scoped
+            WHERE scoped.value NOT IN (${placeholders})
+          )))`,
+      params: [...instanceIds, ...instanceIds],
+    };
+  }
+
+  listScopedNotificationsPage(page: number, pageSize: number, instanceIds: string[]): JsonRow[] {
+    const safePage = Math.max(1, page);
+    const safePageSize = Math.max(1, pageSize);
+    const scope = this.notificationScopeCondition(instanceIds);
+    return this.stateQuery(`
+      SELECT id, created_at, updated_at, rule_id, rule_name, rule_type, severity, title, message, read_at, metadata_json, deliveries_json, dedupe_key
+      FROM notifications
+      WHERE ${scope.sql}
+      ORDER BY created_at DESC
+      LIMIT ? OFFSET ?
+    `).all(...scope.params, safePageSize, (safePage - 1) * safePageSize) as JsonRow[];
+  }
+
+  countScopedNotifications(instanceIds: string[], unreadOnly = false): number {
+    const scope = this.notificationScopeCondition(instanceIds);
+    return (
+      this.stateQuery(`
+      SELECT COUNT(*) AS count FROM notifications WHERE ${scope.sql}${unreadOnly ? ' AND read_at IS NULL' : ''}
+    `).get(...scope.params) as CountRow
+    ).count;
+  }
+
+  /** IDs of the notifications a limited user may see, newest first; with `ids`, only those among them. */
+  listScopedNotificationIds(instanceIds: string[], ids?: string[]): string[] {
+    const scope = this.notificationScopeCondition(instanceIds);
+    if (ids?.length === 0) return [];
+    const visible = (
+      this.stateQuery(`
+      SELECT id FROM notifications WHERE ${scope.sql} ORDER BY created_at DESC
+    `).all(...scope.params) as Array<{ id: string }>
+    ).map((row) => String(row.id));
+    if (!ids) return visible;
+    const requested = new Set(ids);
+    return visible.filter((id) => requested.has(id));
+  }
+
   insertNotification(params: {
     $id: string;
     $created_at: string;
@@ -3262,6 +3570,12 @@ export class CrowdsecDatabase {
       $resolved_at:
         params.$resolved_at === null ? null : normalizeIsoTimestamp(params.$resolved_at),
     });
+  }
+
+  /** See `renameActiveIncidents`. */
+  renameActiveNotificationIncidents(fromKey: string, toKey: string): number {
+    if (!this.statePath) throw new Error('The state database is not attached to this connection');
+    return renameActiveIncidents(this.db, fromKey, toKey);
   }
 
   resolveNotificationIncident(ruleId: string, incidentKey: string, resolvedAt: string): boolean {
@@ -3628,10 +3942,8 @@ function configureDatabase(
   }
   database.exec('PRAGMA foreign_keys = ON');
   database.exec('PRAGMA synchronous = NORMAL');
-  database.exec('PRAGMA cache_size = -32000');
-  database.exec('PRAGMA temp_store = MEMORY');
+  for (const pragma of SQLITE_MEMORY_PRAGMAS) database.exec(`PRAGMA ${pragma}`);
   database.exec('PRAGMA busy_timeout = 5000');
-  database.exec('PRAGMA mmap_size = 268435456');
   registerDatabaseFunctions(database);
   return database;
 }
@@ -3866,6 +4178,7 @@ function createStateSchema(db: Database, schema: string, fresh: boolean): void {
       oidc_auto_link_blocked INTEGER NOT NULL DEFAULT 0,
       last_login_at TEXT,
       last_login_method TEXT,
+      instance_scope_json TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -4006,6 +4319,19 @@ function createStateSchema(db: Database, schema: string, fresh: boolean): void {
     );
     CREATE INDEX IF NOT EXISTS ${schema}.idx_pending_alert_deletions_due
       ON pending_alert_deletions(completed_at, delete_after, requested_at);
+
+    CREATE TABLE IF NOT EXISTS ${schema}.external_links (
+      id TEXT PRIMARY KEY,
+      sort_order INTEGER NOT NULL,
+      name TEXT NOT NULL,
+      url TEXT NOT NULL,
+      description TEXT,
+      applies_to TEXT NOT NULL DEFAULT 'all',
+      time_padding_minutes INTEGER NOT NULL,
+      instance_ids_json TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
   `);
   // Columns added after auth_users was introduced.
   const authUserColumns = (
@@ -4028,6 +4354,7 @@ function createStateSchema(db: Database, schema: string, fresh: boolean): void {
     'oidc_role',
     'last_login_at',
     'last_login_method',
+    'instance_scope_json',
   ]) {
     if (!authUserColumns.includes(column)) {
       db.exec(`ALTER TABLE ${schema}.auth_users ADD COLUMN ${column} TEXT`);
@@ -4052,6 +4379,76 @@ function createStateSchema(db: Database, schema: string, fresh: boolean): void {
 // behind because the next sync rebuilds them.
 // state.db is written under a temporary name and renamed when complete, so an interrupted
 // migration starts over on the next startup.
+function isLegacyAlertDeletionKey(alertId: string): boolean {
+  return !alertId.includes('\u0000');
+}
+
+const UNKNOWN_DELETION_INSTANCE_ERROR =
+  'Queued by an earlier version for an instance that can no longer be determined; not deleted';
+
+/**
+ * Re-keys the deletion queue rows that name no instance to `ownerId`'s, or with no owner to an empty
+ * instance that matches none, stopping those still pending. See `assignLegacyAlertDeletions`.
+ */
+function assignLegacyAlertDeletionKeys(
+  db: Database,
+  ownerId: string | null,
+  now: string,
+): { assigned: number; abandoned: number } {
+  const legacyRows = (
+    db.prepare('SELECT alert_id, completed_at FROM pending_alert_deletions').all() as Array<{
+      alert_id: string;
+      completed_at: string | null;
+    }>
+  ).filter((row) => isLegacyAlertDeletionKey(row.alert_id));
+  if (legacyRows.length === 0) return { assigned: 0, abandoned: 0 };
+  let abandoned = 0;
+  db.transaction(() => {
+    const qualify = db.prepare(
+      'UPDATE OR IGNORE pending_alert_deletions SET alert_id = ? WHERE alert_id = ?',
+    );
+    const remove = db.prepare('DELETE FROM pending_alert_deletions WHERE alert_id = ?');
+    const stop = db.prepare(`
+      UPDATE pending_alert_deletions
+      SET completed_at = ?, last_attempt_at = ?, last_error = ?
+      WHERE alert_id = ? AND completed_at IS NULL
+    `);
+    for (const { alert_id: legacyId, completed_at: completedAt } of legacyRows) {
+      const key = `${ownerId ?? ''}\u0000${legacyId}`;
+      qualify.run(key, legacyId);
+      remove.run(legacyId);
+      if (ownerId === null && completedAt === null) {
+        abandoned += stop.run(now, now, UNKNOWN_DELETION_INSTANCE_ERROR, key).changes;
+      }
+    }
+  })();
+  return { assigned: ownerId === null ? 0 : legacyRows.length, abandoned };
+}
+
+/**
+ * Renames the unresolved notification incidents kept under `fromKey`, in every rule. A resolved
+ * incident under `toKey` is history and gives way; where a rule already has an unresolved one under
+ * `toKey`, that one is kept and the old one is left to be resolved.
+ */
+function renameActiveIncidents(db: Database, fromKey: string, toKey: string): number {
+  let renamed = 0;
+  db.transaction(() => {
+    db.prepare(`
+      DELETE FROM notification_incidents
+      WHERE incident_key = ? AND resolved_at IS NOT NULL
+        AND rule_id IN (SELECT rule_id FROM notification_incidents WHERE incident_key = ? AND resolved_at IS NULL)
+    `).run(toKey, fromKey);
+    renamed = db
+      .prepare(`
+      UPDATE OR IGNORE notification_incidents
+      SET incident_key = ?
+      WHERE incident_key = ? AND resolved_at IS NULL
+    `)
+      .run(toKey, fromKey).changes;
+  })();
+  return renamed;
+}
+
 function migrateLegacyDatabase(legacyPath: string, statePath: string): void {
   const tempPath = `${statePath}.tmp`;
   removeDatabaseFiles(tempPath);
@@ -4110,6 +4507,7 @@ const LEGACY_TIMESTAMP_COLUMNS = new Set([
 const LEGACY_TIMESTAMP_JSON_COLUMNS = new Set(['metadata_json', 'deliveries_json']);
 
 function importLegacyState(legacy: Database, target: Database): void {
+  let legacyPrimaryId: string | null = null;
   for (const table of LEGACY_STATE_TABLES) {
     const legacyColumns = tableColumns(legacy, table);
     if (legacyColumns.length === 0) continue;
@@ -4138,6 +4536,7 @@ function importLegacyState(legacy: Database, target: Database): void {
     for (const row of rows) {
       if (isStateSettingKey(row.key)) insertSetting.run(row.key, row.value);
     }
+    legacyPrimaryId = rows.find((row) => row.key === 'multi_instance_primary_id')?.value || null;
   }
 
   target.exec(`
@@ -4151,6 +4550,17 @@ function importLegacyState(legacy: Database, target: Database): void {
     );
   `);
   seedNotificationIncidentsFromHistoryIfEmpty(target);
+
+  // The primary instance stays behind in crowdsec.db, whose cache part is not kept, so what was kept
+  // without an instance, which is the primary's, is given it here: queued deletions and an ongoing outage.
+  if (legacyPrimaryId) {
+    assignLegacyAlertDeletionKeys(target, legacyPrimaryId, new Date().toISOString());
+    renameActiveIncidents(
+      target,
+      LEGACY_LAPI_OUTAGE_INCIDENT_KEY,
+      lapiOutageIncidentKey(legacyPrimaryId),
+    );
+  }
 }
 
 function tableColumns(db: Database, table: string): string[] {
@@ -4299,10 +4709,11 @@ function initSearchIndexes(db: Database): boolean {
   }
 }
 
-function backfillSearchIndexes(db: Database): void {
+function backfillSearchIndexes(db: Database, onPhase?: MaintenancePhaseListener): void {
   const alertCount =
     (db.query('SELECT COUNT(*) AS count FROM alerts_fts').get() as CountRow | null)?.count || 0;
   if (alertCount === 0) {
+    onPhase?.('search index for alerts');
     db.exec(`
       INSERT INTO alerts_fts(rowid, alert_id, search_text)
       SELECT CAST(id AS INTEGER), CAST(id AS TEXT), search_text
@@ -4316,6 +4727,7 @@ function backfillSearchIndexes(db: Database): void {
   const decisionCount =
     (db.query('SELECT COUNT(*) AS count FROM decisions_fts').get() as CountRow | null)?.count || 0;
   if (decisionCount === 0) {
+    onPhase?.('search index for decisions');
     db.exec(`
       INSERT INTO decisions_fts(decision_id, search_text)
       SELECT CAST(id AS TEXT), search_text
@@ -4324,16 +4736,17 @@ function backfillSearchIndexes(db: Database): void {
         AND search_text <> ''
     `);
   }
-  synchronizeDecisionSearchRows(db);
+  synchronizeDecisionSearchRows(db, onPhase);
 }
 
-function synchronizeDecisionSearchRows(db: Database): void {
+function synchronizeDecisionSearchRows(db: Database, onPhase?: MaintenancePhaseListener): void {
   const searchCount =
     (db.query('SELECT COUNT(*) AS count FROM decisions_fts').get() as CountRow | null)?.count || 0;
   const mappingCount =
     (db.query('SELECT COUNT(*) AS count FROM decision_fts_rows').get() as CountRow | null)?.count ||
     0;
   if (searchCount === mappingCount) return;
+  onPhase?.('search index row mapping for decisions');
 
   const synchronize = db.transaction(() => {
     db.exec('DELETE FROM decision_fts_rows');

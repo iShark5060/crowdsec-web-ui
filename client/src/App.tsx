@@ -1,6 +1,7 @@
-import { lazy, Suspense, useEffect, type ReactNode } from 'react';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { lazy, Suspense, useContext, useEffect, type ReactNode } from 'react';
+import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 
+import { readAuthReturnTo } from '../../shared/authReturnTo';
 import { Layout } from './components/Layout';
 import { SyncOverlay } from './components/SyncOverlay';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
@@ -12,6 +13,7 @@ import { useSyncStatus } from './contexts/useSyncStatus';
 import { getBasePath } from './lib/basePath';
 import { normalizeFontPreference, useFont } from './lib/font';
 import { normalizeLanguagePreference, useI18n } from './lib/i18n';
+import { isSignedOutPath, normalizeThemeMode, ThemeContext, useTheme } from './lib/theme';
 
 const Statistics = lazy(async () => ({ default: (await import('./pages/Statistics')).Statistics }));
 const Dashboard = lazy(async () => ({ default: (await import('./pages/Dashboard')).Dashboard }));
@@ -28,6 +30,27 @@ const Setup = lazy(async () => ({ default: (await import('./pages/Setup')).Setup
 const PasswordChange = lazy(async () => ({
   default: (await import('./pages/PasswordChange')).PasswordChange,
 }));
+const NoInstanceAccess = lazy(async () => ({
+  default: (await import('./pages/NoInstanceAccess')).NoInstanceAccess,
+}));
+
+function LoginRedirect({ authenticated = false }: { authenticated?: boolean }) {
+  const location = useLocation();
+  const requested = `${location.pathname}${location.search}${location.hash}`;
+  const returnTo = authenticated
+    ? readAuthReturnTo(new URLSearchParams(location.search).get('returnTo'))
+    : readAuthReturnTo(requested);
+  return (
+    <Navigate
+      to={
+        authenticated
+          ? returnTo || '/'
+          : `/login${returnTo ? `?${new URLSearchParams({ returnTo })}` : ''}`
+      }
+      replace
+    />
+  );
+}
 
 function RouteFallback() {
   const { t } = useI18n();
@@ -35,7 +58,7 @@ function RouteFallback() {
   return <div className="p-8 text-center text-gray-500">{t('app.loading')}</div>;
 }
 
-// Applies the language and font the signed-in user saved, so they follow the user across browsers.
+// Keep the browser choice for any display preference the user has not saved yet.
 function useUserPreferenceSync() {
   const { authenticated, preferences, user } = useAuth();
   const { setLanguagePreference } = useI18n();
@@ -43,6 +66,12 @@ function useUserPreferenceSync() {
   const userId = user?.userId;
   const language = preferences?.language;
   const font = preferences?.font;
+  const theme = preferences?.theme;
+  const [, setTheme] = useContext(ThemeContext);
+
+  useEffect(() => {
+    if (authenticated && userId !== undefined && theme) setTheme(normalizeThemeMode(theme));
+  }, [authenticated, setTheme, theme, userId]);
 
   useEffect(() => {
     if (!authenticated || userId === undefined) return;
@@ -52,9 +81,11 @@ function useUserPreferenceSync() {
 }
 
 function ProtectedProviders({ children }: { children: ReactNode }) {
+  const { user } = useAuth();
   return (
     <ToastProvider>
-      <RefreshProvider>
+      {/* Data, controls and live updates depend on the account and its role, so a change loads the page again. */}
+      <RefreshProvider key={user ? `${user.userId}:${user.role}` : 'anonymous'}>
         <NotificationUnreadProvider>{children}</NotificationUnreadProvider>
       </RefreshProvider>
     </ToastProvider>
@@ -140,7 +171,7 @@ function ProtectedAppShell() {
           />
         </Route>
         <Route path="/setup" element={<Navigate to="/" replace />} />
-        <Route path="/login" element={<Navigate to="/" replace />} />
+        <Route path="/login" element={<LoginRedirect authenticated />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     </>
@@ -148,7 +179,14 @@ function ProtectedAppShell() {
 }
 
 function AuthenticatedRoutes() {
-  const { authEnabled, authenticated, loading, passwordChangeRequired, setupRequired } = useAuth();
+  const {
+    authEnabled,
+    authenticated,
+    loading,
+    noInstanceAccess,
+    passwordChangeRequired,
+    setupRequired,
+  } = useAuth();
   useUserPreferenceSync();
 
   if (loading) {
@@ -171,7 +209,7 @@ function AuthenticatedRoutes() {
       <Suspense fallback={<RouteFallback />}>
         <Routes>
           <Route path="/login" element={<Login />} />
-          <Route path="*" element={<Navigate to="/login" replace />} />
+          <Route path="*" element={<LoginRedirect />} />
         </Routes>
       </Suspense>
     );
@@ -185,6 +223,14 @@ function AuthenticatedRoutes() {
     );
   }
 
+  if (authEnabled && noInstanceAccess) {
+    return (
+      <Suspense fallback={<RouteFallback />}>
+        <NoInstanceAccess />
+      </Suspense>
+    );
+  }
+
   return (
     <ProtectedProviders>
       <ProtectedAppShell />
@@ -192,13 +238,21 @@ function AuthenticatedRoutes() {
   );
 }
 
+function ThemeProvider({ children }: { children: ReactNode }) {
+  const { authEnabled, authenticated, loading } = useAuth();
+  const theme = useTheme(loading ? isSignedOutPath() : authEnabled && !authenticated);
+  return <ThemeContext.Provider value={theme}>{children}</ThemeContext.Provider>;
+}
+
 function App() {
   return (
     <BrandingProvider>
       <AuthProvider>
-        <BrowserRouter basename={getBasePath() || '/'}>
-          <AuthenticatedRoutes />
-        </BrowserRouter>
+        <ThemeProvider>
+          <BrowserRouter basename={getBasePath() || '/'}>
+            <AuthenticatedRoutes />
+          </BrowserRouter>
+        </ThemeProvider>
       </AuthProvider>
     </BrandingProvider>
   );

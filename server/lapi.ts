@@ -171,6 +171,32 @@ function detectMachineInfo(): MachineInfo {
   };
 }
 
+/**
+ * Error text for the server log. undici reports every connection failure as
+ * "fetch failed" and keeps the reason, such as a refused connection or an
+ * untrusted certificate, in `cause`. The reason can name internal hosts and
+ * ports, so it is not part of the LAPI status that the API returns.
+ */
+export function describeConnectionError(error: unknown): string {
+  if (!(error instanceof Error))
+    return String((error as { message?: unknown } | null)?.message ?? error ?? '');
+  const { cause } = error;
+  if (!(cause instanceof Error)) return error.message;
+  // A host with several addresses fails with an AggregateError without a message of its own.
+  const reason =
+    cause.message ||
+    (cause instanceof AggregateError
+      ? cause.errors
+          .map((entry) => entry?.message)
+          .filter(Boolean)
+          .join('; ')
+      : '');
+  const { code } = cause as NodeJS.ErrnoException;
+  const detail =
+    code && !reason.includes(code) ? [code, reason].filter(Boolean).join(': ') : reason;
+  return detail ? `${error.message} (${detail})` : error.message;
+}
+
 export class LapiClient {
   private readonly crowdsecUrl: string;
   private readonly auth: CrowdsecAuthConfig;
@@ -185,6 +211,7 @@ export class LapiClient {
   public readonly lookbackPeriod: string;
   private requestToken: string | null = null;
   private loginPromise: Promise<boolean> | null = null;
+  private decisionDeletions = 0;
   private readonly lapiStatus: LapiStatus = {
     isConnected: false,
     lastCheck: null,
@@ -370,7 +397,7 @@ export class LapiClient {
         return false;
       } catch (error: any) {
         this.requestToken = null;
-        console.error(`Authentication failed${contextLabel}: ${error.message}`);
+        console.error(`Authentication failed${contextLabel}: ${describeConnectionError(error)}`);
         this.updateStatus(false, error);
         return false;
       } finally {
@@ -497,7 +524,7 @@ export class LapiClient {
         for (const [id, alert] of scopeAlerts) merged.set(id, alert);
       } catch (error: any) {
         lastError = error instanceof Error ? error : new Error(String(error));
-        console.error(`Failed to fetch ${scopeLabel} alerts: ${error.message}`);
+        console.error(`Failed to fetch ${scopeLabel} alerts: ${describeConnectionError(error)}`);
       }
     }
 
@@ -597,8 +624,29 @@ export class LapiClient {
     };
   }
 
+  /**
+   * Changes whenever a decision deletion is sent and again once it is answered.
+   * An alert list requested at one value and used at another may have been read
+   * before the deletion, and would then still show the decision as active.
+   */
+  get decisionDeletionRevision(): number {
+    return this.decisionDeletions;
+  }
+
+  private async trackDecisionDeletion<T>(request: () => Promise<T>): Promise<T> {
+    this.decisionDeletions += 1;
+    try {
+      return await request();
+    } finally {
+      // Also after a failure: LAPI may have deleted it although the answer was lost.
+      this.decisionDeletions += 1;
+    }
+  }
+
   async deleteDecision(decisionId: string | number): Promise<unknown> {
-    const response = await this.fetchLapi(`/v1/decisions/${decisionId}`, { method: 'DELETE' });
+    const response = await this.trackDecisionDeletion(() =>
+      this.fetchLapi(`/v1/decisions/${decisionId}`, { method: 'DELETE' }),
+    );
     return response.data;
   }
 
@@ -609,9 +657,9 @@ export class LapiClient {
    */
   async deleteDecisionsByValue(value: string): Promise<number> {
     const params = new URLSearchParams({ value });
-    const response = await this.fetchLapi<unknown>(`/v1/decisions?${params.toString()}`, {
-      method: 'DELETE',
-    });
+    const response = await this.trackDecisionDeletion(() =>
+      this.fetchLapi<unknown>(`/v1/decisions?${params.toString()}`, { method: 'DELETE' }),
+    );
     // Only LAPI's count confirms the expiry; without it, such as from a proxy's
     // sign-in page, the decisions may still be active and must stay cached.
     const nbDeleted =

@@ -11,8 +11,6 @@ import { I18nContext } from '../../lib/i18n';
 import { Provide } from '../../test/Provide';
 import { Sidebar } from '../Sidebar';
 
-const { refreshNowMock, setThemeMock } = vi.hoisted(() => ({ refreshNowMock: vi.fn(), setThemeMock: vi.fn() }));
-
 vi.mock('../../contexts/useRefresh', () => ({
   useRefresh: () => ({
     intervalMs: 0,
@@ -21,7 +19,6 @@ vi.mock('../../contexts/useRefresh', () => ({
     lastUpdated: null,
     refreshSignal: 0,
     isSyncing: false,
-    refreshNow: refreshNowMock,
   }),
 }));
 
@@ -32,7 +29,7 @@ vi.mock('../../contexts/useNotificationUnreadCount', () => ({
 function renderSidebar(translations?: Record<string, string>, initialEntries: string[] = ['/'], appName?: string) {
   const router = (
     <MemoryRouter initialEntries={initialEntries}>
-      <Sidebar isOpen onClose={vi.fn()} onToggle={vi.fn()} theme="dark" setTheme={setThemeMock} />
+      <Sidebar isOpen onClose={vi.fn()} onToggle={vi.fn()} />
     </MemoryRouter>
   );
   const sidebar = appName ? (
@@ -70,9 +67,6 @@ describe('Sidebar', () => {
   let fetchMock: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
-    refreshNowMock.mockReset();
-    setThemeMock.mockReset();
-    refreshNowMock.mockResolvedValue(undefined);
     vi.stubEnv('VITE_VERSION', '2026.5.2');
     vi.stubEnv('VITE_BRANCH', 'main');
     vi.stubEnv('VITE_COMMIT_HASH', 'abc123');
@@ -100,12 +94,9 @@ describe('Sidebar', () => {
     });
     renderSidebar();
 
-    // "CrowdSec Web UI" needs ~208px at text-2xl; a 340px sidebar left only
-    // ~203px for the title, which wrapped the default name onto two lines.
     const title = screen.getByRole('heading', { level: 1, name: 'CrowdSec Web UI' });
-    // Small desktops (lg to 2xl) use a narrower sidebar with smaller text.
-    expect(title.closest('aside')).toHaveClass('w-[360px]', 'lg:max-2xl:w-[272px]');
-    expect(title).toHaveClass('2xl:text-2xl');
+    expect(title.closest('aside')).toHaveClass('w-[360px]', 'max-w-full');
+    expect(title).toHaveClass('text-[15px]');
     expect(title).not.toHaveClass('truncate');
     await waitFor(() => expect(fetchMock).toHaveBeenCalled());
   });
@@ -119,7 +110,7 @@ describe('Sidebar', () => {
     const { unmount } = renderSidebar(undefined, ['/'], 'CrowdSec Dashboard');
 
     let title = screen.getByRole('heading', { level: 1, name: 'CrowdSec Dashboard' });
-    expect(title).toHaveClass('min-w-0', 'break-words', '2xl:text-2xl');
+    expect(title).toHaveClass('min-w-0', 'break-words', 'text-[15px]');
     expect(title).not.toHaveClass('whitespace-nowrap', 'truncate');
     await waitFor(() => expect(fetchMock).toHaveBeenCalled());
     unmount();
@@ -127,24 +118,8 @@ describe('Sidebar', () => {
     const longName = 'Acme Corporation Security Operations Center Production West';
     renderSidebar(undefined, ['/'], longName);
     title = screen.getByRole('heading', { level: 1, name: longName });
-    expect(title).toHaveClass('break-words', '2xl:text-xl');
-    expect(title).not.toHaveClass('2xl:text-2xl');
-  });
-
-  test('renders a light / system / dark switcher and reports the chosen mode', async () => {
-    vi.mocked(useNotificationUnreadCount).mockReturnValue({
-      unreadCount: 0,
-      setUnreadCount: vi.fn(),
-      refreshUnreadCount: vi.fn(),
-    });
-    renderSidebar();
-
-    const dark = screen.getByRole('radio', { name: 'Dark mode' });
-    expect(dark).toBeChecked();
-    expect(screen.getByRole('radio', { name: 'Light mode' })).not.toBeChecked();
-
-    await userEvent.click(screen.getByRole('radio', { name: 'System' }));
-    expect(setThemeMock).toHaveBeenCalledWith('system');
+    expect(title).toHaveClass('break-words', 'text-sm');
+    expect(title).not.toHaveClass('text-[15px]');
   });
 
   test('shows unread notification badges when unread notifications exist', async () => {
@@ -390,7 +365,7 @@ describe('Sidebar', () => {
     render(
       <MemoryRouter initialEntries={['/', { pathname: '/alerts', state: { menuOpen: true } }]} initialIndex={1}>
         <HistoryProbe />
-        <Sidebar isOpen replaceOnNavigate onClose={onClose} onToggle={vi.fn()} theme="dark" setTheme={setThemeMock} />
+        <Sidebar isOpen replaceOnNavigate onClose={onClose} onToggle={vi.fn()} />
       </MemoryRouter>,
     );
 
@@ -467,76 +442,5 @@ describe('Sidebar', () => {
 
     const alertsLinks = screen.getAllByRole('link', { name: 'Alerts' });
     expect(alertsLinks.map((link) => link.getAttribute('href'))).toEqual(['/alerts', '/alerts']);
-  });
-
-  test('hides manual refresh controls when the feature is disabled', async () => {
-    vi.mocked(useNotificationUnreadCount).mockReturnValue({
-      unreadCount: 0,
-      setUnreadCount: vi.fn(),
-      refreshUnreadCount: vi.fn(),
-    });
-    fetchMock.mockImplementation(async (input: string | URL | Request) => {
-      const url = String(input);
-      if (url.includes('/api/config')) {
-        return Response.json({
-          metrics_enabled: false,
-          metrics_sidebar_visible: true,
-          manual_refresh_enabled: false,
-        });
-      }
-      return Response.json({ update_available: false });
-    });
-
-    renderSidebar();
-
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('/api/config'), undefined));
-    expect(screen.queryByRole('button', { name: 'Delta Refresh' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Choose refresh type' })).not.toBeInTheDocument();
-  });
-
-  test('runs a delta refresh from the compact default button', async () => {
-    vi.mocked(useNotificationUnreadCount).mockReturnValue({
-      unreadCount: 0,
-      setUnreadCount: vi.fn(),
-      refreshUnreadCount: vi.fn(),
-    });
-    const user = userEvent.setup();
-    renderSidebar();
-
-    await user.click(await screen.findByRole('button', { name: 'Delta Refresh' }));
-
-    expect(refreshNowMock).toHaveBeenCalledWith('delta');
-  });
-
-  test('offers latest-window refresh in the dropdown', async () => {
-    vi.mocked(useNotificationUnreadCount).mockReturnValue({
-      unreadCount: 0,
-      setUnreadCount: vi.fn(),
-      refreshUnreadCount: vi.fn(),
-    });
-    const user = userEvent.setup();
-    renderSidebar();
-
-    await user.click(await screen.findByRole('button', { name: 'Choose refresh type' }));
-    await user.click(screen.getByRole('menuitem', { name: 'Latest Window' }));
-
-    expect(refreshNowMock).toHaveBeenCalledWith('latest');
-  });
-
-  test('requires confirmation before starting a full historical refresh', async () => {
-    vi.mocked(useNotificationUnreadCount).mockReturnValue({
-      unreadCount: 0,
-      setUnreadCount: vi.fn(),
-      refreshUnreadCount: vi.fn(),
-    });
-    const user = userEvent.setup();
-    renderSidebar();
-
-    await user.click(await screen.findByRole('button', { name: 'Choose refresh type' }));
-    await user.click(screen.getByRole('menuitem', { name: 'Full' }));
-    expect(refreshNowMock).not.toHaveBeenCalled();
-
-    await user.click(screen.getByRole('button', { name: 'Run full refresh' }));
-    expect(refreshNowMock).toHaveBeenCalledWith('full');
   });
 });

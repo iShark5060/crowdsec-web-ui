@@ -1,22 +1,20 @@
 import { KeyRound, LogOut } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 
-import { AppLogo } from '../components/AppLogo';
+import { AuthLayout } from '../components/AuthLayout';
 import { useAuth } from '../contexts/AuthContext';
-import { useBranding } from '../contexts/useBranding';
 import { apiUrl } from '../lib/basePath';
 import { useI18n } from '../lib/i18n';
+import { sessionFetch } from '../lib/sessionFetch';
 
 const inputClass =
-  'w-full rounded-lg border border-gray-300 bg-white/70 px-3 py-2 text-sm text-gray-900 outline-none focus:border-primary-500 focus:ring-2 focus:ring-primary-500/40 dark:border-white/15 dark:bg-black/25 dark:text-gray-100';
-const labelClass =
-  'block text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400';
+  'w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100 outline-none focus:border-primary-500 focus:ring-2 focus:ring-primary-500/40';
+const labelClass = 'block text-sm font-medium text-gray-700 dark:text-gray-200';
 
 // Shown after signing in with a password an administrator set, until the user picks their own.
 export function PasswordChange() {
   const { user, refresh, logout } = useAuth();
   const { t } = useI18n();
-  const { appName } = useBranding();
   const [form, setForm] = useState({ currentPassword: '', newPassword: '', confirmPassword: '' });
   const [error, setError] = useState('');
   const [isLoading, setIsLoading] = useState(false);
@@ -34,14 +32,18 @@ export function PasswordChange() {
     }
     setIsLoading(true);
     try {
-      const response = await fetch(apiUrl('/api/auth/change-password'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          currentPassword: form.currentPassword,
-          newPassword: form.newPassword,
-        }),
-      });
+      const response = await sessionFetch(
+        apiUrl('/api/auth/change-password'),
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            currentPassword: form.currentPassword,
+            newPassword: form.newPassword,
+          }),
+        },
+        { ignoredUnauthorizedErrors: ['Current password is incorrect'] },
+      );
       if (!response.ok) {
         const payload = (await response.json().catch(() => ({}))) as { error?: string };
         throw new Error(payload.error || t('pages.settings.failedToChangePassword'));
@@ -59,93 +61,87 @@ export function PasswordChange() {
   };
 
   return (
-    <div className="flex min-h-screen items-center justify-center p-4 text-gray-900 dark:text-gray-100">
-      <div className="acrylic w-full max-w-sm rounded-xl border p-8">
-        <div className="mb-6 text-center">
-          <AppLogo className="mx-auto h-14 w-14" />
-          <p className="mt-4 text-sm font-medium break-words text-gray-400">{appName}</p>
-          <h1 className="mt-1 text-2xl font-bold">{t('pages.passwordChange.title')}</h1>
-          <p className="mt-1 text-sm text-gray-400">
-            {t('pages.passwordChange.subtitle', { username: user?.username ?? '' })}
+    <AuthLayout
+      title={t('pages.passwordChange.title')}
+      description={t('pages.passwordChange.subtitle', { username: user?.username ?? '' })}
+    >
+      {error && (
+        <div className="mb-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200">
+          {error}
+        </div>
+      )}
+
+      <form onSubmit={(event) => void handleSubmit(event)} className="space-y-4">
+        <div className="space-y-1.5">
+          <label htmlFor="password-change-current" className={labelClass}>
+            {t('pages.settings.currentPassword')}
+          </label>
+          <input
+            id="password-change-current"
+            type="password"
+            value={form.currentPassword}
+            onChange={(event) =>
+              setForm((current) => ({ ...current, currentPassword: event.target.value }))
+            }
+            required
+            autoComplete="current-password"
+            className={inputClass}
+          />
+        </div>
+        <div className="space-y-1.5">
+          <label htmlFor="password-change-new" className={labelClass}>
+            {t('pages.settings.newPassword')}
+          </label>
+          <input
+            id="password-change-new"
+            type="password"
+            value={form.newPassword}
+            onChange={(event) =>
+              setForm((current) => ({ ...current, newPassword: event.target.value }))
+            }
+            required
+            autoComplete="new-password"
+            className={inputClass}
+          />
+          <p className="text-xs text-gray-500 dark:text-gray-400">
+            {t('pages.settings.passwordRequirements')}
           </p>
         </div>
+        <div className="space-y-1.5">
+          <label htmlFor="password-change-confirm" className={labelClass}>
+            {t('pages.settings.confirmPassword')}
+          </label>
+          <input
+            id="password-change-confirm"
+            type="password"
+            value={form.confirmPassword}
+            onChange={(event) =>
+              setForm((current) => ({ ...current, confirmPassword: event.target.value }))
+            }
+            required
+            autoComplete="new-password"
+            className={inputClass}
+          />
+        </div>
 
-        {error && (
-          <div className="mb-4 rounded-lg border border-red-900/60 bg-red-950/40 px-3 py-2 text-sm text-red-200">
-            {error}
-          </div>
-        )}
-
-        <form onSubmit={(event) => void handleSubmit(event)} className="space-y-4">
-          <div className="space-y-1.5">
-            <label htmlFor="password-change-current" className={labelClass}>
-              {t('pages.settings.currentPassword')}
-            </label>
-            <input
-              id="password-change-current"
-              type="password"
-              value={form.currentPassword}
-              onChange={(event) =>
-                setForm((current) => ({ ...current, currentPassword: event.target.value }))
-              }
-              required
-              autoComplete="current-password"
-              className={inputClass}
-            />
-          </div>
-          <div className="space-y-1.5">
-            <label htmlFor="password-change-new" className={labelClass}>
-              {t('pages.settings.newPassword')}
-            </label>
-            <input
-              id="password-change-new"
-              type="password"
-              value={form.newPassword}
-              onChange={(event) =>
-                setForm((current) => ({ ...current, newPassword: event.target.value }))
-              }
-              required
-              autoComplete="new-password"
-              className={inputClass}
-            />
-            <p className="text-xs text-gray-500">{t('pages.settings.passwordRequirements')}</p>
-          </div>
-          <div className="space-y-1.5">
-            <label htmlFor="password-change-confirm" className={labelClass}>
-              {t('pages.settings.confirmPassword')}
-            </label>
-            <input
-              id="password-change-confirm"
-              type="password"
-              value={form.confirmPassword}
-              onChange={(event) =>
-                setForm((current) => ({ ...current, confirmPassword: event.target.value }))
-              }
-              required
-              autoComplete="new-password"
-              className={inputClass}
-            />
-          </div>
-
-          <button
-            type="submit"
-            disabled={isLoading}
-            className="bg-primary-600 hover:bg-primary-700 inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg px-4 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
-          >
-            <KeyRound className="h-4 w-4" />
-            {t('pages.settings.changePassword')}
-          </button>
-          <button
-            type="button"
-            onClick={() => void logout()}
-            disabled={isLoading}
-            className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg border border-gray-300 px-4 text-sm font-semibold text-gray-800 hover:bg-black/5 disabled:cursor-not-allowed disabled:opacity-60 dark:border-white/15 dark:text-gray-100 dark:hover:bg-white/10"
-          >
-            <LogOut className="h-4 w-4" />
-            {t('pages.passwordChange.signOut')}
-          </button>
-        </form>
-      </div>
-    </div>
+        <button
+          type="submit"
+          disabled={isLoading}
+          className="bg-primary-600 hover:bg-primary-700 inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg px-4 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
+        >
+          <KeyRound className="h-4 w-4" />
+          {t('pages.settings.changePassword')}
+        </button>
+        <button
+          type="button"
+          onClick={() => void logout()}
+          disabled={isLoading}
+          className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg border border-gray-300 px-4 text-sm font-medium hover:bg-gray-100 disabled:cursor-not-allowed disabled:opacity-60 dark:border-gray-600 dark:hover:bg-gray-700"
+        >
+          <LogOut className="h-4 w-4" />
+          {t('pages.passwordChange.signOut')}
+        </button>
+      </form>
+    </AuthLayout>
   );
 }

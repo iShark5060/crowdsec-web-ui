@@ -3,6 +3,7 @@ import {
   Copy,
   Download,
   KeyRound,
+  Link2,
   LockKeyhole,
   Palette,
   Plus,
@@ -19,6 +20,7 @@ import {
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import {
+  useContext,
   useEffect,
   useRef,
   useState,
@@ -30,14 +32,17 @@ import { useSearchParams } from 'react-router-dom';
 
 import { THEME_MODES, type BrandingTheme } from '../../../shared/branding-theme';
 import {
+  DEFAULT_MANUAL_DECISION_DURATION,
   DEFAULT_MANUAL_DECISION_SCENARIO,
   isValidDecisionScenario,
+  isValidDefaultDecisionDuration,
   type ManagedSettingSource,
 } from '../../../shared/contracts';
 import { AppLogo } from '../components/AppLogo';
 import { BrandingColorsSettings } from '../components/BrandingColorsSettings';
 import { DangerZoneSettings } from '../components/DangerZoneSettings';
 import { ExportSettings } from '../components/ExportSettings';
+import { ExternalLinksSettings } from '../components/ExternalLinksSettings';
 import { OidcLinkSettings } from '../components/OidcLinkSettings';
 import { StatisticsSettings } from '../components/StatisticsSettings';
 import { Badge } from '../components/ui/Badge';
@@ -56,6 +61,8 @@ import {
   updateStatisticsSidebarPreference,
   updateFontPreference,
   updateLanguagePreference,
+  updateThemePreference,
+  updateManualDecisionDefaultDuration,
   updateManualDecisionScenarios,
   updateManualRefreshSetting,
   updateMetricsSidebarPreference,
@@ -89,6 +96,7 @@ import {
   type LanguagePreference,
 } from '../lib/i18n';
 import { sessionFetch } from '../lib/sessionFetch';
+import { ThemeContext, type ThemeMode } from '../lib/theme';
 import {
   serializeRegistrationCredential,
   toPublicKeyCredentialCreationOptions,
@@ -124,6 +132,7 @@ interface AuthSettings {
   oidcScope: string;
   oidcGroupsClaim: string;
   oidcAdminGroups: string;
+  oidcOperatorGroups?: string;
   oidcReadOnlyGroups: string;
   oidcUnmatchedRole: OidcUnmatchedRole;
   oidcEndSession?: boolean;
@@ -138,7 +147,7 @@ interface AuthSettings {
   authMethod: 'password' | 'passkey' | 'oidc' | null;
 }
 
-type OidcUnmatchedRole = 'deny' | 'admin' | 'read-only';
+type OidcUnmatchedRole = 'deny' | 'admin' | 'operator' | 'read-only';
 const DEFAULT_OIDC_SCOPE = 'openid profile email';
 
 const OIDC_SETTINGS = [
@@ -148,6 +157,7 @@ const OIDC_SETTINGS = [
   'oidcScope',
   'oidcGroupsClaim',
   'oidcAdminGroups',
+  'oidcOperatorGroups',
   'oidcReadOnlyGroups',
   'oidcUnmatchedRole',
   'oidcEndSession',
@@ -164,6 +174,7 @@ const SETTINGS_TABS = [
   'authentication',
   'users',
   'branding',
+  'links',
   'export',
 ] as const;
 type SettingsTab = (typeof SETTINGS_TABS)[number];
@@ -228,6 +239,8 @@ export function Settings() {
   const [authSettings, setAuthSettings] = useState<AuthSettings | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [languagePreference, setLanguagePreferenceValue] = useState<LanguagePreference>(preference);
+  const [savedTheme, setTheme] = useContext(ThemeContext);
+  const [themePreference, setThemePreference] = useState<ThemeMode | null>(null);
   const [fontPreference, setFontPreferenceValue] = useState<FontPreference>(savedFontPreference);
   const [refreshInterval, setRefreshInterval] = useState(intervalMs);
   const [manualRefreshEnabled, setManualRefreshEnabled] = useState(false);
@@ -238,6 +251,9 @@ export function Settings() {
   const [isSavingPreferences, setIsSavingPreferences] = useState(false);
   const [customScenarios, setCustomScenarios] = useState<string[]>([]);
   const [scenarioDraft, setScenarioDraft] = useState('');
+  const [defaultDecisionDuration, setDefaultDecisionDuration] = useState(
+    DEFAULT_MANUAL_DECISION_DURATION,
+  );
   const [appNameDraft, setAppNameDraft] = useState<string | null>(null);
   const [themeDraft, setThemeDraft] = useState<BrandingTheme | null>(null);
   const [isSavingBranding, setIsSavingBranding] = useState(false);
@@ -270,6 +286,7 @@ export function Settings() {
     scopes: parseSpaceSeparatedList(DEFAULT_OIDC_SCOPE),
     groupsClaim: 'groups',
     adminGroups: [] as string[],
+    operatorGroups: [] as string[],
     readOnlyGroups: [] as string[],
     unmatchedRole: 'deny' as OidcUnmatchedRole,
     endSession: false,
@@ -280,6 +297,7 @@ export function Settings() {
   const [oidcListDrafts, setOidcListDrafts] = useState({
     scopes: '',
     adminGroups: '',
+    operatorGroups: '',
     readOnlyGroups: '',
   });
 
@@ -295,6 +313,9 @@ export function Settings() {
           setAllowlistsSidebarVisible(nextConfig.allowlists_sidebar_visible !== false);
           setStatisticsSidebarVisible(nextConfig.statistics_sidebar_visible !== false);
           setCustomScenarios(nextConfig.manual_decision_scenario_settings?.custom ?? []);
+          setDefaultDecisionDuration(
+            nextConfig.manual_decision_default_duration ?? DEFAULT_MANUAL_DECISION_DURATION,
+          );
         }
       })
       .catch((error) => {
@@ -339,6 +360,7 @@ export function Settings() {
               scopes: parseSpaceSeparatedList(payload.oidcScope || DEFAULT_OIDC_SCOPE),
               groupsClaim: payload.oidcGroupsClaim || 'groups',
               adminGroups: parseCsvList(payload.oidcAdminGroups || ''),
+              operatorGroups: parseCsvList(payload.oidcOperatorGroups || ''),
               readOnlyGroups: parseCsvList(payload.oidcReadOnlyGroups || ''),
               unmatchedRole: payload.oidcUnmatchedRole || 'deny',
               endSession: payload.oidcEndSession === true,
@@ -412,6 +434,7 @@ export function Settings() {
   const allowlistsSidebarSource = config?.managed_settings?.allowlists_sidebar_visible;
   const metricsSidebarSource = config?.managed_settings?.metrics_sidebar_visible;
   const statisticsSidebarSource = config?.managed_settings?.statistics_sidebar_visible;
+  const defaultDecisionDurationSource = config?.managed_settings?.manual_decision_default_duration;
   const isOidcManaged = (setting: OidcSetting) => Boolean(authSettings?.managedSettings?.[setting]);
   const refreshOptions: { value: number; label: string }[] = REFRESH_OPTIONS.map((option) => ({
     value: option.value,
@@ -431,6 +454,18 @@ export function Settings() {
   const hasScenarioChange =
     customScenarios.length !== savedCustomScenarios.length ||
     customScenarios.some((scenario, index) => scenario !== savedCustomScenarios[index]);
+  const savedDefaultDecisionDuration =
+    config?.manual_decision_default_duration ?? DEFAULT_MANUAL_DECISION_DURATION;
+  const normalizedDefaultDecisionDuration = defaultDecisionDuration.trim().toLowerCase();
+  const defaultDecisionDurationValid = isValidDefaultDecisionDuration(
+    normalizedDefaultDecisionDuration,
+  );
+  const hasDefaultDecisionDurationChange =
+    !defaultDecisionDurationSource &&
+    normalizedDefaultDecisionDuration !== savedDefaultDecisionDuration;
+  // An invalid duration blocks saving here, so it never shows up only as an error after Save.
+  const defaultDecisionDurationBlocksSave =
+    hasDefaultDecisionDurationChange && !defaultDecisionDurationValid;
 
   const inputClass =
     'w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-primary-500 disabled:cursor-not-allowed disabled:bg-gray-100 disabled:text-gray-500 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100 dark:disabled:bg-gray-800 dark:disabled:text-gray-500';
@@ -482,6 +517,12 @@ export function Settings() {
       id: 'branding',
       label: t('pages.settings.branding'),
       icon: Palette,
+      visible: canManageSettings,
+    },
+    {
+      id: 'links',
+      label: t('pages.settings.externalLinks'),
+      icon: Link2,
       visible: canManageSettings,
     },
     { id: 'export', label: t('pages.settings.export'), icon: Download, visible: canManageSettings },
@@ -538,6 +579,20 @@ export function Settings() {
         );
         window.dispatchEvent(new Event(MANUAL_REFRESH_SETTING_EVENT));
       }
+      if (canManageSettings && hasDefaultDecisionDurationChange && defaultDecisionDurationValid) {
+        const payload = await updateManualDecisionDefaultDuration({
+          duration: normalizedDefaultDecisionDuration,
+        });
+        setConfig((current) =>
+          current
+            ? {
+                ...current,
+                manual_decision_default_duration: payload.manual_decision_default_duration,
+              }
+            : current,
+        );
+        setDefaultDecisionDuration(payload.manual_decision_default_duration);
+      }
       if (canManageSettings && hasScenarioChange) {
         const payload = await updateManualDecisionScenarios({ scenarios: customScenarios });
         setConfig((current) =>
@@ -571,6 +626,11 @@ export function Settings() {
       if (hasFontChange) {
         await updateFontPreference(fontPreference);
         setFontPreference(fontPreference, { sync: false });
+      }
+      if (themePreference !== null) {
+        if (authEnabled) await updateThemePreference(themePreference);
+        setTheme(themePreference);
+        setThemePreference(null);
       }
       if (!metricsSidebarSource && hasMetricsSidebarChange) {
         const payload = await updateMetricsSidebarPreference({ visible: metricsSidebarVisible });
@@ -990,6 +1050,7 @@ export function Settings() {
       !passwordLoginManaged && disablePasswordLogin !== authSettings?.disablePasswordLogin;
     const scopes = serializeSpaceSeparatedList(oidcForm.scopes);
     const adminGroups = serializeCsvList(oidcForm.adminGroups);
+    const operatorGroups = serializeCsvList(oidcForm.operatorGroups);
     const readOnlyGroups = serializeCsvList(oidcForm.readOnlyGroups);
     try {
       const response = await sessionFetch(apiUrl('/api/auth/settings'), {
@@ -1006,6 +1067,7 @@ export function Settings() {
               oidcScope: scopes,
               oidcGroupsClaim: oidcForm.groupsClaim,
               oidcAdminGroups: adminGroups,
+              oidcOperatorGroups: operatorGroups,
               oidcReadOnlyGroups: readOnlyGroups,
               oidcUnmatchedRole: oidcForm.unmatchedRole,
               oidcEndSession: oidcForm.endSession,
@@ -1045,6 +1107,7 @@ export function Settings() {
               oidcScope: payload.settings?.oidcScope ?? (scopes || DEFAULT_OIDC_SCOPE),
               oidcGroupsClaim: oidcForm.groupsClaim.trim() || 'groups',
               oidcAdminGroups: adminGroups,
+              oidcOperatorGroups: operatorGroups,
               oidcReadOnlyGroups: readOnlyGroups,
               oidcUnmatchedRole: oidcForm.unmatchedRole,
               oidcEndSession: oidcForm.endSession,
@@ -1091,7 +1154,9 @@ export function Settings() {
     setScenarioDraft('');
   };
 
-  const addOidcListItem = (field: 'scopes' | 'adminGroups' | 'readOnlyGroups') => {
+  const addOidcListItem = (
+    field: 'scopes' | 'adminGroups' | 'operatorGroups' | 'readOnlyGroups',
+  ) => {
     const draft = oidcListDrafts[field].trim();
     if (!draft) return;
     const items = field === 'scopes' ? parseSpaceSeparatedList(draft) : [draft];
@@ -1104,7 +1169,10 @@ export function Settings() {
     setOidcListDrafts((current) => ({ ...current, [field]: '' }));
   };
 
-  const removeOidcListItem = (field: 'scopes' | 'adminGroups' | 'readOnlyGroups', item: string) => {
+  const removeOidcListItem = (
+    field: 'scopes' | 'adminGroups' | 'operatorGroups' | 'readOnlyGroups',
+    item: string,
+  ) => {
     setOidcForm((current) => ({
       ...current,
       [field]: current[field].filter((candidate) => candidate !== item),
@@ -1134,11 +1202,13 @@ export function Settings() {
           <Card>
             <CardHeader>
               <CardTitle>{t('pages.settings.preferences')}</CardTitle>
-              <CardDescription>{t('pages.settings.preferencesDescription')}</CardDescription>
+              {authEnabled && (
+                <CardDescription>{t('pages.settings.preferencesDescription')}</CardDescription>
+              )}
             </CardHeader>
             <CardContent>
-              <div className="grid gap-6 xl:grid-cols-2">
-                <div className="space-y-2">
+              <div className="grid gap-6 md:grid-cols-3">
+                <div className="min-w-0 space-y-2">
                   <label htmlFor="settings-language" className={labelClass}>
                     {t('pages.settings.language')}
                   </label>
@@ -1166,7 +1236,7 @@ export function Settings() {
                   </p>
                 </div>
 
-                <div className="space-y-2">
+                <div className="min-w-0 space-y-2">
                   <label htmlFor="settings-font" className={labelClass}>
                     {t('pages.settings.font')}
                   </label>
@@ -1193,69 +1263,83 @@ export function Settings() {
                   </p>
                 </div>
 
-                <div className="space-y-2">
-                  <div className="flex items-start gap-4 rounded-lg border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-800">
-                    <Switch
-                      id="settings-metrics-sidebar"
-                      checked={metricsSidebarVisible}
-                      onCheckedChange={setMetricsSidebarVisible}
-                      disabled={isSavingPreferences || Boolean(metricsSidebarSource)}
-                    />
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <label htmlFor="settings-metrics-sidebar" className={labelClass}>
-                          {t('pages.settings.showMetricsInSidebar')}
-                        </label>
-                        {renderManagedLock(metricsSidebarSource)}
-                      </div>
-                      <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                        {t('pages.settings.showMetricsInSidebarHelp')}
-                      </p>
+                <div className="min-w-0 space-y-2">
+                  <label htmlFor="settings-theme" className={labelClass}>
+                    {t('pages.settings.theme')}
+                  </label>
+                  <select
+                    id="settings-theme"
+                    value={themePreference ?? savedTheme}
+                    onChange={(event) => setThemePreference(event.target.value as ThemeMode)}
+                    disabled={isSavingPreferences}
+                    className={inputClass}
+                  >
+                    <option value="system">{t('pages.settings.systemMode')}</option>
+                    <option value="light">{t('pages.settings.lightMode')}</option>
+                    <option value="dark">{t('pages.settings.darkMode')}</option>
+                  </select>
+                  <p className="text-xs text-gray-500 dark:text-gray-400">
+                    {t('pages.settings.themeHelp')}
+                  </p>
+                </div>
+
+                <div className="flex items-start gap-4 rounded-lg border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-800">
+                  <Switch
+                    id="settings-metrics-sidebar"
+                    checked={metricsSidebarVisible}
+                    onCheckedChange={setMetricsSidebarVisible}
+                    disabled={isSavingPreferences || Boolean(metricsSidebarSource)}
+                  />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <label htmlFor="settings-metrics-sidebar" className={labelClass}>
+                        {t('pages.settings.showMetricsInSidebar')}
+                      </label>
+                      {renderManagedLock(metricsSidebarSource)}
                     </div>
+                    <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                      {t('pages.settings.showMetricsInSidebarHelp')}
+                    </p>
                   </div>
                 </div>
 
-                <div className="space-y-2">
-                  <div className="flex items-start gap-4 rounded-lg border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-800">
-                    <Switch
-                      id="settings-allowlists-sidebar"
-                      checked={allowlistsSidebarVisible}
-                      onCheckedChange={setAllowlistsSidebarVisible}
-                      disabled={isSavingPreferences || Boolean(allowlistsSidebarSource)}
-                    />
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <label htmlFor="settings-allowlists-sidebar" className={labelClass}>
-                          {t('pages.settings.showAllowlistsInSidebar')}
-                        </label>
-                        {renderManagedLock(allowlistsSidebarSource)}
-                      </div>
-                      <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                        {t('pages.settings.showAllowlistsInSidebarHelp')}
-                      </p>
+                <div className="flex items-start gap-4 rounded-lg border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-800">
+                  <Switch
+                    id="settings-allowlists-sidebar"
+                    checked={allowlistsSidebarVisible}
+                    onCheckedChange={setAllowlistsSidebarVisible}
+                    disabled={isSavingPreferences || Boolean(allowlistsSidebarSource)}
+                  />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <label htmlFor="settings-allowlists-sidebar" className={labelClass}>
+                        {t('pages.settings.showAllowlistsInSidebar')}
+                      </label>
+                      {renderManagedLock(allowlistsSidebarSource)}
                     </div>
+                    <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                      {t('pages.settings.showAllowlistsInSidebarHelp')}
+                    </p>
                   </div>
                 </div>
 
-                <div className="space-y-2">
-                  <div className="flex items-start gap-4 rounded-lg border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-800">
-                    <Switch
-                      id="settings-statistics-sidebar"
-                      checked={statisticsSidebarVisible}
-                      onCheckedChange={setStatisticsSidebarVisible}
-                      disabled={isSavingPreferences || Boolean(statisticsSidebarSource)}
-                    />
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <label htmlFor="settings-statistics-sidebar" className={labelClass}>
-                          {t('pages.settings.showStatisticsInSidebar')}
-                        </label>
-                        {renderManagedLock(statisticsSidebarSource)}
-                      </div>
-                      <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                        {t('pages.settings.showStatisticsInSidebarHelp')}
-                      </p>
+                <div className="flex items-start gap-4 rounded-lg border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-800">
+                  <Switch
+                    id="settings-statistics-sidebar"
+                    checked={statisticsSidebarVisible}
+                    onCheckedChange={setStatisticsSidebarVisible}
+                    disabled={isSavingPreferences || Boolean(statisticsSidebarSource)}
+                  />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <label htmlFor="settings-statistics-sidebar" className={labelClass}>
+                        {t('pages.settings.showStatisticsInSidebar')}
+                      </label>
+                      {renderManagedLock(statisticsSidebarSource)}
                     </div>
+                    <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                      {t('pages.settings.showStatisticsInSidebarHelp')}
+                    </p>
                   </div>
                 </div>
               </div>
@@ -1524,6 +1608,43 @@ export function Settings() {
                 <p className="mt-1 mb-4 text-xs text-gray-500 dark:text-gray-400">
                   {t('pages.settings.manualDecisionsDescription')}
                 </p>
+                <div className="mb-6 max-w-xs space-y-2">
+                  <div className="flex items-center gap-1.5">
+                    <label
+                      htmlFor="settings-manual-decision-default-duration"
+                      className={labelClass}
+                    >
+                      {t('pages.settings.manualDecisionDefaultDuration')}
+                    </label>
+                    {renderManagedLock(defaultDecisionDurationSource)}
+                  </div>
+                  <input
+                    id="settings-manual-decision-default-duration"
+                    type="text"
+                    inputMode="text"
+                    autoComplete="off"
+                    spellCheck={false}
+                    value={defaultDecisionDuration}
+                    onChange={(event) => setDefaultDecisionDuration(event.target.value)}
+                    disabled={
+                      !canManageSettings || isSaving || Boolean(defaultDecisionDurationSource)
+                    }
+                    placeholder={DEFAULT_MANUAL_DECISION_DURATION}
+                    aria-invalid={defaultDecisionDurationBlocksSave}
+                    aria-describedby="settings-manual-decision-default-duration-help"
+                    className={`${inputClass}${defaultDecisionDurationBlocksSave ? ' border-red-500 focus:ring-red-500 dark:border-red-500' : ''}`}
+                  />
+                  <p
+                    id="settings-manual-decision-default-duration-help"
+                    className={`text-xs ${defaultDecisionDurationBlocksSave ? 'text-red-600 dark:text-red-400' : 'text-gray-500 dark:text-gray-400'}`}
+                  >
+                    {t(
+                      defaultDecisionDurationBlocksSave
+                        ? 'pages.settings.manualDecisionDefaultDurationInvalid'
+                        : 'pages.settings.manualDecisionDefaultDurationHelp',
+                    )}
+                  </p>
+                </div>
                 <GroupListEditor
                   id="settings-manual-decision-scenarios"
                   label={t('pages.settings.manualDecisionScenarios')}
@@ -1591,7 +1712,7 @@ export function Settings() {
                 <button
                   type="button"
                   onClick={() => void handleSave()}
-                  disabled={isSaving}
+                  disabled={isSaving || defaultDecisionDurationBlocksSave}
                   className="bg-primary-600 hover:bg-primary-700 inline-flex h-10 items-center justify-center gap-2 rounded-lg px-4 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-60"
                 >
                   <Save className="h-4 w-4" />
@@ -1807,6 +1928,9 @@ export function Settings() {
                       >
                         <option value="deny">{t('pages.settings.oidcUnmatchedRoleDeny')}</option>
                         <option value="admin">{t('pages.settings.oidcUnmatchedRoleAdmin')}</option>
+                        <option value="operator">
+                          {t('pages.settings.oidcUnmatchedRoleOperator')}
+                        </option>
                         <option value="read-only">
                           {t('pages.settings.oidcUnmatchedRoleReadOnly')}
                         </option>
@@ -1831,6 +1955,26 @@ export function Settings() {
                       onRemove={(group) => removeOidcListItem('adminGroups', group)}
                       disabled={!canManageAuthSettings || isOidcManaged('oidcAdminGroups')}
                       placeholder="crowdsec-admins"
+                      addLabel={t('pages.settings.addGroup')}
+                      emptyLabel={t('pages.settings.noGroupsConfigured')}
+                      removeLabel={(group) => t('pages.settings.removeGroup', { group })}
+                      labelClass={labelClass}
+                    />
+                    <GroupListEditor
+                      id="oidc-operator-groups"
+                      labelAddon={renderManagedLock(
+                        authSettings?.managedSettings?.oidcOperatorGroups,
+                      )}
+                      label={t('pages.settings.oidcOperatorGroups')}
+                      groups={oidcForm.operatorGroups}
+                      draft={oidcListDrafts.operatorGroups}
+                      onDraftChange={(value) =>
+                        setOidcListDrafts((current) => ({ ...current, operatorGroups: value }))
+                      }
+                      onAdd={() => addOidcListItem('operatorGroups')}
+                      onRemove={(group) => removeOidcListItem('operatorGroups', group)}
+                      disabled={!canManageAuthSettings || isOidcManaged('oidcOperatorGroups')}
+                      placeholder="crowdsec-operators"
                       addLabel={t('pages.settings.addGroup')}
                       emptyLabel={t('pages.settings.noGroupsConfigured')}
                       removeLabel={(group) => t('pages.settings.removeGroup', { group })}
@@ -2011,6 +2155,7 @@ export function Settings() {
         <TabPanel idPrefix="settings" id="users">
           <UsersSettings
             canManage={canManageSettings}
+            instances={config?.instances ?? []}
             inputClass={inputClass}
             labelClass={labelClass}
             showToast={showToast}
@@ -2072,6 +2217,18 @@ export function Settings() {
               </div>
             </CardContent>
           </Card>
+        </TabPanel>
+      )}
+
+      {activeTab === 'links' && (
+        <TabPanel idPrefix="settings" id="links">
+          <ExternalLinksSettings
+            canManage={canManageSettings}
+            instances={config?.instances ?? []}
+            inputClass={inputClass}
+            labelClass={labelClass}
+            showToast={showToast}
+          />
         </TabPanel>
       )}
 

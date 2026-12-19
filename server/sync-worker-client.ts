@@ -10,7 +10,12 @@ import type {
 } from './database';
 import { DatabaseWorker as Worker } from './database-worker';
 import type { StatisticsOutboxRow, StatisticsPendingBound } from './statistics-capture';
-import { isWorkerReadyMessage, terminateWorker, type WorkerReadyMessage } from './worker-lifecycle';
+import {
+  isWorkerReadyMessage,
+  terminateWorker,
+  WORKER_IDLE_TIMEOUT_MS,
+  type WorkerReadyMessage,
+} from './worker-lifecycle';
 
 export type DatabaseWrite = <T>(operation: () => T | Promise<T>) => Promise<T>;
 
@@ -72,7 +77,7 @@ type SyncWorkerRequest =
       clearSearchIndexes: boolean;
     }
   | { type: 'rebuild-search-indexes'; scope?: SearchIndexRebuildScope }
-  | { type: 'refresh-duplicate-flags'; now: string }
+  | { type: 'refresh-duplicate-flags'; now: string; initialSync?: boolean }
   | { type: 'cleanup-old-data'; cutoff: string; limit?: number }
   | ({ type: 'incremental-vacuum' } & IncrementalVacuumOptions)
   | { type: 'begin-transaction' }
@@ -92,14 +97,43 @@ type SyncWorkerResponse = {
   error?: string;
 };
 
+/** Sent by the worker while a request runs, naming the step it has started. */
+export interface SyncWorkerPhaseMessage {
+  id: number;
+  phase: string;
+}
+
+const DEFAULT_TIMEOUT_MS = 10 * 60_000;
+const DEFAULT_MAINTENANCE_TIMEOUT_MS = 60 * 60_000;
 const DUPLICATE_REFRESH_TIMEOUT_MS = 2 * 60_000;
+// A phase still running after this long is logged while it runs, and again
+// at the repeat interval, so a stalled step is visible before its deadline.
+// Phases at least this long also log their duration when they finish.
+const SLOW_PHASE_LOG_MS = 60_000;
+const SLOW_PHASE_REPEAT_LOG_MS = 5 * 60_000;
 
 type PendingRequest = {
   worker: Worker;
+  type: SyncWorkerRequest['type'];
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timeout: ReturnType<typeof setTimeout>;
+  phase: string | null;
+  phaseStartedAt: number;
+  phaseLogTimer: ReturnType<typeof setTimeout> | null;
 };
+
+function isPhaseMessage(message: unknown): message is SyncWorkerPhaseMessage {
+  return (
+    typeof message === 'object' &&
+    message !== null &&
+    typeof (message as SyncWorkerPhaseMessage).phase === 'string'
+  );
+}
+
+function formatSeconds(ms: number): string {
+  return `${Math.round(ms / 1000)}s`;
+}
 
 export class DatabaseSyncWorker {
   private readonly dbPath: string;
@@ -107,12 +141,18 @@ export class DatabaseSyncWorker {
   private readonly incrementalVacuumEnabled: boolean;
   private readonly journalSizeLimitBytes: number;
   private readonly timeoutMs: number;
+  private readonly maintenanceTimeoutMs: number;
   private worker: Worker | null = null;
   private workerShutdown: Promise<void> | null = null;
   private closed = false;
   private nextId = 1;
   private readonly pending = new Map<number, PendingRequest>();
   private operationQueue: Promise<void> = Promise.resolve();
+  private activeOperations = 0;
+  /** The helper defers search index and change tracking updates until `rebuildSearchIndexes` runs. */
+  private deferredIndexWindowOpen = false;
+  private idleTimeout: NodeJS.Timeout | null = null;
+  private readonly idleTimeoutMs: number;
   private readonly transactionContext = new AsyncLocalStorage<{
     worker: Worker;
     active: boolean;
@@ -124,12 +164,20 @@ export class DatabaseSyncWorker {
     incrementalVacuumEnabled?: boolean;
     journalSizeLimitBytes?: number;
     timeoutMs?: number;
+    /**
+     * Limit for whole-cache rebuilds after a bulk import, which scale with the
+     * cache size rather than with one batch of work.
+     */
+    maintenanceTimeoutMs?: number;
+    idleTimeoutMs?: number;
   }) {
     this.dbPath = options.dbPath;
     this.walEnabled = options.walEnabled ?? true;
     this.incrementalVacuumEnabled = options.incrementalVacuumEnabled ?? true;
     this.journalSizeLimitBytes = options.journalSizeLimitBytes ?? 128 * 1024 * 1024;
-    this.timeoutMs = options.timeoutMs ?? 10 * 60_000;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.maintenanceTimeoutMs = options.maintenanceTimeoutMs ?? DEFAULT_MAINTENANCE_TIMEOUT_MS;
+    this.idleTimeoutMs = options.idleTimeoutMs ?? WORKER_IDLE_TIMEOUT_MS;
   }
 
   configureStatistics(enabled: boolean): Promise<void> {
@@ -188,19 +236,43 @@ export class DatabaseSyncWorker {
     dropSecondaryIndexes = true,
     clearSearchIndexes = true,
   ): Promise<void> {
-    return this.execute({
-      type: 'begin-deferred-search-indexes',
-      dropSecondaryIndexes,
-      clearSearchIndexes,
+    // Clearing the search index deletes one entry per cached record.
+    return this.execute<void>(
+      { type: 'begin-deferred-search-indexes', dropSecondaryIndexes, clearSearchIndexes },
+      clearSearchIndexes ? this.maintenanceTimeoutMs : this.timeoutMs,
+      // Not before: an operation queued ahead of this one may still close an
+      // earlier window, or fail and replace the helper, which resets the flag.
+      () => {
+        this.deferredIndexWindowOpen = true;
+      },
+    ).catch((error: unknown) => {
+      this.deferredIndexWindowOpen = false;
+      throw error;
     });
   }
 
   rebuildSearchIndexes(scope?: SearchIndexRebuildScope): Promise<void> {
-    return this.execute({ type: 'rebuild-search-indexes', scope });
+    // Without a scope every secondary index and the whole search index are rebuilt.
+    return this.execute<void>(
+      { type: 'rebuild-search-indexes', scope },
+      scope ? this.timeoutMs : this.maintenanceTimeoutMs,
+    ).finally(() => {
+      this.deferredIndexWindowOpen = false;
+    });
   }
 
-  refreshDecisionDuplicateFlags(now: string): Promise<void> {
-    return this.execute({ type: 'refresh-duplicate-flags', now }, DUPLICATE_REFRESH_TIMEOUT_MS);
+  /**
+   * initialSync marks the pass after a cache load, which can rank every
+   * cached decision. Routine refreshes only rank changed values.
+   */
+  refreshDecisionDuplicateFlags(
+    now: string,
+    options: { initialSync?: boolean } = {},
+  ): Promise<void> {
+    return this.execute(
+      { type: 'refresh-duplicate-flags', now, initialSync: options.initialSync === true },
+      options.initialSync ? this.maintenanceTimeoutMs : DUPLICATE_REFRESH_TIMEOUT_MS,
+    );
   }
 
   cleanupOldData(cutoff: string, limit?: number): Promise<{ alerts: number; decisions: number }> {
@@ -228,6 +300,8 @@ export class DatabaseSyncWorker {
   }
 
   runExclusive<T>(operation: () => T | Promise<T>): Promise<T> {
+    this.activeOperations += 1;
+    this.clearIdleTimeout();
     const result = this.operationQueue.then(() => {
       // Main-thread writes share this queue too. They must wait until a failed
       // worker has closed its SQLite connection and released its write lock.
@@ -241,6 +315,10 @@ export class DatabaseSyncWorker {
       () => undefined,
       () => undefined,
     );
+    void this.operationQueue.then(() => {
+      this.activeOperations -= 1;
+      this.retireWhenIdle();
+    });
     return result;
   }
 
@@ -286,19 +364,56 @@ export class DatabaseSyncWorker {
     });
   }
 
+  private clearIdleTimeout(): void {
+    if (this.idleTimeout) clearTimeout(this.idleTimeout);
+    this.idleTimeout = null;
+  }
+
+  /**
+   * The helper holds no state that its database does not: duplicate tracking
+   * and deletion tombstones are reloaded from committed data, exactly as after
+   * an aborted refresh. Between refreshes it only occupies memory, so it exits
+   * once no operation or transaction has needed it for a while.
+   */
+  private retireWhenIdle(): void {
+    // The deferred-index window lives in the helper's memory until the rebuild
+    // ends it, so the helper must stay for the whole import.
+    if (this.activeOperations > 0 || this.deferredIndexWindowOpen || !this.worker || this.closed)
+      return;
+    this.clearIdleTimeout();
+    const worker = this.worker;
+    this.idleTimeout = setTimeout(() => {
+      this.idleTimeout = null;
+      if (this.activeOperations > 0 || this.deferredIndexWindowOpen || this.worker !== worker)
+        return;
+      this.retireWorker(worker, new Error('idle'), { quiet: true });
+    }, this.idleTimeoutMs);
+    this.idleTimeout.unref();
+  }
+
   close(): void {
     this.closed = true;
+    this.clearIdleTimeout();
     if (this.worker) this.retireWorker(this.worker, new Error('Database sync worker is closed'));
   }
 
-  private execute<T>(request: SyncWorkerRequest, timeoutMs = this.timeoutMs): Promise<T> {
+  /** `onStart` runs when the request leaves the queue, right before it is sent to the helper. */
+  private execute<T>(
+    request: SyncWorkerRequest,
+    timeoutMs = this.timeoutMs,
+    onStart?: () => void,
+  ): Promise<T> {
     const context = this.transactionContext.getStore();
     if (context) {
       if (!context.active)
         return Promise.reject(new Error('Database refresh transaction is no longer active'));
+      onStart?.();
       return this.dispatch<T>(request, timeoutMs, context.worker);
     }
-    return this.runExclusive(() => this.dispatch<T>(request, timeoutMs, this.getWorker()));
+    return this.runExclusive(() => {
+      onStart?.();
+      return this.dispatch<T>(request, timeoutMs, this.getWorker());
+    });
   }
 
   private dispatch<T>(request: SyncWorkerRequest, timeoutMs: number, worker: Worker): Promise<T> {
@@ -308,17 +423,27 @@ export class DatabaseSyncWorker {
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
       const timeout = setTimeout(() => {
-        if (!this.pending.has(id)) return;
+        const pending = this.pending.get(id);
+        if (!pending) return;
+        const phase = pending.phase
+          ? `; phase "${pending.phase}" running for ${formatSeconds(Date.now() - pending.phaseStartedAt)}`
+          : '';
         this.retireWorker(
           worker,
-          new Error(`Database maintenance exceeded ${timeoutMs}ms timeout (${request.type})`),
+          new Error(
+            `Database maintenance exceeded ${timeoutMs}ms timeout (${request.type}${phase})`,
+          ),
         );
       }, timeoutMs);
       this.pending.set(id, {
         worker,
+        type: request.type,
         resolve: (value) => resolve(value as T),
         reject,
         timeout,
+        phase: null,
+        phaseStartedAt: Date.now(),
+        phaseLogTimer: null,
       });
       try {
         worker.postMessage({ id, request });
@@ -343,10 +468,14 @@ export class DatabaseSyncWorker {
         execArgv: isTsRuntime ? ['--import', 'tsx'] : [],
       },
     );
-    worker.on('message', (message: SyncWorkerResponse | WorkerReadyMessage) => {
-      if (isWorkerReadyMessage(message)) return;
-      this.handleMessage(worker, message);
-    });
+    worker.on(
+      'message',
+      (message: SyncWorkerResponse | SyncWorkerPhaseMessage | WorkerReadyMessage) => {
+        if (isWorkerReadyMessage(message)) return;
+        if (isPhaseMessage(message)) this.handlePhase(worker, message);
+        else this.handleMessage(worker, message);
+      },
+    );
     worker.on('error', (error) => this.retireWorker(worker, error));
     worker.on('exit', (code) => {
       if (this.worker !== worker) return;
@@ -358,11 +487,42 @@ export class DatabaseSyncWorker {
     return worker;
   }
 
+  private handlePhase(worker: Worker, message: SyncWorkerPhaseMessage): void {
+    const pending = this.pending.get(message.id);
+    if (!pending || pending.worker !== worker) return;
+    this.finishPhase(pending);
+    pending.phase = message.phase;
+    pending.phaseStartedAt = Date.now();
+    const logStillRunning = (delayMs: number) => {
+      pending.phaseLogTimer = setTimeout(() => {
+        console.log(
+          `Database maintenance (${pending.type}): ${pending.phase} still running after ${formatSeconds(Date.now() - pending.phaseStartedAt)}`,
+        );
+        logStillRunning(SLOW_PHASE_REPEAT_LOG_MS);
+      }, delayMs);
+    };
+    logStillRunning(SLOW_PHASE_LOG_MS);
+  }
+
+  private finishPhase(pending: PendingRequest): void {
+    if (pending.phaseLogTimer) {
+      clearTimeout(pending.phaseLogTimer);
+      pending.phaseLogTimer = null;
+    }
+    const elapsedMs = Date.now() - pending.phaseStartedAt;
+    if (pending.phase && elapsedMs >= SLOW_PHASE_LOG_MS) {
+      console.log(
+        `Database maintenance (${pending.type}): ${pending.phase} took ${formatSeconds(elapsedMs)}`,
+      );
+    }
+  }
+
   private handleMessage(worker: Worker, message: SyncWorkerResponse): void {
     const pending = this.pending.get(message.id);
     if (!pending || pending.worker !== worker) return;
     this.pending.delete(message.id);
     clearTimeout(pending.timeout);
+    this.finishPhase(pending);
     if (message.error) pending.reject(new Error(message.error));
     else pending.resolve(message.result);
   }
@@ -371,15 +531,18 @@ export class DatabaseSyncWorker {
     for (const [id, pending] of this.pending) {
       if (pending.worker !== worker) continue;
       clearTimeout(pending.timeout);
+      if (pending.phaseLogTimer) clearTimeout(pending.phaseLogTimer);
       pending.reject(error);
       this.pending.delete(id);
     }
   }
 
-  private retireWorker(worker: Worker, error: Error): void {
+  private retireWorker(worker: Worker, error: Error, options: { quiet?: boolean } = {}): void {
     if (this.worker !== worker) return;
     this.worker = null;
-    if (!this.closed) console.warn(`Retiring database sync worker: ${error.message}`);
+    this.deferredIndexWindowOpen = false;
+    if (!this.closed && !options.quiet)
+      console.warn(`Retiring database sync worker: ${error.message}`);
     const shutdown = new Promise<void>((resolve) => worker.once('exit', () => resolve()));
     this.workerShutdown = shutdown;
     void shutdown.then(() => {

@@ -100,6 +100,7 @@ export type {
   UpdateStatisticsSidebarPreferenceRequest,
   UpdateManualRefreshSettingRequest,
   UpdateManualDecisionScenariosRequest,
+  UpdateManualDecisionDefaultDurationRequest,
   ManualDecisionScenarioSettings,
   UpdateCheckResponse,
 } from '../../../shared/contracts';
@@ -160,6 +161,10 @@ export interface RefreshContextValue {
   refreshSignal: number;
   /** Whether a historical sync is running. The full status is in useSyncStatus(). */
   isSyncing: boolean;
+  manualRefreshEnabled?: boolean;
+  lapiConnections?: Record<string, boolean> | null;
+  /** Whether the data pages warn about an incomplete last sync (`ui.syncWarningVisible`). */
+  syncWarningVisible?: boolean;
   refreshNow?: (mode: ManualRefreshMode) => Promise<void>;
 }
 

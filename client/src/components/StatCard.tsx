@@ -57,12 +57,17 @@ export function StatCard<TItem extends StatListItem>({
   }, [items, total]);
 
   return (
-    <Card className={cn('h-full', alignHeaderWithRow && 'row-span-2 grid grid-rows-subgrid gap-0')}>
-      <CardHeader className="flex flex-wrap content-start items-center justify-between gap-2">
-        <CardTitle>
+    <Card
+      className={cn(
+        'min-w-0 h-full',
+        alignHeaderWithRow && 'row-span-2 grid grid-rows-subgrid gap-0',
+      )}
+    >
+      <CardHeader className="flex flex-wrap content-center items-center justify-between gap-x-2 gap-y-1 px-3 py-1.5 sm:px-3 sm:py-1.5 lg:[@media(max-height:850px)]:py-1">
+        <CardTitle className="lg:[@media(max-height:850px)]:min-h-6">
           {Icon && (
             <Icon
-              className="text-primary-600 dark:text-primary-400 h-5 w-5 shrink-0"
+              className="h-5 w-5 shrink-0 text-gray-500 dark:text-gray-400"
               aria-hidden="true"
             />
           )}
@@ -70,13 +75,13 @@ export function StatCard<TItem extends StatListItem>({
         </CardTitle>
         {headerAction}
       </CardHeader>
-      <CardContent>
+      <CardContent className="@container p-0">
         {items.length === 0 ? (
           <p className="py-4 text-center text-sm text-gray-500 dark:text-gray-400">
             {resolvedEmptyMessage}
           </p>
         ) : (
-          <div className="space-y-2">
+          <div className="py-1">
             {items.map((item, idx) => {
               const isSelected =
                 selectedValue === item.value ||
@@ -112,7 +117,7 @@ export function StatCard<TItem extends StatListItem>({
                   }}
                   aria-disabled={selectionDisabledReason ? 'true' : undefined}
                   title={selectionDisabledReason}
-                  className={`focus-visible:outline-primary-500 flex items-center justify-between rounded-lg border p-2 transition-colors focus-visible:outline-2 ${
+                  className={`focus-visible:outline-primary-500 flex min-h-10 items-center gap-2 px-3 py-1.5 transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 lg:min-h-[clamp(24px,6vh-23px,44px)] lg:py-0 @max-[250px]:gap-1 @max-[250px]:px-1.5 @min-[360px]:px-4 ${
                     !onSelect
                       ? ''
                       : selectionDisabledReason
@@ -120,27 +125,24 @@ export function StatCard<TItem extends StatListItem>({
                         : 'cursor-pointer'
                   } ${
                     isSelected
-                      ? 'bg-primary-50 dark:bg-primary-900/40 border-primary-200 dark:border-primary-800'
-                      : `border-transparent ${!onSelect || selectionDisabledReason ? '' : 'hover:bg-gray-50 dark:hover:bg-gray-700/50'}`
+                      ? 'bg-primary-50 dark:bg-primary-900/40'
+                      : `${!onSelect || selectionDisabledReason ? '' : 'hover:bg-gray-50 dark:hover:bg-gray-700/50'}`
                   }`}
                 >
+                  <span
+                    className="w-6 shrink-0 text-xs font-medium text-gray-500 tabular-nums dark:text-gray-400"
+                    dir="ltr"
+                  >
+                    #{idx + 1}
+                  </span>
                   <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
-                    <span
-                      className={`flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full text-xs font-semibold ${
-                        isSelected
-                          ? 'bg-primary-600 text-white'
-                          : 'bg-primary-100 dark:bg-primary-900/30 text-primary-700 dark:text-primary-300'
-                      }`}
-                    >
-                      {idx + 1}
-                    </span>
                     {item.countryCode && <CountryFlag code={item.countryCode} />}
                     <div className="min-w-0 flex-1">
                       {renderLabel ? (
                         renderLabel(item)
                       ) : (
                         <span
-                          className={`truncate text-sm font-medium ${isSelected ? 'text-primary-900 dark:text-white' : 'text-gray-900 dark:text-gray-100'}`}
+                          className={`block truncate text-sm font-medium ${isSelected ? 'text-primary-900 dark:text-white' : 'text-gray-900 dark:text-gray-100'}`}
                           title={item.label}
                         >
                           {item.label}
@@ -160,9 +162,15 @@ export function StatCard<TItem extends StatListItem>({
                       </a>
                     )}
                   </div>
-                  <div className="ml-2 flex flex-shrink-0 flex-col items-end">
+                  <div
+                    aria-hidden="true"
+                    className="hidden h-1.5 w-1/5 overflow-hidden rounded-xs bg-gray-100 @min-[355px]:block dark:bg-gray-700"
+                  >
+                    <div className="bg-primary-500/80 h-full" style={{ width: `${percent}%` }} />
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1 text-right tabular-nums">
                     <span
-                      className={`text-sm font-bold ${
+                      className={`text-sm font-semibold ${
                         isSelected
                           ? 'text-primary-800 dark:text-primary-100'
                           : 'text-gray-900 dark:text-white'
@@ -170,7 +178,9 @@ export function StatCard<TItem extends StatListItem>({
                     >
                       {item.count.toLocaleString()}
                     </span>
-                    <span className="text-xs text-gray-500 dark:text-gray-400">{percent}%</span>
+                    <span className="w-10 text-[11px] text-gray-500 @min-[290px]:w-12 @min-[290px]:text-xs dark:text-gray-400">
+                      {percent}%
+                    </span>
                   </div>
                 </div>
               );

@@ -18,6 +18,9 @@ function sameSyncStatus(a: SyncStatus | null, b: SyncStatus | null): boolean {
 }
 
 export function RefreshProvider({ children }: WithChildren) {
+  const [lapiConnections, setLapiConnections] = useState<Record<string, boolean> | null>(null);
+  const [manualRefreshEnabled, setManualRefreshEnabled] = useState(false);
+  const [syncWarningVisible, setSyncWarningVisible] = useState(false);
   const [intervalMs, setIntervalMsState] = useState(0);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const [nextRefreshAt, setNextRefreshAt] = useState<Date | null>(null);
@@ -33,6 +36,21 @@ export function RefreshProvider({ children }: WithChildren) {
     try {
       const config = await fetchConfig();
       if (config) {
+        const connections = config.instances?.length
+          ? Object.fromEntries(
+              config.instances.map((instance) => [
+                instance.id,
+                instance.lapi_status?.isConnected ?? false,
+              ]),
+            )
+          : { default: config.lapi_status?.isConnected ?? false };
+        setLapiConnections((current) =>
+          current && JSON.stringify(current) === JSON.stringify(connections)
+            ? current
+            : connections,
+        );
+        setManualRefreshEnabled(config.manual_refresh_enabled === true);
+        setSyncWarningVisible(config.sync_warning_visible === true);
         if (config.refresh_interval !== undefined) {
           setIntervalMsState(config.refresh_interval);
         }
@@ -57,6 +75,7 @@ export function RefreshProvider({ children }: WithChildren) {
         }
       }
     } catch (err) {
+      setLapiConnections(null);
       console.error('Failed to load config', err);
     }
   }, []);
@@ -67,7 +86,11 @@ export function RefreshProvider({ children }: WithChildren) {
       void updateConfig();
     }, 0);
 
-    return () => window.clearTimeout(timeoutId);
+    window.addEventListener('manual-refresh-setting-changed', updateConfig);
+    return () => {
+      window.clearTimeout(timeoutId);
+      window.removeEventListener('manual-refresh-setting-changed', updateConfig);
+    };
   }, [updateConfig]);
 
   // Poll more frequently while syncing
@@ -326,8 +349,22 @@ export function RefreshProvider({ children }: WithChildren) {
       refreshSignal,
       isSyncing,
       refreshNow,
+      manualRefreshEnabled,
+      lapiConnections,
+      syncWarningVisible,
     }),
-    [lastUpdated, intervalMs, nextRefreshAt, setIntervalMs, refreshSignal, isSyncing, refreshNow],
+    [
+      lapiConnections,
+      syncWarningVisible,
+      manualRefreshEnabled,
+      lastUpdated,
+      intervalMs,
+      nextRefreshAt,
+      setIntervalMs,
+      refreshSignal,
+      isSyncing,
+      refreshNow,
+    ],
   );
 
   return (

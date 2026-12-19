@@ -452,6 +452,12 @@ describe('Settings authentication methods', () => {
     await user.click(
       within(screen.getByLabelText('Admin Groups').closest('form')!).getByRole('button', { name: 'Add' }),
     );
+    await user.type(screen.getByLabelText('Operator Groups'), 'on-call');
+    await user.click(
+      within(screen.getByLabelText('Operator Groups').closest('form')!).getByRole('button', {
+        name: 'Add',
+      }),
+    );
     await user.selectOptions(screen.getByLabelText('Unmatched OIDC users'), 'admin');
     await user.click(screen.getByRole('button', { name: 'Save' }));
 
@@ -467,6 +473,7 @@ describe('Settings authentication methods', () => {
             oidcScope: 'openid profile groups offline_access',
             oidcGroupsClaim: 'groups',
             oidcAdminGroups: 'Application Admin,security-team',
+            oidcOperatorGroups: 'on-call',
             oidcReadOnlyGroups: 'Application User',
             oidcUnmatchedRole: 'admin',
             oidcEndSession: false,
@@ -593,6 +600,7 @@ describe('Settings authentication methods', () => {
             oidcScope: 'openid profile email',
             oidcGroupsClaim: 'groups',
             oidcAdminGroups: 'admins',
+            oidcOperatorGroups: '',
             oidcReadOnlyGroups: '',
             oidcUnmatchedRole: 'deny',
             oidcBackchannelLogout: true,

@@ -1,12 +1,8 @@
 import crypto from 'node:crypto';
 
-import {
-  generateAuthenticationOptions,
-  generateRegistrationOptions,
-  verifyAuthenticationResponse,
-  verifyRegistrationResponse,
-  type VerifiedAuthenticationResponse,
-  type VerifiedRegistrationResponse,
+import type {
+  VerifiedAuthenticationResponse,
+  VerifiedRegistrationResponse,
 } from '@simplewebauthn/server';
 import { Hono } from 'hono';
 import type { Context } from 'hono';
@@ -15,7 +11,9 @@ import * as jose from 'jose';
 import * as oidcClient from 'openid-client';
 import { generateSecret, generateURI, verify } from 'otplib';
 
+import { readAuthReturnTo } from '../shared/authReturnTo';
 import type { ManagedSettingSource } from '../shared/contracts';
+import { SESSION_ROLE_HEADER } from '../shared/session-role';
 import type { AuditEvent } from './audit-log';
 import { getAppName } from './branding';
 import {
@@ -40,7 +38,7 @@ import type { DatabaseWrite } from './sync-worker-client';
 
 type HonoContext = any;
 type HonoNext = any;
-type Role = 'admin' | 'read-only';
+type Role = 'admin' | 'operator' | 'read-only';
 type AuthMethod = 'password' | 'passkey' | 'oidc';
 type MutableAuthSettingKey =
   | 'disable_password_login'
@@ -50,6 +48,7 @@ type MutableAuthSettingKey =
   | 'oidc_scope'
   | 'oidc_groups_claim'
   | 'oidc_admin_groups'
+  | 'oidc_operator_groups'
   | 'oidc_read_only_groups'
   | 'oidc_unmatched_role'
   | 'oidc_end_session'
@@ -64,6 +63,7 @@ interface EffectiveAuthConfig {
   oidcScope: string;
   oidcGroupsClaim: string;
   oidcAdminGroups: string[];
+  oidcOperatorGroups: string[];
   oidcReadOnlyGroups: string[];
   oidcUnmatchedRole: OidcUnmatchedRole;
   oidcEndSession: boolean;
@@ -74,6 +74,8 @@ interface EffectiveAuthConfig {
 
 export interface OidcRoleConfig {
   oidcAdminGroups: string[];
+  /** Optional so role configs written before the operator role still resolve. */
+  oidcOperatorGroups?: string[];
   oidcReadOnlyGroups: string[];
   oidcUnmatchedRole: OidcUnmatchedRole;
 }
@@ -87,6 +89,11 @@ export interface SessionData {
   passwordChangeRequired?: boolean;
   /** An SSO session on a local account with a linked identity; it cannot touch local credentials. */
   linkedSso?: boolean;
+  /**
+   * The configured instances this session may see, in configuration order. Unset means every
+   * instance; administrators are never limited. An empty list leaves the account without access.
+   */
+  instanceScope?: string[];
 }
 
 /** A link started from a local session, on its way through the identity provider. */
@@ -118,11 +125,36 @@ export interface DashboardAuth {
   ensureAuth: (context: HonoContext, next: HonoNext) => Promise<Response | void>;
   registerRoutes: (app: Hono) => void;
   getSession: (context: HonoContext) => SessionData | null;
-  getPermissions: (context: HonoContext) => {
-    mode: Role;
-    can_manage_enforcement: boolean;
-    can_manage_settings: boolean;
-  };
+  getPermissions: (context: HonoContext) => DashboardPermissions;
+}
+
+/**
+ * Reads a stored instance scope. Only a database NULL means every instance. A stored value that is
+ * not a JSON list of strings is reported as invalid and grants no instance, so a damaged
+ * restriction can never widen an account's access.
+ */
+export function parseStoredInstanceScope(value: string | null | undefined): {
+  scope: string[] | null;
+  invalid?: true;
+} {
+  if (value === null || value === undefined) return { scope: null };
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (Array.isArray(parsed) && parsed.every((entry) => typeof entry === 'string'))
+      return { scope: parsed };
+  } catch {
+    // Reported below like any other value that is not a list of instance IDs.
+  }
+  return { scope: [], invalid: true };
+}
+
+export interface DashboardPermissions {
+  mode: Role;
+  /** Adds decisions, deletes alerts, and runs bulk deletions and cleanups. */
+  can_manage_enforcement: boolean;
+  /** Deletes one decision at a time; operators can, read-only users cannot. */
+  can_delete_decision: boolean;
+  can_manage_settings: boolean;
 }
 
 const SESSION_COOKIE = 'crowdsec_web_ui_session';
@@ -135,6 +167,7 @@ const OIDC_STATE_COOKIE = 'crowdsec_web_ui_oidc_state';
 const OIDC_NONCE_COOKIE = 'crowdsec_web_ui_oidc_nonce';
 const OIDC_PKCE_COOKIE = 'crowdsec_web_ui_oidc_pkce';
 const OIDC_REDIRECT_COOKIE = 'crowdsec_web_ui_oidc_redirect_uri';
+const OIDC_RETURN_TO_COOKIE = 'crowdsec_web_ui_oidc_return_to';
 const OIDC_ID_TOKEN_COOKIE = 'crowdsec_web_ui_oidc_id_token';
 const OIDC_LINK_INTENT_COOKIE = 'crowdsec_web_ui_oidc_link_intent';
 const OIDC_LINK_PENDING_COOKIE = 'crowdsec_web_ui_oidc_link_pending';
@@ -227,7 +260,7 @@ function isLinkedAccount(user: AuthUserRow | null | undefined): boolean {
 
 /** The access a linked account's SSO sign-ins get; a missing value never grants admin. */
 function normalizeLinkedSsoRole(value: string | null | undefined): Role {
-  return value === 'admin' ? 'admin' : 'read-only';
+  return parseRole(value) ?? 'read-only';
 }
 
 function summarizeOidcLink(user: AuthUserRow): {
@@ -249,7 +282,7 @@ function summarizeOidcLink(user: AuthUserRow): {
 }
 
 function parseRole(value: unknown): Role | null {
-  return value === 'admin' || value === 'read-only' ? value : null;
+  return value === 'admin' || value === 'operator' || value === 'read-only' ? value : null;
 }
 
 function readClaimGroups(claims: Record<string, unknown>, claimName: string): string[] {
@@ -281,7 +314,9 @@ function formatCsvList(value: string | undefined): string {
 
 export function resolveOidcRole(config: OidcRoleConfig, groups: string[]): Role | null {
   const groupSet = new Set(groups);
+  // The most privileged matching group wins.
   if (config.oidcAdminGroups.some((group) => groupSet.has(group))) return 'admin';
+  if ((config.oidcOperatorGroups ?? []).some((group) => groupSet.has(group))) return 'operator';
   if (config.oidcReadOnlyGroups.some((group) => groupSet.has(group))) return 'read-only';
   if (config.oidcUnmatchedRole === 'deny') return null;
   return config.oidcUnmatchedRole;
@@ -569,7 +604,7 @@ function verifySessionToken(
     };
     if (!payload.exp || payload.exp < Math.floor(Date.now() / 1000)) return null;
     if (typeof payload.userId !== 'number' || typeof payload.username !== 'string') return null;
-    const role: Role = payload.role === 'read-only' ? 'read-only' : 'admin';
+    const role: Role = parseRole(payload.role) ?? 'admin';
     const authMethod =
       payload.authMethod === 'password' ||
       payload.authMethod === 'passkey' ||
@@ -617,12 +652,16 @@ function verifySessionToken(
   }
 }
 
+/** Passkey support is only needed once someone uses a passkey, so it is loaded on demand. */
+const loadWebAuthn = () => import('@simplewebauthn/server');
+
 async function createRegistrationOptions(
   user: SessionData,
   database: CrowdsecDatabase,
   rpID: string,
 ) {
   const existingCredentials = database.listWebAuthnCredentialsByUser(user.userId);
+  const { generateRegistrationOptions } = await loadWebAuthn();
   return generateRegistrationOptions({
     rpName: getAppName(database),
     rpID,
@@ -643,6 +682,7 @@ async function verifyRegistration(
   expectedOrigin: string,
   rpID: string,
 ): Promise<VerifiedRegistrationResponse> {
+  const { verifyRegistrationResponse } = await loadWebAuthn();
   return verifyRegistrationResponse({
     response: credential as Parameters<typeof verifyRegistrationResponse>[0]['response'],
     expectedChallenge,
@@ -664,6 +704,7 @@ async function createAuthenticationOptions(
     }
   }
 
+  const { generateAuthenticationOptions } = await loadWebAuthn();
   return generateAuthenticationOptions({
     rpID,
     allowCredentials:
@@ -685,6 +726,7 @@ async function verifyAuthentication(
     signCount: number;
   },
 ): Promise<VerifiedAuthenticationResponse> {
+  const { verifyAuthenticationResponse } = await loadWebAuthn();
   return verifyAuthenticationResponse({
     response: credential as Parameters<typeof verifyAuthenticationResponse>[0]['response'],
     expectedChallenge,
@@ -929,11 +971,14 @@ export function createDashboardAuth(options: {
   database: CrowdsecDatabase;
   basePath: string;
   instanceReadOnly: boolean;
+  /** IDs of the configured CrowdSec instances, in configuration order. */
+  instanceIds?: readonly string[];
   writeDatabase?: DatabaseWrite;
   configEnvironmentOverrides?: readonly ConfigEnvironmentOverride[];
   recordAudit?: (context: HonoContext, event: AuditEvent) => void;
 }): DashboardAuth {
   const { config, database, basePath, instanceReadOnly } = options;
+  const configuredInstanceIds = [...(options.instanceIds ?? [])];
   const enabled = config.enabled ?? !database.isAuthMigrationDefaultDisabled();
   const cookiePath = getCookiePath(basePath);
   const sessionSecret = resolveSessionSecret(database, config.sessionSecret);
@@ -1083,6 +1128,10 @@ export function createDashboardAuth(options: {
         'groups',
       oidcAdminGroups: parseCsvList(
         readOidcSetting('oidcAdminGroups', 'oidc_admin_groups') ?? config.oidcAdminGroups.join(','),
+      ),
+      oidcOperatorGroups: parseCsvList(
+        readOidcSetting('oidcOperatorGroups', 'oidc_operator_groups') ??
+          config.oidcOperatorGroups.join(','),
       ),
       oidcReadOnlyGroups: parseCsvList(
         readOidcSetting('oidcReadOnlyGroups', 'oidc_read_only_groups') ??
@@ -1401,16 +1450,61 @@ export function createDashboardAuth(options: {
     }
     if (session.authMethod === 'passkey' && user.auth_provider === 'oidc' && !user.password_hash)
       return null;
+    const role = linkedSso ? normalizeLinkedSsoRole(user.oidc_role) : user.role;
+    const instanceScope = resolveInstanceScope(user, role);
     return {
       userId: user.id,
       username: user.username,
-      role: linkedSso ? normalizeLinkedSsoRole(user.oidc_role) : user.role,
+      role,
       authMethod: session.authMethod,
       ...(session.authMethod === 'password' && user.password_change_required
         ? { passwordChangeRequired: true }
         : {}),
       ...(linkedSso ? { linkedSso } : {}),
+      ...(instanceScope ? { instanceScope } : {}),
     };
+  }
+
+  // Instances removed from the configuration drop out of a stored scope. A stored scope stays a
+  // limit even when it names every configured instance, so removing an instance from the
+  // configuration, or adding one, never widens what the account may see.
+  function resolveInstanceScope(
+    user: Pick<AuthUserRow, 'id' | 'username' | 'instance_scope_json'>,
+    role: Role,
+  ): string[] | undefined {
+    if (role === 'admin') return undefined;
+    const { scope, invalid } = parseStoredInstanceScope(user.instance_scope_json);
+    if (invalid) warnInvalidInstanceScope(user);
+    if (!scope) return undefined;
+    return configuredInstanceIds.filter((id) => scope.includes(id));
+  }
+
+  // Sessions are resolved on every request; each damaged value is reported once.
+  const reportedInvalidInstanceScopes = new Set<string>();
+  function warnInvalidInstanceScope(
+    user: Pick<AuthUserRow, 'id' | 'username' | 'instance_scope_json'>,
+  ): void {
+    const key = `${user.id}\u0000${user.instance_scope_json}`;
+    if (reportedInvalidInstanceScopes.has(key)) return;
+    reportedInvalidInstanceScopes.add(key);
+    console.warn(
+      `User "${user.username}" has an invalid stored instance scope and is denied every CrowdSec instance until an administrator sets its instance access again.`,
+    );
+  }
+
+  // Validates an instance scope from the user API: null for every instance, or configured IDs.
+  function parseInstanceScopeInput(value: unknown): { scope: string[] | null } | { error: string } {
+    if (value === null) return { scope: null };
+    if (!Array.isArray(value) || !value.every((entry) => typeof entry === 'string')) {
+      return { error: 'instanceScope must be null or a list of instance IDs' };
+    }
+    const unknown = value.filter((id) => !configuredInstanceIds.includes(id));
+    if (unknown.length > 0) return { error: `Unknown CrowdSec instance: ${unknown.join(', ')}` };
+    const scope = configuredInstanceIds.filter((id) => value.includes(id));
+    if (scope.length === 0) return { error: 'Choose at least one CrowdSec instance' };
+    // A list stays a limit even when it names every configured instance: only null, the
+    // "All instances" choice, gives instances added later and the instance-wide notifications.
+    return { scope };
   }
 
   function refreshSessionIfNeeded(context: HonoContext, session: SessionData): void {
@@ -1431,13 +1525,15 @@ export function createDashboardAuth(options: {
     }
   }
 
-  function getPermissions(context: HonoContext) {
+  function getPermissions(context: HonoContext): DashboardPermissions {
     const session = getSession(context);
-    const readOnly = instanceReadOnly || session?.role === 'read-only';
+    // Read-only mode turns every role into a viewer. A missing session also gets no write access.
+    const mode: Role = instanceReadOnly || !session ? 'read-only' : session.role;
     return {
-      mode: readOnly ? ('read-only' as const) : ('admin' as const),
-      can_manage_enforcement: !readOnly,
-      can_manage_settings: !readOnly,
+      mode,
+      can_manage_enforcement: mode === 'admin',
+      can_delete_decision: mode === 'admin' || mode === 'operator',
+      can_manage_settings: mode === 'admin',
     };
   }
 
@@ -1451,9 +1547,16 @@ export function createDashboardAuth(options: {
     if (!session) {
       return context.json({ error: 'Unauthorized' }, 401);
     }
+    context.header(SESSION_ROLE_HEADER, session.role);
     if (session.passwordChangeRequired) {
       return context.json(
         { error: 'Change your password to continue', code: 'PASSWORD_CHANGE_REQUIRED' },
+        403,
+      );
+    }
+    if (session.instanceScope?.length === 0) {
+      return context.json(
+        { error: 'No CrowdSec instance is assigned to this account', code: 'NO_INSTANCE_ACCESS' },
         403,
       );
     }
@@ -1479,9 +1582,17 @@ export function createDashboardAuth(options: {
   }
 
   // Display preferences each user saves for themselves; the browser applies them after sign-in.
-  function getPersonalPreferences(userId: number): { language?: string; font?: string } {
-    const { language, font } = database.getUserPreferences(userId);
-    return { ...(language ? { language } : {}), ...(font ? { font } : {}) };
+  function getPersonalPreferences(userId: number): {
+    language?: string;
+    font?: string;
+    theme?: string;
+  } {
+    const { language, font, theme } = database.getUserPreferences(userId);
+    return {
+      ...(language ? { language } : {}),
+      ...(font ? { font } : {}),
+      ...(theme ? { theme } : {}),
+    };
   }
 
   function passwordChangeRequiredResponse(context: HonoContext): Response {
@@ -1521,12 +1632,15 @@ export function createDashboardAuth(options: {
     return null;
   }
 
-  function setOidcLinkCookie(
+  function setOidcTransactionCookie(
     context: HonoContext,
     name: string,
-    value: OidcLinkIntent | OidcLinkPending,
+    value:
+      | OidcLinkIntent
+      | OidcLinkPending
+      | { purpose: 'oidc-return-to'; state: string; returnTo: string; exp: number },
   ): void {
-    // Lax: both cookies must come back with the redirect from the identity provider.
+    // Lax: transaction cookies must come back with the redirect from the identity provider.
     setShortCookie(
       context,
       name,
@@ -1535,7 +1649,7 @@ export function createDashboardAuth(options: {
     );
   }
 
-  function readOidcLinkCookie(
+  function readOidcTransactionCookie(
     context: HonoContext,
     name: string,
     purpose: string,
@@ -1558,14 +1672,18 @@ export function createDashboardAuth(options: {
     context: HonoContext,
     state: string | undefined,
   ): OidcLinkIntent | null {
-    const intent = readOidcLinkCookie(context, OIDC_LINK_INTENT_COOKIE, 'oidc-link-intent');
+    const intent = readOidcTransactionCookie(context, OIDC_LINK_INTENT_COOKIE, 'oidc-link-intent');
     // A sign-in started after this link replaced the state, so it stays a sign-in.
     return intent && state && intent.state === state ? (intent as unknown as OidcLinkIntent) : null;
   }
 
   // The pending link of this account; a changed session version invalidates it.
   function readOidcLinkPending(context: HonoContext, user: AuthUserRow): OidcLinkPending | null {
-    const pending = readOidcLinkCookie(context, OIDC_LINK_PENDING_COOKIE, 'oidc-link-pending');
+    const pending = readOidcTransactionCookie(
+      context,
+      OIDC_LINK_PENDING_COOKIE,
+      'oidc-link-pending',
+    );
     return pending && pending.userId === user.id && pending.sessionVersion === user.session_version
       ? (pending as unknown as OidcLinkPending)
       : null;
@@ -1591,8 +1709,11 @@ export function createDashboardAuth(options: {
   function oidcLoginErrorUrl(
     context: HonoContext,
     reason: 'expired' | 'failed' | 'denied' | 'unavailable',
+    returnTo?: string | null,
   ): string {
-    return `${getPublicOrigin(context)}${basePath}/login?oidcError=${reason}`;
+    const params = new URLSearchParams({ oidcError: reason });
+    if (returnTo) params.set('returnTo', returnTo);
+    return `${getPublicOrigin(context)}${basePath}/login?${params}`;
   }
 
   // The provider confirmed an identity for a link in progress. Nothing changes yet: the identity
@@ -1624,7 +1745,7 @@ export function createDashboardAuth(options: {
       if (!isOidcOnlyAccount(owner)) return oidcLinkOutcomeUrl(context, 'taken');
       if (owner.disabled) return oidcLinkOutcomeUrl(context, 'disabled');
     }
-    setOidcLinkCookie(context, OIDC_LINK_PENDING_COOKIE, {
+    setOidcTransactionCookie(context, OIDC_LINK_PENDING_COOKIE, {
       purpose: 'oidc-link-pending',
       attempt: crypto.randomUUID(),
       userId: user.id,
@@ -1686,8 +1807,16 @@ export function createDashboardAuth(options: {
       createdAt: user.created_at,
       lastLoginAt: user.last_login_at,
       lastLoginMethod: user.last_login_method,
+      // The instances the account is limited to, or null for every instance. Unused for administrators.
+      instanceScope: storedScopeForDisplay(user.instance_scope_json),
       current: user.id === session.userId,
     };
+  }
+
+  // An invalid stored scope shows as an empty list: the account sees nothing until it is set again.
+  function storedScopeForDisplay(stored: string | null): string[] | null {
+    const { scope } = parseStoredInstanceScope(stored);
+    return scope ? configuredInstanceIds.filter((id) => scope.includes(id)) : null;
   }
 
   function recordUserAudit(
@@ -1786,6 +1915,11 @@ export function createDashboardAuth(options: {
       if (username.length > 128 || password.length > 1024)
         return context.json({ error: 'Username or password is too long' }, 400);
       if (!role) return context.json({ error: 'Invalid role' }, 400);
+      const instanceScope =
+        body && 'instanceScope' in body
+          ? parseInstanceScopeInput(body.instanceScope)
+          : { scope: null };
+      if ('error' in instanceScope) return context.json({ error: instanceScope.error }, 400);
       const passwordError = validatePassword(password);
       if (passwordError) return context.json({ error: passwordError }, 400);
 
@@ -1800,11 +1934,15 @@ export function createDashboardAuth(options: {
           passwordChangeRequired: body?.requirePasswordChange !== false,
           // Automatic linking only covers accounts that existed before it was turned on.
           oidcAutoLinkBlocked: getEffectiveConfig().oidcAutoLinkUsername,
+          instanceScope: instanceScope.scope,
         });
         return database.getAuthUserById(userId)!;
       });
       if (!user) return context.json({ error: 'A user with this username already exists' }, 409);
-      recordUserAudit(context, 'user.create', user, { target_role: user.role });
+      recordUserAudit(context, 'user.create', user, {
+        target_role: user.role,
+        ...(instanceScope.scope ? { target_instance_scope: instanceScope.scope } : {}),
+      });
       return context.json({ status: 'ok', user: serializeUser(user, session) }, 201);
     });
 
@@ -1817,6 +1955,10 @@ export function createDashboardAuth(options: {
       if (role === null) return context.json({ error: 'Invalid role' }, 400);
       if ('disabled' in body && typeof body.disabled !== 'boolean')
         return context.json({ error: 'Invalid disabled value' }, 400);
+      const instanceScope =
+        'instanceScope' in body ? parseInstanceScopeInput(body.instanceScope) : undefined;
+      if (instanceScope && 'error' in instanceScope)
+        return context.json({ error: instanceScope.error }, 400);
       const disabled = typeof body.disabled === 'boolean' ? body.disabled : undefined;
 
       const result = await writeDatabase((): UserMutation => {
@@ -1825,7 +1967,7 @@ export function createDashboardAuth(options: {
         const { user } = managed;
         const losesAdmin =
           isActiveAdmin(user) &&
-          ((role === 'read-only' && user.role === 'admin') || disabled === true);
+          ((role !== undefined && role !== 'admin' && user.role === 'admin') || disabled === true);
         if (losesAdmin && isLastActiveAdmin(user)) {
           return { error: 'At least one active administrator is required', status: 400 };
         }
@@ -1839,6 +1981,7 @@ export function createDashboardAuth(options: {
         database.transaction<void>(() => {
           if (role) database.updateAuthUserRole(user.id, role);
           if (disabled !== undefined) database.setAuthUserDisabled(user.id, disabled);
+          if (instanceScope) database.updateAuthUserInstanceScope(user.id, instanceScope.scope);
         })(undefined);
         return { user: database.getAuthUserById(user.id)! };
       });
@@ -1847,6 +1990,7 @@ export function createDashboardAuth(options: {
       recordUserAudit(context, 'user.update', user, {
         ...(role ? { target_role: role } : {}),
         ...(disabled !== undefined ? { disabled } : {}),
+        ...(instanceScope ? { target_instance_scope: instanceScope.scope ?? 'all' } : {}),
       });
       return context.json({ status: 'ok', user: serializeUser(user, session) });
     });
@@ -1972,6 +2116,13 @@ export function createDashboardAuth(options: {
   function registerRoutes(app: Hono): void {
     const auth = new Hono();
 
+    // These routes check the session themselves instead of using ensureAuth.
+    auth.use('*', async (context, next) => {
+      const session = enabled ? getSession(context) : null;
+      if (session) context.header(SESSION_ROLE_HEADER, session.role);
+      await next();
+    });
+
     auth.get('/status', (context) => {
       const session = getSession(context);
       const user = session ? database.getAuthUserById(session.userId) : null;
@@ -1990,6 +2141,8 @@ export function createDashboardAuth(options: {
         // An SSO session on a linked account cannot manage the local credentials.
         totpEnabled: isTotpEnabled(user) && !session?.linkedSso,
         passwordChangeRequired: Boolean(session?.passwordChangeRequired),
+        // The account is limited to instances that are no longer configured, so it can open nothing.
+        noInstanceAccess: session?.instanceScope?.length === 0,
         preferences: enabled && session ? getPersonalPreferences(session.userId) : null,
       });
     });
@@ -2154,6 +2307,7 @@ export function createDashboardAuth(options: {
         oidcScope: effectiveConfig.oidcScope,
         oidcGroupsClaim: effectiveConfig.oidcGroupsClaim,
         oidcAdminGroups: effectiveConfig.oidcAdminGroups.join(','),
+        oidcOperatorGroups: effectiveConfig.oidcOperatorGroups.join(','),
         oidcReadOnlyGroups: effectiveConfig.oidcReadOnlyGroups.join(','),
         oidcUnmatchedRole: effectiveConfig.oidcUnmatchedRole,
         oidcEndSession: effectiveConfig.oidcEndSession,
@@ -2223,6 +2377,7 @@ export function createDashboardAuth(options: {
       }
       for (const [field, key] of [
         ['oidcAdminGroups', 'oidc_admin_groups'],
+        ['oidcOperatorGroups', 'oidc_operator_groups'],
         ['oidcReadOnlyGroups', 'oidc_read_only_groups'],
       ] as const) {
         if (field in body)
@@ -2322,6 +2477,7 @@ export function createDashboardAuth(options: {
           oidcScope: effectiveConfig.oidcScope,
           oidcGroupsClaim: effectiveConfig.oidcGroupsClaim,
           oidcAdminGroups: effectiveConfig.oidcAdminGroups.join(','),
+          oidcOperatorGroups: effectiveConfig.oidcOperatorGroups.join(','),
           oidcReadOnlyGroups: effectiveConfig.oidcReadOnlyGroups.join(','),
           oidcUnmatchedRole: effectiveConfig.oidcUnmatchedRole,
           oidcEndSession: effectiveConfig.oidcEndSession,
@@ -2727,18 +2883,40 @@ export function createDashboardAuth(options: {
 
     auth.get('/oidc/login', async (context) => {
       if (!enabled || !oidc.enabled) return context.json({ error: 'OIDC not configured' }, 400);
-      return context.redirect((await beginOidcRedirect(context)).url);
+      const { url, state } = await beginOidcRedirect(context);
+      const returnTo = readAuthReturnTo(context.req.query('returnTo'));
+      if (returnTo) {
+        setOidcTransactionCookie(context, OIDC_RETURN_TO_COOKIE, {
+          purpose: 'oidc-return-to',
+          state,
+          returnTo,
+          exp: Math.floor(Date.now() / 1000) + OIDC_LINK_MAX_AGE_SECONDS,
+        });
+      } else {
+        deleteCookie(context, OIDC_RETURN_TO_COOKIE, { path: cookiePath });
+      }
+      return context.redirect(url);
     });
 
     auth.get('/oidc/callback', async (context) => {
       // The callback is always a browser navigation, so every outcome redirects to a page.
       if (!enabled) return context.json({ error: 'OIDC not configured' }, 400);
-      if (!oidc.enabled) return context.redirect(oidcLoginErrorUrl(context, 'unavailable'));
       const nonce = getCookie(context, OIDC_NONCE_COOKIE);
       const state = getCookie(context, OIDC_STATE_COOKIE);
       const codeVerifier = getCookie(context, OIDC_PKCE_COOKIE);
       const redirectUri = getCookie(context, OIDC_REDIRECT_COOKIE);
       const linkIntent = readOidcLinkIntent(context, state);
+      const returnCookie = readOidcTransactionCookie(
+        context,
+        OIDC_RETURN_TO_COOKIE,
+        'oidc-return-to',
+      );
+      const returnTo =
+        state && context.req.query('state') === state && returnCookie?.state === state
+          ? readAuthReturnTo(
+              typeof returnCookie.returnTo === 'string' ? returnCookie.returnTo : null,
+            )
+          : null;
       // The login transaction is single-use, whether or not this callback succeeds.
       for (const name of [
         OIDC_STATE_COOKIE,
@@ -2746,17 +2924,22 @@ export function createDashboardAuth(options: {
         OIDC_PKCE_COOKIE,
         OIDC_REDIRECT_COOKIE,
         OIDC_LINK_INTENT_COOKIE,
+        OIDC_RETURN_TO_COOKIE,
       ]) {
         deleteCookie(context, name, { path: cookiePath });
       }
+      if (!oidc.enabled)
+        return context.redirect(oidcLoginErrorUrl(context, 'unavailable', returnTo));
       // Only the browser that started the login may finish it, so no one can sign it in with their own code.
       // A reload, the back button or a slow provider also arrives here: a signed-in browser goes to the
       // dashboard, any other starts again from the login page.
       if (!nonce || !state || !codeVerifier || !redirectUri) {
         if (getSession(context))
-          return context.redirect(`${getPublicOrigin(context)}${basePath || '/'}`);
+          return context.redirect(
+            `${getPublicOrigin(context)}${returnTo ? `${basePath}${returnTo}` : basePath || '/'}`,
+          );
         console.info('OIDC callback without a login transaction; the sign-in has to start again');
-        return context.redirect(oidcLoginErrorUrl(context, 'expired'));
+        return context.redirect(oidcLoginErrorUrl(context, 'expired', returnTo));
       }
 
       try {
@@ -2767,7 +2950,7 @@ export function createDashboardAuth(options: {
         if (!result) {
           if (linkIntent) return context.redirect(oidcLinkOutcomeUrl(context, 'failed'));
           recordSignInFailureAudit(context, undefined, 'oidc', 'failed');
-          return context.redirect(oidcLoginErrorUrl(context, 'failed'));
+          return context.redirect(oidcLoginErrorUrl(context, 'failed', returnTo));
         }
         // A link in progress must not sign in, create an account or end sessions.
         if (linkIntent)
@@ -2781,7 +2964,7 @@ export function createDashboardAuth(options: {
           recordSignInFailureAudit(context, result.username, 'oidc', 'denied', {
             issuer: result.issuer,
           });
-          return context.redirect(oidcLoginErrorUrl(context, 'denied'));
+          return context.redirect(oidcLoginErrorUrl(context, 'denied', returnTo));
         }
         const oidcUser: OidcUserUpsertParams = {
           username: result.username,
@@ -2813,7 +2996,7 @@ export function createDashboardAuth(options: {
             target_user_id: user.id,
             issuer: result.issuer,
           });
-          return context.redirect(oidcLoginErrorUrl(context, 'denied'));
+          return context.redirect(oidcLoginErrorUrl(context, 'denied', returnTo));
         }
         createSession(context, user, 'oidc', undefined, result.sessionId);
         recordSignInAudit(context, user, 'oidc');
@@ -2830,12 +3013,14 @@ export function createDashboardAuth(options: {
         } else {
           deleteCookie(context, OIDC_ID_TOKEN_COOKIE, { path: cookiePath });
         }
-        return context.redirect(`${getPublicOrigin(context)}${basePath || '/'}`);
+        return context.redirect(
+          `${getPublicOrigin(context)}${returnTo ? `${basePath}${returnTo}` : basePath || '/'}`,
+        );
       } catch (error) {
         console.error('OIDC callback error:', error);
         if (linkIntent) return context.redirect(oidcLinkOutcomeUrl(context, 'failed'));
         recordSignInFailureAudit(context, undefined, 'oidc', 'failed');
-        return context.redirect(oidcLoginErrorUrl(context, 'failed'));
+        return context.redirect(oidcLoginErrorUrl(context, 'failed', returnTo));
       }
     });
 
@@ -2879,8 +3064,9 @@ export function createDashboardAuth(options: {
       try {
         // Asks the provider for a fresh sign-in where it supports that, so an SSO session
         // left open in this browser is not linked by accident.
+        deleteCookie(context, OIDC_RETURN_TO_COOKIE, { path: cookiePath });
         const { url, state } = await beginOidcRedirect(context, 'login');
-        setOidcLinkCookie(context, OIDC_LINK_INTENT_COOKIE, {
+        setOidcTransactionCookie(context, OIDC_LINK_INTENT_COOKIE, {
           purpose: 'oidc-link-intent',
           userId: user.id,
           sessionVersion: user.session_version,

@@ -1,28 +1,17 @@
 import { Choropleth, type ChoroplethBoundFeature } from '@nivo/geo';
 import { geoNaturalEarth1 } from 'd3-geo';
 import {
-  Gavel,
-  Globe,
-  MapPin,
-  RotateCcw,
-  Server,
-  ShieldAlert,
-  ShieldCheck,
-  TriangleAlert,
   ZoomIn,
   ZoomOut,
+  RotateCcw,
+  ShieldAlert,
+  Gavel,
+  MapPin,
+  ShieldCheck,
+  Server,
+  TriangleAlert,
 } from 'lucide-react';
-import {
-  createContext,
-  useCallback,
-  useContext,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type RefObject,
-} from 'react';
+import { useState, useEffect, useMemo, useRef, useLayoutEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import {
   TransformWrapper,
@@ -52,11 +41,13 @@ const MAP_ALLOWLIST_LAYER_STORAGE_KEY = 'crowdsec-web-ui:dashboard:map-allowlist
 const MAP_INSTANCE_LAYER_STORAGE_KEY = 'crowdsec-web-ui:dashboard:map-instance-layer-enabled';
 // Attack, allowlist and instance dots share one size.
 const MAP_MARKER_RADIUS = 3;
-const ATTACK_MARKER_COLOR = '#dc2626';
+// Lowest to highest alert intensity.
+const COUNTRY_ALERT_COLORS = ['#ffa59c', '#ff8a81', '#ff6b63', '#f94a4b', '#e32934', '#bd1026'];
+const ATTACK_MARKER_COLOR = '#e00018';
 const ALLOWLIST_MARKER_COLOR = '#16a34a';
-const ALLOWLIST_FLAGGED_RING_COLOR = '#dc2626';
-const INSTANCE_MARKER_COLOR = '#1d4ed8';
-const ATTACK_MARKER_PULSE_COLOR = '#7f1d1d';
+const ALLOWLIST_FLAGGED_RING_COLOR = ATTACK_MARKER_COLOR;
+const INSTANCE_MARKER_COLOR = '#215dd6';
+const ATTACK_MARKER_PULSE_COLOR = '#b50920';
 const ALLOWLIST_MARKER_PULSE_COLOR = '#14532d';
 const INSTANCE_MARKER_PULSE_COLOR = '#1e3a8a';
 const MAX_CONCURRENT_MARKER_PULSES = 25;
@@ -223,7 +214,7 @@ function MapLayerToggle({
       type="button"
       aria-pressed={enabled}
       onClick={onToggle}
-      className={`flex items-center gap-1.5 rounded border bg-white/90 px-2 py-1 text-[11px] font-medium shadow-sm dark:border-gray-600 dark:bg-gray-800/90 ${enabled ? 'text-gray-700 dark:text-gray-200' : 'text-gray-400 line-through dark:text-gray-500'}`}
+      className={`flex items-center gap-1.5 rounded-md border border-gray-200 px-2 py-1.5 text-xs font-medium hover:bg-gray-50 dark:border-gray-600 dark:hover:bg-gray-700 ${enabled ? 'text-gray-700 dark:text-gray-200' : 'text-gray-400 line-through dark:text-gray-500'}`}
     >
       <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: color }} />
       {label}
@@ -542,276 +533,19 @@ function loadGeoFeatures(): Promise<GeoFeature[]> {
   return geoFeaturesPromise;
 }
 
+/**
+ * Alert counts are heavily skewed towards a few countries, so a linear scale would put
+ * nearly every other country into the lowest color step. A log scale spreads them out.
+ */
+function getAlertIntensity(count: number, maxCount: number): number {
+  if (count <= 0 || maxCount <= 0) return 0;
+  return Math.log1p(count) / Math.log1p(maxCount);
+}
+
 function getFeatureCountryCode(feature: ChoroplethBoundFeature): string {
   const dataId = feature.data && typeof feature.data.id === 'string' ? feature.data.id : '';
   const featureId = 'id' in feature && typeof feature.id === 'string' ? feature.id : '';
   return (dataId || featureId).toUpperCase();
-}
-
-interface MapTooltipModel {
-  tooltipEnabled: boolean;
-  tooltipRef: RefObject<HTMLDivElement | null>;
-  tooltipPositionRef: RefObject<TooltipPosition>;
-  selectedCountry: string | null;
-  hoveredAttackMarker: AttackMarker | null;
-  hoveredLayerMarker: LayerMarker | null;
-  language: ReturnType<typeof useI18n>['language'];
-  simulationsEnabled: boolean;
-  t: ReturnType<typeof useI18n>['t'];
-}
-
-const MapTooltipContext = createContext<MapTooltipModel | null>(null);
-
-function placeTooltip(node: HTMLDivElement, x: number, y: number) {
-  node.style.left = `${x}px`;
-  node.style.top = `${y}px`;
-}
-
-function MapTooltip({ feature }: { feature: ChoroplethBoundFeature }) {
-  const model = useContext(MapTooltipContext);
-  const tooltipNodeRef = model?.tooltipRef;
-  const tooltipPointRef = model?.tooltipPositionRef;
-  useLayoutEffect(() => {
-    const node = tooltipNodeRef?.current;
-    const position = tooltipPointRef?.current;
-    if (!node || !position) return;
-    placeTooltip(node, position.x, position.y);
-  }, [tooltipNodeRef, tooltipPointRef]);
-
-  if (!model || !feature || !model.tooltipEnabled) return null;
-
-  const {
-    tooltipRef,
-    selectedCountry,
-    hoveredAttackMarker,
-    hoveredLayerMarker,
-    language,
-    simulationsEnabled,
-    t,
-  } = model;
-  const featureId = getFeatureCountryCode(feature);
-  const isDimmedByCountryFilter = selectedCountry !== null && selectedCountry !== featureId;
-  const showMetricRows =
-    !isDimmedByCountryFilter && (feature.data !== undefined || selectedCountry === featureId);
-  const approximateLocation = hoveredAttackMarker
-    ? [
-        hoveredAttackMarker.city,
-        hoveredAttackMarker.region,
-        getCountryName(hoveredAttackMarker.countryCode, language),
-      ]
-        .reduce<string[]>((parts, part) => {
-          if (
-            part &&
-            !parts.some(
-              (current) => current.toLocaleLowerCase(language) === part.toLocaleLowerCase(language),
-            )
-          ) {
-            parts.push(part);
-          }
-          return parts;
-        }, [])
-        .join(', ')
-    : '';
-  const layerLocation = hoveredLayerMarker
-    ? formatLocation(
-        [
-          hoveredLayerMarker.data.city,
-          hoveredLayerMarker.data.region,
-          getCountryName(hoveredLayerMarker.data.countryCode, language),
-        ],
-        language,
-      )
-    : '';
-
-  return createPortal(
-    <div
-      ref={tooltipRef}
-      data-testid="world-map-tooltip"
-      className="pointer-events-none fixed z-[99999] max-w-[260px] rounded-lg border border-gray-200 bg-white p-3 text-sm text-gray-900 shadow-xl max-[799px]:hidden dark:border-gray-700 dark:bg-gray-800 dark:text-gray-100"
-    >
-      <div
-        className={`flex items-center gap-2 font-medium ${showMetricRows || hoveredAttackMarker || hoveredLayerMarker ? 'mb-2' : ''}`}
-      >
-        <CountryFlag code={featureId} />
-        <span className="min-w-0">
-          {getCountryName(featureId, language) ?? feature.label ?? featureId}
-        </span>
-      </div>
-      {showMetricRows && (
-        <>
-          <div className="flex items-center gap-2">
-            <ShieldAlert className="h-4 w-4" style={{ color: DASHBOARD_COLORS.liveAlerts }} />
-            <span className="whitespace-nowrap" style={{ color: DASHBOARD_COLORS.liveAlerts }}>
-              {t('components.worldMap.alerts')}:{' '}
-              {Number(feature.data?.liveCount || 0).toLocaleString()}
-              {hoveredAttackMarker && (
-                <>
-                  {' '}
-                  ({t('components.worldMap.locationCount', { count: hoveredAttackMarker.count })})
-                </>
-              )}
-            </span>
-          </div>
-          <div className="mt-1 flex items-center gap-2">
-            <Gavel className="h-4 w-4" style={{ color: DASHBOARD_COLORS.liveDecisions }} />
-            <span style={{ color: DASHBOARD_COLORS.liveDecisions }}>
-              {t('components.dashboardCharts.decisions')}:{' '}
-              {Number(feature.data?.liveDecisionCount || 0).toLocaleString()} (
-              {Number(feature.data?.activeLiveDecisionCount || 0).toLocaleString()}{' '}
-              {t('common.active').toLocaleLowerCase(language)})
-            </span>
-          </div>
-          {simulationsEnabled && Number(feature.data?.simulatedCount || 0) > 0 && (
-            <div className="mt-1 flex items-center gap-2">
-              <ShieldAlert
-                className="h-4 w-4"
-                style={{ color: DASHBOARD_COLORS.simulatedAlerts }}
-              />
-              <span style={{ color: DASHBOARD_COLORS.simulatedAlerts }}>
-                {t('components.worldMap.simulationAlerts')}:{' '}
-                {Number(feature.data?.simulatedCount || 0).toLocaleString()}
-              </span>
-            </div>
-          )}
-          {simulationsEnabled && Number(feature.data?.simulatedDecisionCount || 0) > 0 && (
-            <div className="mt-1 flex items-center gap-2">
-              <Gavel className="h-4 w-4" style={{ color: DASHBOARD_COLORS.simulatedDecisions }} />
-              <span style={{ color: DASHBOARD_COLORS.simulatedDecisions }}>
-                {t('components.dashboardCharts.simulationDecisions')}:{' '}
-                {Number(feature.data?.simulatedDecisionCount || 0).toLocaleString()} (
-                {Number(feature.data?.activeSimulatedDecisionCount || 0).toLocaleString()}{' '}
-                {t('common.active').toLocaleLowerCase(language)})
-              </span>
-            </div>
-          )}
-        </>
-      )}
-      {hoveredLayerMarker?.kind === 'instance' && (
-        <div
-          data-testid="world-map-instance-marker"
-          className="mt-2 border-t border-gray-200 pt-2 dark:border-gray-700"
-        >
-          <div
-            className="flex items-center gap-2 font-medium"
-            style={{ color: INSTANCE_MARKER_COLOR }}
-          >
-            <Server className="h-4 w-4 shrink-0" />
-            <span className="min-w-0 truncate">
-              {hoveredLayerMarker.data.icon ? `${hoveredLayerMarker.data.icon} ` : ''}
-              {hoveredLayerMarker.data.name}
-            </span>
-          </div>
-          {layerLocation && (
-            <div className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">{layerLocation}</div>
-          )}
-          <div className="mt-1 text-xs text-gray-700 dark:text-gray-200">
-            <div className="text-[10px] font-medium tracking-wide text-gray-500 uppercase dark:text-gray-400">
-              {t('components.worldMap.localAddresses')}
-            </div>
-            <div>
-              {t('components.worldMap.alerts')}:{' '}
-              {hoveredLayerMarker.data.localAlerts.toLocaleString()}
-            </div>
-            <div>
-              {t('components.worldMap.activeDecisions')}:{' '}
-              {hoveredLayerMarker.data.localDecisions.toLocaleString()}
-            </div>
-            <div>
-              {t('components.worldMap.allowlistEntries')}:{' '}
-              {hoveredLayerMarker.data.localAllowlistEntries.toLocaleString()}
-            </div>
-          </div>
-        </div>
-      )}
-      {hoveredLayerMarker?.kind === 'allowlist' && (
-        <div
-          data-testid="world-map-allowlist-marker"
-          className="mt-2 border-t border-gray-200 pt-2 dark:border-gray-700"
-        >
-          <div
-            className="flex items-center gap-2 font-medium"
-            style={{ color: ALLOWLIST_MARKER_COLOR }}
-          >
-            <ShieldCheck className="h-4 w-4 shrink-0" />
-            <span>
-              {t('components.worldMap.allowlistedCount', {
-                count: hoveredLayerMarker.data.count,
-              })}
-              {hoveredLayerMarker.data.rangeCount > 0 && (
-                <>
-                  {' '}
-                  (
-                  {t('components.worldMap.rangeCount', {
-                    count: hoveredLayerMarker.data.rangeCount,
-                  })}
-                  )
-                </>
-              )}
-            </span>
-          </div>
-          {hoveredLayerMarker.data.flaggedCount > 0 && (
-            <div
-              className="mt-1 flex items-start gap-2 text-xs"
-              style={{ color: ALLOWLIST_FLAGGED_RING_COLOR }}
-            >
-              <TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              <span>
-                {t('components.worldMap.allowlistFlagged', {
-                  count: hoveredLayerMarker.data.flaggedCount,
-                })}
-              </span>
-            </div>
-          )}
-          <ul className="mt-1 space-y-0.5 text-xs text-gray-700 dark:text-gray-200">
-            {hoveredLayerMarker.data.entries.map((entry) => (
-              <li key={`${entry.instanceId}:${entry.allowlist}:${entry.value}`} className="min-w-0">
-                <span className="font-mono">{entry.value}</span>
-                <span className="text-gray-500 dark:text-gray-400"> · {entry.allowlist}</span>
-                {(entry.alerts > 0 || entry.activeDecisions > 0) && (
-                  <span style={{ color: ALLOWLIST_FLAGGED_RING_COLOR }}>
-                    {' '}
-                    (
-                    {t('components.worldMap.entryActivity', {
-                      alerts: entry.alerts,
-                      decisions: entry.activeDecisions,
-                    })}
-                    )
-                  </span>
-                )}
-              </li>
-            ))}
-          </ul>
-          {layerLocation && (
-            <div className="mt-1 flex items-start gap-1.5 text-xs text-gray-500 dark:text-gray-400">
-              <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              <span>
-                {hoveredLayerMarker.data.local
-                  ? t('components.worldMap.localAddressesAt', { location: layerLocation })
-                  : layerLocation}
-              </span>
-            </div>
-          )}
-        </div>
-      )}
-      {!hoveredLayerMarker && hoveredAttackMarker && approximateLocation && (
-        <div
-          data-testid="world-map-attack-location"
-          className="mt-2 flex items-start gap-1.5 border-t border-gray-200 pt-2 text-gray-500 dark:border-gray-700 dark:text-gray-400"
-        >
-          <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <div className="min-w-0">
-            <div className="text-[10px] font-medium tracking-wide uppercase">
-              {t('components.worldMap.approximateLocation')}
-            </div>
-            <div className="mt-0.5 text-xs font-medium text-gray-700 dark:text-gray-200">
-              {approximateLocation}
-            </div>
-          </div>
-        </div>
-      )}
-    </div>,
-    document.body,
-  );
 }
 
 /**
@@ -832,7 +566,7 @@ export function WorldMapCard({
   const [geoFeatures, setGeoFeatures] = useState<GeoFeature[]>([]);
   const [isLoadingStats, setIsLoadingStats] = useState(true);
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const [initialScale, setInitialScale] = useState(() => (window.innerWidth < 800 ? 0.7 : 1.0));
+  const [initialScale, setInitialScale] = useState(1);
   const [tooltipEnabled, setTooltipEnabled] = useState(true);
   const [animationEnabled, setAnimationEnabled] = useState(getInitialAttackMarkerAnimationEnabled);
   const previousSelectedCountryRef = useRef<string | null>(selectedCountry);
@@ -882,29 +616,6 @@ export function WorldMapCard({
   useEffect(() => {
     window.localStorage.setItem(MAP_INSTANCE_LAYER_STORAGE_KEY, String(instanceLayerEnabled));
   }, [instanceLayerEnabled]);
-
-  const tooltipModel = useMemo<MapTooltipModel>(
-    () => ({
-      tooltipEnabled,
-      tooltipRef,
-      tooltipPositionRef,
-      selectedCountry,
-      hoveredAttackMarker,
-      hoveredLayerMarker,
-      language,
-      simulationsEnabled,
-      t,
-    }),
-    [
-      tooltipEnabled,
-      selectedCountry,
-      hoveredAttackMarker,
-      hoveredLayerMarker,
-      language,
-      simulationsEnabled,
-      t,
-    ],
-  );
 
   useEffect(() => {
     window.localStorage.setItem(MAP_ANIMATION_STORAGE_KEY, String(animationEnabled));
@@ -980,37 +691,248 @@ export function WorldMapCard({
       }
     };
   }, [hideTooltip, showTooltipSoon]);
+  // Tooltip Component to be rendered by Nivo
+  // oxlint-disable-next-line react/no-unstable-nested-components
+  const MapTooltip = ({ feature }: { feature: ChoroplethBoundFeature }) => {
+    const setTooltipNode = (node: HTMLDivElement | null) => {
+      tooltipRef.current = node;
+      if (!node) return;
+      const { x, y } = tooltipPositionRef.current;
+      node.style.left = `${x}px`;
+      node.style.top = `${y}px`;
+    };
+
+    if (!feature || !tooltipEnabled) return null;
+
+    // Find alert data locally since Nivo only passes the feature props
+    const featureId = getFeatureCountryCode(feature);
+    const isDimmedByCountryFilter = selectedCountry !== null && selectedCountry !== featureId;
+    const showMetricRows =
+      !isDimmedByCountryFilter && (feature.data !== undefined || selectedCountry === featureId);
+    const approximateLocation = hoveredAttackMarker
+      ? formatLocation(
+          [
+            hoveredAttackMarker.city,
+            hoveredAttackMarker.region,
+            getCountryName(hoveredAttackMarker.countryCode, language),
+          ],
+          language,
+        )
+      : '';
+    const layerLocation = hoveredLayerMarker
+      ? formatLocation(
+          [
+            hoveredLayerMarker.data.city,
+            hoveredLayerMarker.data.region,
+            getCountryName(hoveredLayerMarker.data.countryCode, language),
+          ],
+          language,
+        )
+      : '';
+
+    return createPortal(
+      <div
+        ref={setTooltipNode}
+        data-testid="world-map-tooltip"
+        className="pointer-events-none fixed z-[99999] max-w-[260px] rounded-lg border border-gray-200 bg-white p-3 text-sm text-gray-900 shadow-xl max-[799px]:hidden dark:border-gray-700 dark:bg-gray-800 dark:text-gray-100"
+      >
+        <div
+          className={`flex items-center gap-2 font-medium ${showMetricRows || hoveredAttackMarker || hoveredLayerMarker ? 'mb-2' : ''}`}
+        >
+          <CountryFlag code={featureId} />
+          <span className="min-w-0">
+            {getCountryName(featureId, language) ?? feature.label ?? featureId}
+          </span>
+        </div>
+        {showMetricRows && (
+          <>
+            <div className="flex items-center gap-2">
+              <ShieldAlert className="h-4 w-4" style={{ color: DASHBOARD_COLORS.liveAlerts }} />
+              <span className="whitespace-nowrap">
+                {t('components.worldMap.alerts')}:{' '}
+                {Number(feature.data?.liveCount || 0).toLocaleString()}
+                {hoveredAttackMarker && (
+                  <>
+                    {' '}
+                    ({t('components.worldMap.locationCount', { count: hoveredAttackMarker.count })})
+                  </>
+                )}
+              </span>
+            </div>
+            <div className="mt-1 flex items-center gap-2">
+              <Gavel className="h-4 w-4" style={{ color: DASHBOARD_COLORS.liveDecisions }} />
+              <span>
+                {t('components.dashboardCharts.decisions')}:{' '}
+                {Number(feature.data?.liveDecisionCount || 0).toLocaleString()} (
+                {Number(feature.data?.activeLiveDecisionCount || 0).toLocaleString()}{' '}
+                {t('common.active').toLocaleLowerCase(language)})
+              </span>
+            </div>
+            {simulationsEnabled && Number(feature.data?.simulatedCount || 0) > 0 && (
+              <div className="mt-1 flex items-center gap-2">
+                <ShieldAlert
+                  className="h-4 w-4"
+                  style={{ color: DASHBOARD_COLORS.simulatedAlerts }}
+                />
+                <span>
+                  {t('components.worldMap.simulationAlerts')}:{' '}
+                  {Number(feature.data?.simulatedCount || 0).toLocaleString()}
+                </span>
+              </div>
+            )}
+            {simulationsEnabled && Number(feature.data?.simulatedDecisionCount || 0) > 0 && (
+              <div className="mt-1 flex items-center gap-2">
+                <Gavel className="h-4 w-4" style={{ color: DASHBOARD_COLORS.simulatedDecisions }} />
+                <span>
+                  {t('components.dashboardCharts.simulationDecisions')}:{' '}
+                  {Number(feature.data?.simulatedDecisionCount || 0).toLocaleString()} (
+                  {Number(feature.data?.activeSimulatedDecisionCount || 0).toLocaleString()}{' '}
+                  {t('common.active').toLocaleLowerCase(language)})
+                </span>
+              </div>
+            )}
+          </>
+        )}
+        {hoveredLayerMarker?.kind === 'instance' && (
+          <div
+            data-testid="world-map-instance-marker"
+            className="mt-2 border-t border-gray-200 pt-2 dark:border-gray-700"
+          >
+            <div className="flex items-center gap-2 font-medium">
+              <Server className="h-4 w-4 shrink-0" style={{ color: INSTANCE_MARKER_COLOR }} />
+              <span className="min-w-0 truncate">
+                {hoveredLayerMarker.data.icon ? `${hoveredLayerMarker.data.icon} ` : ''}
+                {hoveredLayerMarker.data.name}
+              </span>
+            </div>
+            {layerLocation && (
+              <div className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">{layerLocation}</div>
+            )}
+            <div className="mt-1 text-xs text-gray-700 dark:text-gray-200">
+              <div className="text-[10px] font-medium tracking-wide text-gray-500 uppercase dark:text-gray-400">
+                {t('components.worldMap.localAddresses')}
+              </div>
+              <div>
+                {t('components.worldMap.alerts')}:{' '}
+                {hoveredLayerMarker.data.localAlerts.toLocaleString()}
+              </div>
+              <div>
+                {t('components.worldMap.activeDecisions')}:{' '}
+                {hoveredLayerMarker.data.localDecisions.toLocaleString()}
+              </div>
+              <div>
+                {t('components.worldMap.allowlistEntries')}:{' '}
+                {hoveredLayerMarker.data.localAllowlistEntries.toLocaleString()}
+              </div>
+            </div>
+          </div>
+        )}
+        {hoveredLayerMarker?.kind === 'allowlist' && (
+          <div
+            data-testid="world-map-allowlist-marker"
+            className="mt-2 border-t border-gray-200 pt-2 dark:border-gray-700"
+          >
+            <div className="flex items-center gap-2 font-medium">
+              <ShieldCheck className="h-4 w-4 shrink-0" style={{ color: ALLOWLIST_MARKER_COLOR }} />
+              <span>
+                {t('components.worldMap.allowlistedCount', {
+                  count: hoveredLayerMarker.data.count,
+                })}
+                {hoveredLayerMarker.data.rangeCount > 0 && (
+                  <>
+                    {' '}
+                    (
+                    {t('components.worldMap.rangeCount', {
+                      count: hoveredLayerMarker.data.rangeCount,
+                    })}
+                    )
+                  </>
+                )}
+              </span>
+            </div>
+            {hoveredLayerMarker.data.flaggedCount > 0 && (
+              <div className="mt-1 flex items-start gap-2 text-xs text-red-700 dark:text-red-300">
+                <TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {t('components.worldMap.allowlistFlagged', {
+                    count: hoveredLayerMarker.data.flaggedCount,
+                  })}
+                </span>
+              </div>
+            )}
+            <ul className="mt-1 space-y-0.5 text-xs text-gray-700 dark:text-gray-200">
+              {hoveredLayerMarker.data.entries.map((entry) => (
+                <li
+                  key={`${entry.instanceId}:${entry.allowlist}:${entry.value}`}
+                  className="min-w-0"
+                >
+                  <span className="font-mono">{entry.value}</span>
+                  <span className="text-gray-500 dark:text-gray-400"> · {entry.allowlist}</span>
+                  {(entry.alerts > 0 || entry.activeDecisions > 0) && (
+                    <span className="text-red-700 dark:text-red-300">
+                      {' '}
+                      (
+                      {t('components.worldMap.entryActivity', {
+                        alerts: entry.alerts,
+                        decisions: entry.activeDecisions,
+                      })}
+                      )
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+            {layerLocation && (
+              <div className="mt-1 flex items-start gap-1.5 text-xs text-gray-500 dark:text-gray-400">
+                <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {hoveredLayerMarker.data.local
+                    ? t('components.worldMap.localAddressesAt', { location: layerLocation })
+                    : layerLocation}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+        {!hoveredLayerMarker && hoveredAttackMarker && approximateLocation && (
+          <div
+            data-testid="world-map-attack-location"
+            className="mt-2 flex items-start gap-1.5 border-t border-gray-200 pt-2 text-gray-500 dark:border-gray-700 dark:text-gray-400"
+          >
+            <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <div className="min-w-0">
+              <div className="text-[10px] font-medium tracking-wide uppercase">
+                {t('components.worldMap.approximateLocation')}
+              </div>
+              <div className="mt-0.5 text-xs font-medium text-gray-700 dark:text-gray-200">
+                {approximateLocation}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>,
+      document.body,
+    );
+  };
+
   const transformComponentRef = useRef<ReactZoomPanPinchRef | null>(null);
 
-  // Add viewport resize handler to reset zoom
-  useEffect(() => {
-    const handleResize = () => {
-      if (transformComponentRef.current) {
-        const { centerView } = transformComponentRef.current;
-        if (centerView) {
-          // Reset to the appropriate zoom level for the new viewport size
-          const newZoomScale = window.innerWidth > 0 && window.innerWidth < 800 ? 0.7 : 1.0;
-          setInitialScale(newZoomScale);
-          centerView(newZoomScale, 0);
-        }
-      }
-    };
+  // Fit the projected land to the panel, including after a sidebar toggle.
+  // Zoom and marker hit testing still use the same fixed map coordinates.
+  useLayoutEffect(() => {
+    const container = containerRef.current;
+    if (!container || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(([entry]) => {
+      const { width, height } = entry.contentRect;
+      if (!width || !height) return;
+      const scale = Math.min(width / MAP_WIDTH, height / MAP_HEIGHT) * 1.12;
+      setInitialScale(scale);
+      transformComponentRef.current?.centerView(scale, 0);
+    });
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [isLoadingStats]);
 
-    let resizeTimer: ReturnType<typeof setTimeout> | undefined;
-    const debouncedResize = () => {
-      clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(handleResize, 300);
-    };
-
-    window.addEventListener('resize', debouncedResize);
-    return () => {
-      window.removeEventListener('resize', debouncedResize);
-      clearTimeout(resizeTimer);
-    };
-  }, []);
-
-  // Preserve the established default framing. The map is transformed as one
-  // fixed coordinate system while the marker canvases independently fit the viewport.
   const mapWidth = MAP_WIDTH;
   const mapHeight = MAP_HEIGHT;
   const projectionScale = MAP_PROJECTION_SCALE;
@@ -1036,11 +958,16 @@ export function WorldMapCard({
     };
   }, []);
 
+  // Calculate max value
+  const maxCount = useMemo(() => {
+    return Math.max(...data.map((d) => d.count), 0);
+  }, [data]);
+
   // Build nivoData
   const nivoData = useMemo(() => {
     return data.map((item) => ({
       id: item.countryCode ? item.countryCode.toUpperCase() : 'UNKNOWN',
-      value: item.count || 0,
+      intensity: getAlertIntensity(item.count || 0, maxCount),
       liveCount: item.liveCount ?? Math.max((item.count || 0) - (item.simulatedCount || 0), 0),
       simulatedCount: item.simulatedCount || 0,
       liveDecisionCount: item.liveDecisionCount || 0,
@@ -1048,12 +975,7 @@ export function WorldMapCard({
       activeLiveDecisionCount: item.activeLiveDecisionCount || 0,
       activeSimulatedDecisionCount: item.activeSimulatedDecisionCount || 0,
     }));
-  }, [data]);
-
-  // Calculate max value
-  const maxCount = useMemo(() => {
-    return Math.max(...data.map((d) => d.count), 0);
-  }, [data]);
+  }, [data, maxCount]);
 
   const attackMarkers = useMemo<AttackMarker[]>(() => {
     if (!animationEnabled || geoFeatures.length === 0) return [];
@@ -1354,13 +1276,38 @@ export function WorldMapCard({
       title={selectionDisabledReason}
     >
       <Card className="flex h-full flex-col overflow-hidden">
-        <CardHeader className="flex items-center justify-between gap-4">
-          <CardTitle>
-            <Globe className="text-primary-600 dark:text-primary-400 h-5 w-5" />
-            {t('components.worldMap.title')}
-          </CardTitle>
+        <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+          <CardTitle>{t('components.worldMap.title')}</CardTitle>
+          <div
+            className="flex flex-wrap gap-1"
+            role="group"
+            aria-label={t('components.worldMap.layers')}
+          >
+            <MapLayerToggle
+              label={t('components.worldMap.attackMarkers')}
+              color={ATTACK_MARKER_COLOR}
+              enabled={animationEnabled}
+              onToggle={() => setAnimationEnabled((current) => !current)}
+            />
+            {mapLayers && mapLayers.allowlists.length > 0 && (
+              <MapLayerToggle
+                label={t('components.worldMap.allowlistLayer')}
+                color={ALLOWLIST_MARKER_COLOR}
+                enabled={allowlistLayerEnabled}
+                onToggle={() => setAllowlistLayerEnabled((current) => !current)}
+              />
+            )}
+            {mapLayers && mapLayers.instances.length > 0 && (
+              <MapLayerToggle
+                label={t('components.worldMap.instanceLayer')}
+                color={INSTANCE_MARKER_COLOR}
+                enabled={instanceLayerEnabled}
+                onToggle={() => setInstanceLayerEnabled((current) => !current)}
+              />
+            )}
+          </div>
         </CardHeader>
-        <CardContent className="relative flex flex-1 flex-col overflow-hidden !p-0">
+        <CardContent className="relative flex flex-1 flex-col overflow-hidden !p-0 [--map-edge:white] [--map-land:var(--color-gray-200)] dark:[--map-edge:var(--color-gray-800)] dark:[--map-land:var(--color-gray-600)]">
           {isLoadingStats ? (
             <div className="flex h-full w-full items-center justify-center text-gray-500">
               {t('common.loadingMap')}
@@ -1405,7 +1352,7 @@ export function WorldMapCard({
                             .world-map-container.country-filtered path:hover {
                                 opacity: 1 !important;
                             }
-                            .react-transform-wrapper, .react-transform-component {
+                            .react-transform-wrapper {
                                 width: 100% !important;
                                 height: 100% !important;
                             }
@@ -1450,7 +1397,11 @@ export function WorldMapCard({
                   const scaledHeight = mapHeight * scale;
 
                   // Calculate bounds - ensure at least some part of the map is visible
-                  const minVisiblePortion = 300; // pixels
+                  const minVisiblePortion = Math.min(
+                    300,
+                    containerRect.width / 2,
+                    containerRect.height / 2,
+                  ); // pixels
                   const maxX = containerRect.width - minVisiblePortion;
                   const minX = -(scaledWidth - minVisiblePortion);
                   const maxY = containerRect.height - minVisiblePortion;
@@ -1471,7 +1422,7 @@ export function WorldMapCard({
                     <div className="absolute top-2 right-2 z-10 flex flex-col gap-1">
                       <button
                         onClick={() => controls.zoomIn()}
-                        className="rounded border bg-white p-1.5 shadow-md dark:border-gray-600 dark:bg-gray-800"
+                        className="rounded border border-gray-300 bg-white p-1.5 hover:bg-gray-100 dark:border-gray-600 dark:bg-gray-800 dark:hover:bg-gray-700"
                         aria-label={t('components.worldMap.zoomIn')}
                         title={t('components.worldMap.zoomIn')}
                       >
@@ -1479,7 +1430,7 @@ export function WorldMapCard({
                       </button>
                       <button
                         onClick={() => controls.zoomOut()}
-                        className="rounded border bg-white p-1.5 shadow-md dark:border-gray-600 dark:bg-gray-800"
+                        className="rounded border border-gray-300 bg-white p-1.5 hover:bg-gray-100 dark:border-gray-600 dark:bg-gray-800 dark:hover:bg-gray-700"
                         aria-label={t('components.worldMap.zoomOut')}
                         title={t('components.worldMap.zoomOut')}
                       >
@@ -1487,7 +1438,7 @@ export function WorldMapCard({
                       </button>
                       <button
                         onClick={() => controls.centerView(initialScale, 300)}
-                        className="rounded border bg-white p-1.5 shadow-md dark:border-gray-600 dark:bg-gray-800"
+                        className="rounded border border-gray-300 bg-white p-1.5 hover:bg-gray-100 dark:border-gray-600 dark:bg-gray-800 dark:hover:bg-gray-700"
                         aria-label={t('components.worldMap.resetView')}
                         title={t('components.worldMap.resetView')}
                       >
@@ -1496,13 +1447,7 @@ export function WorldMapCard({
                     </div>
                     <TransformComponent
                       wrapperStyle={{ width: '100%', height: '100%' }}
-                      contentStyle={{
-                        width: '100%',
-                        height: '100%',
-                        display: 'flex',
-                        justifyContent: 'center',
-                        alignItems: 'center',
-                      }}
+                      contentStyle={{ width: mapWidth, height: mapHeight }}
                     >
                       <div
                         ref={mapContentRef}
@@ -1510,35 +1455,33 @@ export function WorldMapCard({
                         style={{ width: mapWidth, height: mapHeight }}
                         data-testid="world-map-content"
                       >
-                        <MapTooltipContext.Provider value={tooltipModel}>
-                          <Choropleth
-                            width={mapWidth}
-                            height={mapHeight}
-                            data={nivoData}
-                            features={geoFeatures}
-                            margin={{ top: 0, right: 0, bottom: 0, left: 0 }}
-                            colors={['#fca5a5', '#dc2626', '#991b1b', '#7f1d1d']}
-                            domain={[0, maxCount > 0 ? maxCount : 1]}
-                            unknownColor="#E5E7EB"
-                            label="properties.NAME"
-                            valueFormat=","
-                            projectionType="naturalEarth1"
-                            projectionScale={projectionScale}
-                            projectionTranslation={[0.5, 0.5]}
-                            projectionRotation={[0, 0, 0]}
-                            enableGraticule={false}
-                            borderWidth={0.5}
-                            borderColor="#ffffff"
-                            onClick={(feature) => {
-                              if (selectionDisabledReason) return;
-                              const featureId = getFeatureCountryCode(feature);
-                              if (featureId) {
-                                onCountrySelect(featureId);
-                              }
-                            }}
-                            tooltip={MapTooltip}
-                          />
-                        </MapTooltipContext.Provider>
+                        <Choropleth
+                          width={mapWidth}
+                          height={mapHeight}
+                          data={nivoData}
+                          features={geoFeatures}
+                          margin={{ top: 0, right: 0, bottom: 0, left: 0 }}
+                          colors={COUNTRY_ALERT_COLORS}
+                          value="intensity"
+                          domain={[0, 1]}
+                          unknownColor="var(--map-land)"
+                          label="properties.NAME"
+                          projectionType="naturalEarth1"
+                          projectionScale={projectionScale}
+                          projectionTranslation={[0.5, 0.5]}
+                          projectionRotation={[0, 0, 0]}
+                          enableGraticule={false}
+                          borderWidth={0.5}
+                          borderColor="var(--map-edge)"
+                          onClick={(feature) => {
+                            if (selectionDisabledReason) return;
+                            const featureId = getFeatureCountryCode(feature);
+                            if (featureId) {
+                              onCountrySelect(featureId);
+                            }
+                          }}
+                          tooltip={MapTooltip}
+                        />
                       </div>
                     </TransformComponent>
                   </>
@@ -1589,34 +1532,6 @@ export function WorldMapCard({
                   <canvas ref={layerCanvasRef} className="absolute inset-0 h-full w-full" />
                 </div>
               )}
-              <div
-                className="absolute bottom-2 left-2 z-10 flex flex-wrap gap-1"
-                role="group"
-                aria-label={t('components.worldMap.layers')}
-              >
-                <MapLayerToggle
-                  label={t('components.worldMap.attackMarkers')}
-                  color={ATTACK_MARKER_COLOR}
-                  enabled={animationEnabled}
-                  onToggle={() => setAnimationEnabled((current) => !current)}
-                />
-                {mapLayers && mapLayers.allowlists.length > 0 && (
-                  <MapLayerToggle
-                    label={t('components.worldMap.allowlistLayer')}
-                    color={ALLOWLIST_MARKER_COLOR}
-                    enabled={allowlistLayerEnabled}
-                    onToggle={() => setAllowlistLayerEnabled((current) => !current)}
-                  />
-                )}
-                {mapLayers && mapLayers.instances.length > 0 && (
-                  <MapLayerToggle
-                    label={t('components.worldMap.instanceLayer')}
-                    color={INSTANCE_MARKER_COLOR}
-                    enabled={instanceLayerEnabled}
-                    onToggle={() => setInstanceLayerEnabled((current) => !current)}
-                  />
-                )}
-              </div>
               {/* GeoNames (location names) and DB-IP Lite (IP geolocation) are CC BY 4.0 and must be credited. */}
               <p className="absolute right-2 bottom-1 z-10 text-[10px] text-gray-400 dark:text-gray-500 [&_a:hover]:underline">
                 <span className="sr-only">{t('components.worldMap.dataAttribution')}: </span>

@@ -41,9 +41,9 @@ interface EntriesState {
 const ENTRY_PAGE_SIZE = 50;
 const FILTER_DEBOUNCE_MS = 300;
 const DESCRIPTION_DISMISSED_STORAGE_KEY = 'crowdsec-web-ui:allowlists-description-dismissed';
-const ENTRY_GRID_CLASS_NAME = 'lg:grid-cols-[minmax(0,1.2fr)_minmax(0,2fr)_160px_160px]';
+const ENTRY_GRID_CLASS_NAME = 'lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1.7fr)_160px_160px]';
 const ENTRY_GRID_WITH_INSTANCES_CLASS_NAME =
-  'lg:grid-cols-[minmax(0,1.2fr)_minmax(0,2fr)_150px_150px_minmax(0,1.2fr)]';
+  'lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1.7fr)_130px_130px_minmax(0,1.2fr)]';
 
 function Notice({
   tone,
@@ -125,16 +125,16 @@ function AllowlistCheckCard({
   };
 
   return (
-    <Card>
-      <CardHeader>
+    <Card className="grid items-center gap-3 p-4 xl:grid-cols-[1fr_minmax(22rem,1fr)]">
+      <div>
         <CardTitle>
           <Search className="text-primary-600 dark:text-primary-400 h-5 w-5" aria-hidden="true" />
           {t('pages.allowlists.checkTitle')}
         </CardTitle>
         <CardDescription>{t('pages.allowlists.checkDescription')}</CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        <form onSubmit={submit} className="flex flex-col gap-2 sm:flex-row">
+      </div>
+      <div className="space-y-3">
+        <form onSubmit={submit} className="flex gap-2">
           <label htmlFor="allowlist-check-value" className="sr-only">
             {t('pages.allowlists.checkLabel')}
           </label>
@@ -144,7 +144,7 @@ function AllowlistCheckCard({
             value={value}
             onChange={(event) => setValue(event.target.value)}
             placeholder={t('pages.allowlists.checkPlaceholder')}
-            className="focus:border-primary-500 focus:ring-primary-500 block w-full rounded-md border border-gray-300 bg-white px-3 py-2 font-mono text-sm text-gray-900 shadow-sm sm:max-w-sm dark:border-gray-600 dark:bg-gray-700 dark:text-gray-100"
+            className="focus:border-primary-500 focus:ring-primary-500 block w-full min-w-0 rounded-md border border-gray-300 bg-white px-3 py-2 font-mono text-sm text-gray-900 shadow-sm dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100"
           />
           <button
             type="submit"
@@ -198,7 +198,7 @@ function AllowlistCheckCard({
             ))}
           </ul>
         )}
-      </CardContent>
+      </div>
     </Card>
   );
 }
@@ -218,7 +218,7 @@ function AllowlistPicker({
 }) {
   const { t } = useI18n();
   return (
-    <Card>
+    <Card className="max-h-72 overflow-y-auto xl:sticky xl:top-20 xl:max-h-[calc(100dvh-6rem)]">
       <ul
         className="divide-y divide-gray-100 dark:divide-gray-700/70"
         aria-label={t('pages.allowlists.title')}
@@ -231,9 +231,9 @@ function AllowlistPicker({
                 type="button"
                 aria-pressed={selected}
                 onClick={() => onSelect(allowlist.name)}
-                className={`flex w-full flex-col gap-1 px-6 py-3 text-left transition-colors sm:flex-row sm:items-center sm:gap-4 ${
+                className={`flex w-full flex-col gap-2 px-4 py-3 text-left transition-colors ${
                   selected
-                    ? 'bg-primary-50 dark:bg-primary-900/20'
+                    ? 'bg-primary-50 dark:bg-primary-900/30 shadow-[inset_3px_0_var(--color-primary-500)]'
                     : 'hover:bg-gray-50 dark:hover:bg-gray-700/40'
                 }`}
               >
@@ -247,7 +247,7 @@ function AllowlistPicker({
                     <Badge variant="info">{t('pages.allowlists.consoleManaged')}</Badge>
                   )}
                   {allowlist.description && (
-                    <span className="min-w-0 truncate text-sm text-gray-500 dark:text-gray-400">
+                    <span className="w-full min-w-0 truncate text-sm text-gray-500 dark:text-gray-400">
                       {allowlist.description}
                     </span>
                   )}
@@ -411,7 +411,7 @@ function AllowlistEntriesCard({
         {state.entries.length > 0 && (
           <div>
             <div
-              className={`hidden gap-3 border-b border-gray-100 bg-gray-50 px-6 py-2 text-xs font-semibold text-gray-500 uppercase lg:grid dark:border-gray-700 dark:bg-gray-900/40 dark:text-gray-400 ${gridClassName}`}
+              className={`hidden gap-3 border-b border-gray-100 bg-gray-50 px-4 py-2 text-xs font-semibold text-gray-500 lg:grid dark:border-gray-700 dark:bg-gray-900/40 dark:text-gray-400 ${gridClassName}`}
             >
               <span>{t('pages.allowlists.columns.value')}</span>
               <span>{t('pages.allowlists.columns.description')}</span>
@@ -424,7 +424,7 @@ function AllowlistEntriesCard({
                 <li
                   key={entry.value}
                   ref={index === state.entries.length - 1 ? lastEntryRef : null}
-                  className={`grid gap-1 px-6 py-3 text-sm lg:items-center lg:gap-3 ${gridClassName}`}
+                  className={`grid gap-1 px-4 py-3 text-sm hover:bg-gray-50 lg:items-center lg:gap-3 dark:hover:bg-gray-700/30 ${gridClassName}`}
                 >
                   <span className="font-mono font-medium break-all text-gray-900 dark:text-white">
                     {entry.value}
@@ -535,7 +535,7 @@ export function Allowlists() {
   const multipleInstances = instances.length > 1;
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       {!descriptionDismissed && (
         <Notice tone="info" onDismiss={dismissDescription}>
           {t('pages.allowlists.description')}{' '}
@@ -597,7 +597,12 @@ export function Allowlists() {
           ))}
 
           {(allowlists.length > 0 || query) && (
-            <div className="max-w-sm">
+            <div className="relative">
+              <Search
+                size={17}
+                aria-hidden="true"
+                className="pointer-events-none absolute top-3.5 left-3 text-gray-500 dark:text-gray-400"
+              />
               <label htmlFor="allowlist-filter" className="sr-only">
                 {t('pages.allowlists.filterPlaceholder')}
               </label>
@@ -607,7 +612,7 @@ export function Allowlists() {
                 value={filter}
                 onChange={(event) => setFilter(event.target.value)}
                 placeholder={t('pages.allowlists.filterPlaceholder')}
-                className="focus:border-primary-500 focus:ring-primary-500 block w-full rounded-md border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 shadow-sm dark:border-gray-600 dark:bg-gray-700 dark:text-gray-100"
+                className="focus:border-primary-500 focus:ring-primary-500 block w-full rounded-md border border-gray-300 bg-white py-3 pr-3 pl-10 text-sm text-gray-900 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-100"
               />
             </div>
           )}
@@ -629,7 +634,7 @@ export function Allowlists() {
           )}
 
           {selected && (
-            <>
+            <div className="grid items-start gap-4 xl:grid-cols-[minmax(16rem,24%)_minmax(0,1fr)]">
               <AllowlistPicker
                 allowlists={allowlists}
                 instances={instances}
@@ -644,7 +649,7 @@ export function Allowlists() {
                 instanceScope={instanceScope}
                 query={query}
               />
-            </>
+            </div>
           )}
         </>
       )}

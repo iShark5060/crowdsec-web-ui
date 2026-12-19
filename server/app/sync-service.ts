@@ -1,7 +1,14 @@
-import type { AlertDecision, AlertRecord, SyncStatus } from '../../shared/contracts';
+import type {
+  AlertDecision,
+  AlertRecord,
+  LapiStatus,
+  SyncState,
+  SyncStatus,
+} from '../../shared/contracts';
+import type { SearchNode } from '../../shared/search';
 import type { RuntimeConfig } from '../config';
 import type { AlertInsertParams, CrowdsecDatabase, DecisionInsertParams } from '../database';
-import type { LapiClient } from '../lapi';
+import { describeConnectionError, type LapiClient } from '../lapi';
 import type { NormalizedAlertRow } from '../normalized-record';
 import type { DatabaseQueryWorker } from '../query-worker-client';
 import { enrichAlertSourcesFromCache, type SourceEnrichmentRow } from '../source-enrichment';
@@ -39,6 +46,8 @@ interface SyncHistorySummary {
   cachedDecisions: number;
   changed: boolean;
   syncedThrough: string;
+  /** End of the newest lookback window that synced completely, or null when none did. */
+  committedThrough: string | null;
 }
 
 interface WindowSyncSummary {
@@ -148,13 +157,19 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
   let retentionCleanupBatchSize = RETENTION_CLEANUP_MIN_BATCH_SIZE;
   // Retries scheduled since the last complete bootstrap; sets the backoff.
   let bootstrapRetryAttempts = 0;
+  // Instances whose historical sync has started in this process. The others
+  // run on a preloaded cache whose history was never checked here.
+  const historyStartedInstances = new Set<string>();
   let notificationEvaluation: Promise<void> | null = null;
   let notificationEvaluationRerunRequested = false;
   let latestNotificationEvaluationSource = '';
   const {
     CAPI_ALERT_ORIGIN,
+    COMMUNITY_BLOCKLIST_SOURCE_SCOPE,
     ALERT_RECORD_COLUMNS,
     LEGACY_UNFILTERED_ALERT_ORIGIN_TOKENS,
+    LISTS_ALERT_ORIGIN,
+    LIST_SOURCE_SCOPE_PREFIX,
     SYNC_DEFER_SEARCH_INDEX_DECISION_THRESHOLD,
     SYNC_WRITE_BATCH_SIZE,
     SYNC_WRITE_DECISION_BATCH_SIZE,
@@ -174,7 +189,6 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
     getAlertFallbackOrigins,
     getAlertSourceValue,
     getAlertTargets,
-    getAlertTargetSummary,
     getInstanceSyncRuntime,
     getDashboardStatsIndex,
     getIntervalName,
@@ -182,6 +196,8 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
     historicalInstanceSyncPending,
     initialHistorySyncs,
     instanceLastUpdates,
+    instanceCoverage,
+    instanceSyncStatuses,
     invalidateDashboardStatsCache,
     isAlertSimulated,
     lapiClient,
@@ -216,6 +232,61 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
 
   function updateSyncStatus(updates: Partial<SyncStatus>): void {
     Object.assign(syncStatus, updates);
+  }
+
+  /**
+   * Settles an instance's sync status after a refresh, so health checks and the
+   * sync warning see it. A refresh that failed is failed; one that committed its
+   * delta but could not reconcile an older window is partial. A clean refresh
+   * restores the state of the instance's own history: complete only while that
+   * history is complete. An instance whose history never ran here (a preloaded
+   * cache) follows the cache's completeness.
+   */
+  function settleRefreshStatus(
+    instanceId: string,
+    error: unknown,
+    reconcileError: unknown = null,
+  ): void {
+    const status = instanceSyncStatuses.get(instanceId);
+    if (!status) return;
+    const completedAt = new Date().toISOString();
+    const problem = error || reconcileError;
+    if (problem) {
+      const message = problem instanceof Error ? problem.message : String(problem);
+      Object.assign(status, {
+        state: error ? 'failed' : 'partial',
+        errors: [message],
+        completedAt,
+      });
+      return;
+    }
+    const complete = historyStartedInstances.has(instanceId)
+      ? syncWatermarkEligible.has(instanceId)
+      : cache.isComplete;
+    const historyState: SyncState = complete ? 'complete' : 'partial';
+    // An unchanged state keeps the history's own errors, such as its failed windows.
+    if (status.state !== historyState)
+      Object.assign(status, { state: historyState, errors: [], completedAt });
+  }
+
+  /**
+   * Settles the primary instance's status after one of its refreshes. A
+   * historical sync owns the status while it runs, and isSyncing is left alone
+   * because it opens the sync overlay.
+   */
+  function recordPrimaryRefreshResult(error: unknown, reconcileError: unknown = null): void {
+    if (syncStatus.isSyncing || syncStatus.state === 'syncing') return;
+    settleRefreshStatus(primaryInstance.id, error, reconcileError);
+  }
+
+  /** Coverage after a historical sync: the newest window it synced completely, never earlier than before it. */
+  function historyCoverage(
+    previous: string | null | undefined,
+    summary: SyncHistorySummary,
+  ): string | null {
+    const committed = summary.committedThrough;
+    if (!committed) return previous ?? null;
+    return previous && Date.parse(previous) > Date.parse(committed) ? previous : committed;
   }
 
   // Rules are read before notifications are recorded, so overlapping evaluations could send the
@@ -599,19 +670,28 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
     return pruned;
   }
 
+  interface FetchedAlerts {
+    alerts: AlertRecord[];
+    /**
+     * When LAPI's answer arrived. LAPI sends a decision's remaining time, so its
+     * expiry counts from here, however much later the alerts are written.
+     */
+    observedAt: string;
+  }
+
   async function fetchAlertsForSync(
     startMs: number,
     endMs: number,
     options: { requireComplete?: boolean; hasActiveDecision?: boolean } = {},
     runtime = getInstanceSyncRuntime(primaryInstance.id),
-  ): Promise<AlertRecord[]> {
+  ): Promise<FetchedAlerts> {
     const configuredQueries = getAlertSyncQueries();
     if (
       configuredQueries.length === 0 &&
       config.alertFilterMode === 'new' &&
       hasExplicitNewAlertIncludes()
     ) {
-      return [];
+      return { alerts: [], observedAt: new Date().toISOString() };
     }
 
     const queries = configuredQueries.length === 0 ? [{ includeCapi: false }] : configuredQueries;
@@ -647,9 +727,11 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
       }
     }
 
-    return Array.from(merged.values())
+    const observedAt = new Date().toISOString();
+    const alerts = Array.from(merged.values())
       .filter((alert) => shouldIncludeAlertByOrigin(alert))
       .filter((alert) => !shouldExcludeAlertByOrigin(alert));
+    return { alerts, observedAt };
   }
 
   function buildAlertMutation(
@@ -657,15 +739,18 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
     reconcileDecisions = true,
     decisionIdsToPersist: Set<string> | null = null,
     updateAlertRawDataOnly = false,
-    observedAt = new Date().toISOString(),
+    observedAt: string,
     instanceId = primaryInstance.id,
   ): SyncAlertMutation | null {
     if (!alert || !alert.id) return null;
     const decisions = alert.decisions || [];
     const alertSource = alert.source || null;
     const sourceValue = getAlertSourceValue(alertSource);
-    const targetSummary = getAlertTargetSummary(alert);
     const targets = getAlertTargets(alert);
+    const targetSummary =
+      targets.length === 0
+        ? { target: '', count: 0 }
+        : { target: targets[0] || 'Unknown', count: Math.max(1, targets.length) };
     const target = targetSummary.target;
     const machine = resolveMachineName(alert);
     const simulated = isAlertSimulated(alert);
@@ -690,6 +775,10 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
 
     const currentDecisionIds: string[] = [];
     const decisionData: DecisionInsertParams[] = [];
+    const observedAtMs = Date.parse(observedAt);
+    const observedAtValid = Number.isFinite(observedAtMs);
+    let lastDuration: string | undefined;
+    let lastStopAt = '';
     for (const decision of decisions) {
       const decisionId = String(decision.id);
       if (reconcileDecisions) currentDecisionIds.push(decisionId);
@@ -700,7 +789,20 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
       // Bucket start time is for alert history; a decision is issued when the
       // alert is created, potentially many hours after the bucket started.
       const createdAt = decision.created_at || alert.created_at || alertHistoryAt;
-      const stopAt = resolveDecisionStopAt(decision, createdAt, observedAt);
+      let stopAt: string;
+      if (decision.stop_at) {
+        stopAt = decision.stop_at;
+      } else if (decision.duration && observedAtValid) {
+        if (decision.duration === lastDuration) {
+          stopAt = lastStopAt;
+        } else {
+          stopAt = new Date(observedAtMs + parseGoDuration(decision.duration)).toISOString();
+          lastDuration = decision.duration;
+          lastStopAt = stopAt;
+        }
+      } else {
+        stopAt = createdAt;
+      }
 
       const enrichedDecision = {
         ...decision,
@@ -782,7 +884,7 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
     decisionIdsToPersistByAlertId: Map<string, Set<string>> | null = null,
     rawDataOnlyAlertIds: Set<string> | null = null,
     skipDecisionReconciliationAlertIds: Set<string> | null = null,
-    observedAt = new Date().toISOString(),
+    observedAt: string,
     instanceId = primaryInstance.id,
     freshBulkImport = false,
   ): Generator<SyncAlertMutation[]> {
@@ -839,32 +941,19 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
     if (batch.length > 0) yield batch;
   }
 
-  function resolveDecisionStopAt(
-    decision: AlertDecision,
-    createdAt: string,
-    observedAt: string,
-  ): string {
-    if (decision.stop_at) {
-      return decision.stop_at;
-    }
-    if (decision.duration) {
-      const observedAtMs = Date.parse(observedAt);
-      if (Number.isFinite(observedAtMs)) {
-        return new Date(observedAtMs + parseGoDuration(decision.duration)).toISOString();
-      }
-    }
-    return createdAt;
-  }
-
   async function reconcileSyncedAlertWindow(
-    alerts: AlertRecord[],
+    { alerts, observedAt }: FetchedAlerts,
     start: string,
     end: string,
     runtime = getInstanceSyncRuntime(primaryInstance.id),
     freshBulkImport = false,
   ): Promise<{ alerts: number; decisions: number; changed: boolean }> {
     const keepIds = alerts.map((alert) => alert.id);
-    const changed = await persistChangedAlerts(alerts, runtime.instanceId, freshBulkImport);
+    const changed = await persistChangedAlerts(
+      { alerts, observedAt },
+      runtime.instanceId,
+      freshBulkImport,
+    );
     if (freshBulkImport) {
       return { alerts: 0, decisions: 0, changed };
     }
@@ -881,10 +970,12 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
   }
 
   async function persistChangedAlerts(
-    alerts: AlertRecord[],
+    fetched: FetchedAlerts,
     instanceId = primaryInstance.id,
     freshBulkImport = false,
   ): Promise<boolean> {
+    const { observedAt } = fetched;
+    let { alerts } = fetched;
     // Enrichment happens before the metadata fingerprint is taken, so a stored
     // alert compares unchanged until its copied enrichment would change.
     alerts = await enrichAlertSourcesFromCache(alerts, (sql, params) =>
@@ -903,7 +994,7 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
         null,
         null,
         null,
-        new Date().toISOString(),
+        observedAt,
         instanceId,
         true,
       )) {
@@ -919,7 +1010,6 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
     const skipDecisionReconciliationAlertIds = new Set<string>();
     const removedDecisionIds = new Set<string>();
     const affectedDecisionIds = new Set<string>();
-    const observedAt = new Date().toISOString();
     const deltas = await getAlertSyncDeltas(alerts, observedAt, instanceId);
     let decisionMutationCount = 0;
     for (let alertIndex = 0; alertIndex < alerts.length; alertIndex += 1) {
@@ -1038,8 +1128,11 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
     }
 
     const { decisions: _incomingDecisions, ...incomingAlertMetadata } = alert;
-    const targetSummary = getAlertTargetSummary(alert);
     const targets = getAlertTargets(alert);
+    const targetSummary =
+      targets.length === 0
+        ? { target: '', count: 0 }
+        : { target: targets[0] || 'Unknown', count: Math.max(1, targets.length) };
     const incomingMetadata = {
       ...incomingAlertMetadata,
       target: targetSummary.target,
@@ -1098,8 +1191,11 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
     }
 
     const { decisions: _incomingDecisions, ...incomingAlertMetadata } = alert;
-    const targetSummary = getAlertTargetSummary(alert);
     const targets = getAlertTargets(alert);
+    const targetSummary =
+      targets.length === 0
+        ? { target: '', count: 0 }
+        : { target: targets[0] || 'Unknown', count: Math.max(1, targets.length) };
     const incomingMetadata = {
       ...incomingAlertMetadata,
       target: targetSummary.target,
@@ -1204,6 +1300,51 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
     return [startMs, midpoint, endMs];
   }
 
+  interface PrefetchedAlertWindow {
+    startMs: number;
+    result: Promise<FetchedAlerts>;
+    /** The client's `decisionDeletionRevision` when the window was requested. */
+    deletionRevision: number;
+  }
+
+  interface AlertWindowFetchOptions {
+    /** This window's alerts, already requested while the previous window was written. */
+    prefetched?: PrefetchedAlertWindow;
+    /** Runs once this window's alerts arrived, before they are written. */
+    afterFetch?: () => void;
+  }
+
+  /** Starts fetching a window ahead of time; a failure surfaces when the result is awaited. */
+  function prefetchAlertWindow(
+    startMs: number,
+    endMs: number,
+    runtime: InstanceSyncRuntime,
+  ): PrefetchedAlertWindow {
+    const deletionRevision = runtime.client.decisionDeletionRevision;
+    const result = fetchAlertsForSync(startMs, endMs, { requireComplete: true }, runtime);
+    result.catch(() => undefined);
+    return { startMs, result, deletionRevision };
+  }
+
+  /**
+   * A window's alerts, from its prefetch when there is one. A prefetch that a
+   * decision deletion overlapped is dropped and requested again: it may have been
+   * read before the deletion, and writing it would bring the decision back.
+   */
+  async function resolveAlertWindow(
+    startMs: number,
+    endMs: number,
+    runtime: InstanceSyncRuntime,
+    prefetched?: PrefetchedAlertWindow,
+  ): Promise<FetchedAlerts> {
+    if (prefetched) {
+      // Waited for even when already outdated, so LAPI still serves one request at a time.
+      const fetched = await prefetched.result;
+      if (prefetched.deletionRevision === runtime.client.decisionDeletionRevision) return fetched;
+    }
+    return fetchAlertsForSync(startMs, endMs, { requireComplete: true }, runtime);
+  }
+
   async function syncAlertWindow(
     startMs: number,
     endMs: number,
@@ -1211,6 +1352,7 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
     onFetched?: (windowLabel: string, alerts: number, decisions: number) => void,
     runtime = getInstanceSyncRuntime(primaryInstance.id),
     freshBulkImport = false,
+    fetchOptions: AlertWindowFetchOptions = {},
   ): Promise<WindowSyncSummary> {
     const windowLabel = formatSyncWindow(startMs, endMs, nowMs);
 
@@ -1218,17 +1360,13 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
       // LAPI accepts relative, whole-second boundaries. Pad both sides by the
       // request timeout so transport delay and duration rounding can only make
       // the response a superset, then constrain it to the exact SQLite window.
-      const fetchedAlerts = await fetchAlertsForSync(
-        startMs,
-        endMs,
-        { requireComplete: true },
-        runtime,
-      );
-      const alerts = fetchedAlerts.filter((alert) => isAlertInsideWindow(alert, startMs, endMs));
+      const fetched = await resolveAlertWindow(startMs, endMs, runtime, fetchOptions.prefetched);
+      fetchOptions.afterFetch?.();
+      const alerts = fetched.alerts.filter((alert) => isAlertInsideWindow(alert, startMs, endMs));
       const decisionCount = countAlertDecisions(alerts);
       onFetched?.(windowLabel, alerts.length, decisionCount);
       const pruned = await reconcileSyncedAlertWindow(
-        alerts,
+        { alerts, observedAt: fetched.observedAt },
         new Date(startMs).toISOString(),
         new Date(endMs).toISOString(),
         runtime,
@@ -1301,18 +1439,22 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
   ): Promise<WindowSyncSummary> {
     const label = 'Active decisions older than the lookback';
     try {
-      const fetchedAlerts = await fetchAlertsForSync(
+      const fetched = await fetchAlertsForSync(
         lookbackStartMs,
         lookbackStartMs,
         { requireComplete: true, hasActiveDecision: true },
         runtime,
       );
-      const alerts = fetchedAlerts.filter((alert) => {
+      const alerts = fetched.alerts.filter((alert) => {
         const historyAt = Date.parse(resolveAlertHistoryAt(alert));
         return Number.isFinite(historyAt) && historyAt < lookbackStartMs;
       });
       const decisionCount = countAlertDecisions(alerts);
-      let changed = await persistChangedAlerts(alerts, runtime.instanceId, freshBulkImport);
+      let changed = await persistChangedAlerts(
+        { alerts, observedAt: fetched.observedAt },
+        runtime.instanceId,
+        freshBulkImport,
+      );
       let prunedAlerts = 0;
       let prunedDecisions = 0;
       if (!freshBulkImport) {
@@ -1704,6 +1846,7 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
       state: 'syncing',
       errors: [],
     });
+    historyStartedInstances.add(runtime.instanceId);
 
     const now = Date.now();
     // A resumed sync only fetches the range after the persisted watermark; the
@@ -1718,6 +1861,8 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
     let totalAlerts = 0;
     let totalDecisions = 0;
     let successfulWindows = 0;
+    // Windows run oldest first, so the last one without errors is the newest synced.
+    let committedThrough: number | null = null;
     const historicalErrors: string[] = [];
     let changed: boolean;
 
@@ -1741,8 +1886,21 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
       });
     }
 
+    // The next window is requested as soon as the current one has arrived, so
+    // LAPI answers while the current one is written. LAPI still serves one
+    // request at a time, and a window only counts as synced once it is written.
+    // Assigned in the fetch callback below, so declare it without narrowing to null.
+    let prefetched = null as PrefetchedAlertWindow | null;
     while (currentStart < now) {
       const currentEnd = Math.min(currentStart + chunkSizeMs, now);
+      const windowStart = currentStart;
+      const currentPrefetch = prefetched?.startMs === windowStart ? prefetched : undefined;
+      prefetched = null;
+      const prefetchNext = () => {
+        if (currentEnd >= now) return;
+        const nextEnd = Math.min(currentEnd + chunkSizeMs, now);
+        prefetched = prefetchAlertWindow(currentEnd, nextEnd, runtime);
+      };
       const progress = Math.round(((currentEnd - lookbackStart) / totalDuration) * 100);
       const windowLabel = formatSyncWindow(currentStart, currentEnd, now);
       const progressMessage = t('components.syncOverlay.statusFetchingWindow', {
@@ -1774,12 +1932,14 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
         },
         runtime,
         freshBulkImport,
+        { prefetched: currentPrefetch, afterFetch: prefetchNext },
       );
       totalAlerts += result.alerts;
       totalDecisions += result.decisions;
       successfulWindows += result.successfulWindows;
       historicalErrors.push(...result.errors);
       changed = result.changed || changed;
+      if (result.errors.length === 0) committedThrough = currentEnd;
 
       currentStart = currentEnd;
       await delay(100);
@@ -1845,6 +2005,7 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
       cachedDecisions,
       changed,
       syncedThrough: new Date(now).toISOString(),
+      committedThrough: committedThrough === null ? null : new Date(committedThrough).toISOString(),
     };
   }
 
@@ -1964,7 +2125,9 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
         let duplicateFlagsRefreshed = false;
         if (deferIndexUpdates && freshBulkImport) {
           const duplicateRefreshStartedAt = Date.now();
-          await syncWorker.refreshDecisionDuplicateFlags(new Date().toISOString());
+          await syncWorker.refreshDecisionDuplicateFlags(new Date().toISOString(), {
+            initialSync: true,
+          });
           duplicateFlagsRefreshed = true;
           console.log(
             `Decision duplicate index refreshed in ${formatElapsedTime(Date.now() - duplicateRefreshStartedAt)}.`,
@@ -1987,13 +2150,21 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
         }
         if (!duplicateFlagsRefreshed) {
           const duplicateRefreshStartedAt = Date.now();
-          await syncWorker.refreshDecisionDuplicateFlags(new Date().toISOString());
+          await syncWorker.refreshDecisionDuplicateFlags(new Date().toISOString(), {
+            initialSync: true,
+          });
           console.log(
             `Decision duplicate index refreshed in ${formatElapsedTime(Date.now() - duplicateRefreshStartedAt)}.`,
           );
         }
         cache.lastUpdate = syncSummary.syncedThrough;
-        instanceLastUpdates.set(primaryInstance.id, syncSummary.syncedThrough);
+        // A failed import committed nothing new, so neither the cursor nor the coverage moves.
+        if (syncSummary.state !== 'failed')
+          instanceLastUpdates.set(primaryInstance.id, syncSummary.syncedThrough);
+        instanceCoverage.set(
+          primaryInstance.id,
+          historyCoverage(instanceCoverage.get(primaryInstance.id), syncSummary),
+        );
         cache.isInitialized = syncSummary.state !== 'failed';
         cache.isComplete = syncSummary.state === 'complete';
         if (syncSummary.state === 'complete') {
@@ -2189,6 +2360,7 @@ ${errorSummary}  Status: ${syncSummary.state}
                   cachedDecisions: database.countDecisions(runtime.instanceId),
                   changed: false,
                   syncedThrough: new Date().toISOString(),
+                  committedThrough: null,
                 };
               }
             }),
@@ -2204,7 +2376,9 @@ ${errorSummary}  Status: ${syncSummary.state}
           await syncWorker.rebuildSearchIndexes();
           indexesRebuilt = true;
         }
-        await syncWorker.refreshDecisionDuplicateFlags(new Date().toISOString());
+        await syncWorker.refreshDecisionDuplicateFlags(new Date().toISOString(), {
+          initialSync: true,
+        });
 
         const anyUsable = summaries.some((summary) => summary.state !== 'failed');
         cache.isInitialized = anyUsable || (retryingSubset && initializedBefore);
@@ -2226,6 +2400,10 @@ ${errorSummary}  Status: ${syncSummary.state}
           const summary = summaries[index];
           if (summary.state !== 'failed')
             instanceLastUpdates.set(runtime.instanceId, summary.syncedThrough);
+          instanceCoverage.set(
+            runtime.instanceId,
+            historyCoverage(instanceCoverage.get(runtime.instanceId), summary),
+          );
           runtime.client.updateStatus(
             summary.state === 'complete',
             summary.errors[0] ? { message: summary.errors[0] } : null,
@@ -2329,6 +2507,10 @@ ${errorSummary}  Status: ${syncSummary.state}
           cachedDecisions: database.countDecisions(),
           changed: summaries.some((summary) => summary.changed),
           syncedThrough: cache.lastUpdate || completedAt,
+          // The combined cache is only covered as far as its least covered instance.
+          committedThrough: summaries.every((summary) => summary.committedThrough)
+            ? (summaries.map((summary) => summary.committedThrough!).sort()[0] ?? null)
+            : null,
         };
         console.log(
           `All instance histories finalized in ${formatElapsedTime(Date.now() - startedAt)}.`,
@@ -2481,10 +2663,12 @@ ${errorSummary}  Status: ${syncSummary.state}
         // after this timestamp is intentionally picked up by the next overlap.
         cache.lastUpdate = new Date(deltaStartedAt).toISOString();
         instanceLastUpdates.set(primaryInstance.id, cache.lastUpdate);
+        instanceCoverage.set(primaryInstance.id, cache.lastUpdate);
         const reconcileError =
           reconcileSummary.lastError ||
           (reconcileSummary.errors[0] ? new Error(reconcileSummary.errors[0]) : null);
         lapiClient.updateStatus(reconcileSummary.errors.length === 0, reconcileError);
+        recordPrimaryRefreshResult(null, reconcileError);
         const completedReconcileWindows = reconcileSummary.successfulWindows + (headWindow ? 1 : 0);
         console.log(
           `Delta update complete: ${deltaSummary.alerts} alerts and ${deltaSummary.decisions} decisions synced; ${completedReconcileWindows} reconciliation window${completedReconcileWindows === 1 ? '' : 's'} completed`,
@@ -2500,6 +2684,7 @@ ${errorSummary}  Status: ${syncSummary.state}
       if (!removalPublished) publishCleanupChanges(removed);
       console.error('Failed to update cache delta:', error.message);
       lapiClient.updateStatus(false, error);
+      recordPrimaryRefreshResult(error);
       if (options.throwOnError) throw error;
     }
   }
@@ -2535,6 +2720,7 @@ ${errorSummary}  Status: ${syncSummary.state}
       }).catch((error) => {
         state.setReconcileWindowState(reconcileStateBeforeRefresh);
         publishCleanupChanges(removed);
+        recordPrimaryRefreshResult(error);
         throw error;
       });
       let publishedRevision: string | null = null;
@@ -2547,7 +2733,9 @@ ${errorSummary}  Status: ${syncSummary.state}
         );
         cache.lastUpdate = new Date(now).toISOString();
         instanceLastUpdates.set(primaryInstance.id, cache.lastUpdate);
+        instanceCoverage.set(primaryInstance.id, cache.lastUpdate);
         lapiClient.updateStatus(true, null);
+        recordPrimaryRefreshResult(null);
         state.cacheRefreshCompletedAt = new Date().toISOString();
         publishedRevision = state.cacheRefreshCompletedAt;
         console.log(
@@ -2644,7 +2832,11 @@ ${errorSummary}  Status: ${syncSummary.state}
     if (removed.alerts === 0 && removed.decisions === 0) return;
     prepareDashboardStatsAfterRefreshInBackground(true, undefined, 'retention cleanup');
     state.cacheRefreshCompletedAt = new Date().toISOString();
-    publishCacheUpdate(state.cacheRefreshCompletedAt);
+    // Cleanup removes old rows of every instance.
+    publishCacheUpdate(
+      state.cacheRefreshCompletedAt,
+      config.instances.map((instance) => instance.id),
+    );
   }
 
   async function maybeRunIncrementalVacuum(): Promise<void> {
@@ -2823,6 +3015,22 @@ ${errorSummary}  Status: ${syncSummary.state}
     return source === 'startup' || source === 'bootstrap retry';
   }
 
+  /**
+   * Resolves to true as soon as one instance is signed in, and to false once all
+   * have failed. The historical sync signs in to the others itself, so a LAPI that
+   * is unreachable or slow to answer does not hold back the rest.
+   */
+  async function loginToAnyInstance(source: string): Promise<boolean> {
+    const logins = config.instances.map(async (instance) => {
+      const label = config.instances.length > 1 ? `, ${instance.name}` : '';
+      if (!(await lapiClients.get(instance.id)!.login(`bootstrap: ${source}${label}`))) {
+        throw new Error(`Authentication failed for ${instance.name}`);
+      }
+      return true;
+    });
+    return Promise.any(logins).catch(() => false);
+  }
+
   async function ensureBootstrapReady(source = 'bootstrap'): Promise<boolean> {
     if (state.stopped || !lapiClient.hasAuthConfig()) {
       return false;
@@ -2853,8 +3061,8 @@ ${errorSummary}  Status: ${syncSummary.state}
     state.bootstrapSource = source;
     state.bootstrapPromise = (async () => {
       console.log(`Starting bootstrap recovery (${source})...`);
-      if (!lapiClient.hasToken()) {
-        const loginSuccess = await lapiClient.login(`bootstrap: ${source}`);
+      if (!config.instances.some((instance) => lapiClients.get(instance.id)!.hasToken())) {
+        const loginSuccess = await loginToAnyInstance(source);
         if (state.stopped) return false;
         if (!loginSuccess) {
           scheduleBootstrapRetry(`authentication failed during ${source}`);
@@ -3015,7 +3223,7 @@ ${errorSummary}  Status: ${syncSummary.state}
         }
         runtime.failureLogged = false;
       } catch (error: any) {
-        const message = error?.message || 'Unknown error';
+        const message = describeConnectionError(error) || 'Unknown error';
         if (!runtime.failureLogged) {
           console.warn(
             `${runtime.label}CrowdSec machine heartbeat or metrics update failed: ${message}`,
@@ -3125,7 +3333,9 @@ ${errorSummary}  Status: ${syncSummary.state}
     if (authResponse) return authResponse;
     if (!authorized) return undefined;
 
-    if (!lapiClient.hasToken()) {
+    // With several instances, an unreachable first LAPI must not block the API for
+    // the others. Requests that need a LAPI sign in through that instance's client.
+    if (config.instances.length === 1 && !lapiClient.hasToken()) {
       const success = await lapiClient.login('request authentication');
       if (!success) {
         return context.json({ error: 'Failed to authenticate with CrowdSec LAPI' }, 502);
@@ -3145,6 +3355,7 @@ ${errorSummary}  Status: ${syncSummary.state}
     planDueReconcileWindows,
     recordReconcileWindowSuccess,
     runPlannedReconcileWindows,
+    settleRefreshStatus,
     finishReconcilePlan,
     syncHistory,
     updateCacheDelta,

@@ -383,10 +383,14 @@ function parseSync(value: unknown, label: string): InstanceSyncOverrides {
   };
 }
 
-export function parseManualDecisionScenarios(value: unknown, label: string): string[] | undefined {
+export function parseManualDecisionScenarios(
+  value: unknown,
+  label: string,
+  allowedKeys: readonly string[] = ['scenarios'],
+): string[] | undefined {
   if (value === undefined) return undefined;
   const input = record(value, label);
-  knownKeys(input, ['scenarios'], label);
+  knownKeys(input, allowedKeys, label);
   if (input.scenarios === undefined) return undefined;
   const entries = Array.isArray(input.scenarios) ? Array.from(input.scenarios) : null;
   if (!entries || entries.some((entry) => typeof entry !== 'string' || !entry.trim())) {
@@ -421,6 +425,13 @@ export function parseInstancesConfig(
     const id = endpointId(input.id === undefined ? String(instanceIndex) : input.id, `${label}.id`);
     const name =
       input.name === undefined ? `Instance ${instanceIndex}` : string(input.name, `${label}.name`);
+    // "all" selects every instance in URLs, the API, and stored filters. It is harmless on its own,
+    // so existing single-instance setups that use it keep starting.
+    if (id === 'all' && instanceInputs.length > 1) {
+      throw new Error(
+        `Configuration error: ${label}.id "all" is reserved for selecting every instance; choose another id.`,
+      );
+    }
     if (ids.has(id)) throw new Error(`Configuration error: duplicate instance id "${id}".`);
     if (names.has(name.toLocaleLowerCase()))
       throw new Error(`Configuration error: duplicate instance name "${name}".`);
