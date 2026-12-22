@@ -264,6 +264,7 @@ describe('CrowdsecDatabase duplicates and indexes', () => {
     db.close();
   });
 
+  // 200k expired keys. Overnight CI has finished this just under 60s, and timed out just past it.
   test('incrementally refreshes more expired decisions than a call can take as arguments', () => {
     const db = createTestDatabase();
     const expiring = 200_000;
@@ -305,7 +306,7 @@ describe('CrowdsecDatabase duplicates and indexes', () => {
     expect(db.getMeta('decision_duplicate_refresh_at')?.value).toBe('2029-07-01T00:00:00.000Z');
 
     db.close();
-  }, 60_000);
+  }, 120_000);
 
   test('deleting retained expired decisions does not dirty active duplicate flags', () => {
     const db = createTestDatabase();

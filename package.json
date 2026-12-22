@@ -47,7 +47,7 @@
     "@types/sortablejs": "^1.15.9",
     "better-sqlite3": "13.2.0",
     "hono": "5.0.3",
-    "i18next": "^27.2.15",
+    "i18next": "^27.2.16",
     "jose": "^6.3.1",
     "local-reverse-geocoder": "0.17.0",
     "mmdb-lib": "3.0.5",
