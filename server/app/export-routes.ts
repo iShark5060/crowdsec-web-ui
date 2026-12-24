@@ -59,8 +59,8 @@ function exportFileName(now: Date): string {
  * Exports every cached alert and decision as one JSON document.
  *
  * The document is written while SQLite is read in batches, so its size is not
- * limited by server memory. `HEAD` runs this handler without reading the body,
- * which lets the browser check permissions before it starts a download.
+ * limited by server memory. `HEAD` returns the same headers without starting
+ * the stream, which lets the browser check permissions before it starts a download.
  *
  * The route compresses the file itself and marks it `no-transform`, so the
  * global compression middleware leaves it alone: that middleware reads the body
@@ -90,6 +90,21 @@ export function registerExportRoutes(options: ExportRouteOptions): void {
     }
 
     const now = new Date();
+    const gzip = acceptsGzip(context.req.header('Accept-Encoding'));
+    const headers = {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Disposition': `attachment; filename="${exportFileName(now)}"`,
+      'Cache-Control': 'private, no-store, no-transform',
+      Vary: 'Accept-Encoding',
+      ...(gzip ? { 'Content-Encoding': 'gzip' } : {}),
+    };
+    // Hono answers HEAD by running this GET handler, then cancelling the body.
+    // Cancelling the export stream is logged as a failed download, so HEAD
+    // must not start one. The settings page uses HEAD as a permission check.
+    if (context.req.method === 'HEAD') {
+      return new Response(null, { headers });
+    }
+
     const instanceIds = config.instances.map((instance) => instance.id);
     const includeSimulated = config.simulationsEnabled;
     const counts: Partial<Record<ExportType, number>> = {};
@@ -197,8 +212,7 @@ export function registerExportRoutes(options: ExportRouteOptions): void {
     );
 
     // What the client is sent. The compressor is created on the first read, so
-    // a HEAD request, whose body is never read, does not start reading the cache.
-    const gzip = acceptsGzip(context.req.header('Accept-Encoding'));
+    // a cancel before any byte is pulled does not start reading the cache.
     let source: ReadableStreamDefaultReader<Uint8Array> | null = null;
     const body = new ReadableStream<Uint8Array>(
       {
@@ -234,14 +248,6 @@ export function registerExportRoutes(options: ExportRouteOptions): void {
       { highWaterMark: 0 },
     );
 
-    return new Response(body, {
-      headers: {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Content-Disposition': `attachment; filename="${exportFileName(now)}"`,
-        'Cache-Control': 'private, no-store, no-transform',
-        Vary: 'Accept-Encoding',
-        ...(gzip ? { 'Content-Encoding': 'gzip' } : {}),
-      },
-    });
+    return new Response(body, { headers });
   });
 }
