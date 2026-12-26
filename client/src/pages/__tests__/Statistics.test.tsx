@@ -5,12 +5,22 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import {
   DEFAULT_STATISTICS_SETTINGS,
+  type DismissedFinding,
   type StatisticsConfiguration,
   type StatisticsResponse,
   type StatisticsScenario,
 } from '../../../../shared/statistics';
 import { StatisticsSettings } from '../../components/StatisticsSettings';
-import { addDecision, addDecisions, checkAllowlist, fetchConfig, lookupManualDecisions } from '../../lib/api';
+import {
+  addDecision,
+  addDecisions,
+  checkAllowlist,
+  dismissFinding,
+  fetchConfig,
+  fetchDismissedFindings,
+  lookupManualDecisions,
+  restoreFinding,
+} from '../../lib/api';
 import { createDateTimeContextValue, DateTimeContext, DEFAULT_DATE_TIME_SETTINGS } from '../../lib/dateTime';
 import { I18nContext, type I18nContextValue } from '../../lib/i18n';
 import { loadStoredQuickFilters, saveStoredQuickFilters } from '../../lib/quickFilters';
@@ -26,6 +36,9 @@ vi.mock('../../lib/api', () => ({
   addDecisions: vi.fn(),
   checkAllowlist: vi.fn(),
   lookupManualDecisions: vi.fn(),
+  fetchDismissedFindings: vi.fn(),
+  dismissFinding: vi.fn(),
+  restoreFinding: vi.fn(),
 }));
 vi.mock('../../lib/sessionFetch', () => ({ sessionFetch: vi.fn() }));
 vi.mock('recharts', () => ({
@@ -66,10 +79,21 @@ const configuration: StatisticsConfiguration = {
 };
 function payload(): StatisticsResponse {
   return {
-    filters: { from: '2026-10-09', to: '2026-11-07', instance: 'all', simulation: 'live', limit: 10 },
+    filters: {
+      from: '2026-10-09',
+      to: '2026-11-07',
+      instance: 'all',
+      simulation: 'live',
+      limit: 10,
+    },
     revision: 1,
     configuration,
-    coverage: { from: '2026-11-01T00:00:00Z', through: '2026-11-07T12:00:00Z', partial: true, comparisonPartial: true },
+    coverage: {
+      from: '2026-11-01T00:00:00Z',
+      through: '2026-11-07T12:00:00Z',
+      partial: true,
+      comparisonPartial: true,
+    },
     totals: {
       alerts: 12,
       events: 48,
@@ -83,6 +107,7 @@ function payload(): StatisticsResponse {
     },
     previousTotals: null,
     targets: [{ label: 'web.example.com', count: 9, uniqueIPs: 1 }],
+    endpoints: [{ label: '/wp-login.php', count: 7, uniqueIPs: 1 }],
     attackers: [
       {
         value: '192.0.2.7',
@@ -161,6 +186,15 @@ function payload(): StatisticsResponse {
     botDetection: null,
   };
 }
+function dismissed(entry: Partial<DismissedFinding> & Pick<DismissedFinding, 'type'>): DismissedFinding {
+  return {
+    instance: 'all',
+    subject: '',
+    dismissedAt: '2026-11-07T00:00:00Z',
+    expiresAt: null,
+    ...entry,
+  };
+}
 function Location() {
   const location = useLocation();
   return (
@@ -188,6 +222,16 @@ beforeEach(() => {
   } as ConfigResponse);
   vi.mocked(sessionFetch).mockImplementation(async () => Response.json(payload()));
   vi.mocked(lookupManualDecisions).mockResolvedValue({ decisions: [] });
+  vi.mocked(fetchDismissedFindings).mockResolvedValue([]);
+  vi.mocked(dismissFinding).mockImplementation(async ({ instance, type, subject, days }) =>
+    dismissed({
+      instance,
+      type,
+      subject,
+      expiresAt: days === null ? null : new Date(Date.now() + days * 86_400_000).toISOString(),
+    }),
+  );
+  vi.mocked(restoreFinding).mockResolvedValue();
 });
 afterEach(() => {
   vi.clearAllMocks();
@@ -243,7 +287,9 @@ describe('Statistics page', () => {
     expect(within(topIps).queryByRole('separator', { name: 'Resize Actions column' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Reset widths' })).not.toBeInTheDocument();
 
-    fireEvent.keyDown(within(topIps).getByRole('separator', { name: 'Resize IP column' }), { key: 'ArrowRight' });
+    fireEvent.keyDown(within(topIps).getByRole('separator', { name: 'Resize IP column' }), {
+      key: 'ArrowRight',
+    });
 
     expect(topIps).toHaveAttribute('data-column-widths', 'fixed');
     expect(topScenarios).not.toHaveAttribute('data-column-widths');
@@ -263,7 +309,10 @@ describe('Statistics page', () => {
     mount(
       <Provide
         context={DateTimeContext}
-        value={createDateTimeContextValue({ ...DEFAULT_DATE_TIME_SETTINGS, timeZone: 'Europe/Berlin' })}
+        value={createDateTimeContextValue({
+          ...DEFAULT_DATE_TIME_SETTINGS,
+          timeZone: 'Europe/Berlin',
+        })}
       >
         <Statistics />
       </Provide>,
@@ -272,7 +321,9 @@ describe('Statistics page', () => {
     fireEvent.click(within(attacker).getAllByRole('cell')[1]);
     await screen.findByRole('link', { name: 'View Alerts' });
     expect(screen.getByTestId('location').textContent).toContain('ip=192.0.2.7');
-    fireEvent.change(screen.getByRole('combobox', { name: 'Rankings' }), { target: { value: '50' } });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Rankings' }), {
+      target: { value: '50' },
+    });
     await waitFor(() => expect(screen.getByTestId('location').textContent).toContain('limit=50'));
     await screen.findByRole('row', { name: '192.0.2.7' });
     const link = screen.getByRole('link', { name: 'View Alerts' });
@@ -314,7 +365,10 @@ describe('Statistics page', () => {
     mount(
       <Provide
         context={DateTimeContext}
-        value={createDateTimeContextValue({ ...DEFAULT_DATE_TIME_SETTINGS, timeZone: 'Europe/Berlin' })}
+        value={createDateTimeContextValue({
+          ...DEFAULT_DATE_TIME_SETTINGS,
+          timeZone: 'Europe/Berlin',
+        })}
       >
         <Statistics />
       </Provide>,
@@ -426,6 +480,39 @@ describe('Statistics page', () => {
       );
     },
   );
+
+  test('filters Statistics by a top endpoint and finds its alerts by the path', async () => {
+    mount();
+    const card = async () =>
+      (await screen.findByRole('heading', { name: 'Top Endpoints' })).closest('.rounded-xl') as HTMLElement;
+    fireEvent.click(within(await card()).getByRole('button', { name: /wp-login/ }));
+    const alerts = new URL(
+      (await screen.findByRole('link', { name: 'View Alerts' })).getAttribute('href')!,
+      'http://localhost',
+    );
+    await waitFor(() =>
+      expect(
+        new URLSearchParams(String(vi.mocked(sessionFetch).mock.calls.at(-1)?.[0]).split('?')[1]).get('endpoint'),
+      ).toBe('/wp-login.php'),
+    );
+    expect(alerts.searchParams.get('q')).toContain('"/wp-login.php" AND ');
+    // Decisions do not record paths.
+    expect(screen.queryByRole('link', { name: 'View Decisions' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Clear Endpoint' }));
+    await waitFor(() => expect(screen.getByTestId('location').textContent).not.toContain('endpoint='));
+  });
+
+  test('shows the endpoints card only with endpoints to rank or to clear', async () => {
+    vi.mocked(sessionFetch).mockImplementation(async () =>
+      Response.json({ ...payload(), endpoints: [] } satisfies StatisticsResponse),
+    );
+    const { unmount } = mount();
+    await screen.findByRole('heading', { name: 'Top Targets' });
+    expect(screen.queryByRole('heading', { name: 'Top Endpoints' })).not.toBeInTheDocument();
+    unmount();
+    mount(<Statistics />, '/statistics?endpoint=%2Fgone');
+    expect(await screen.findByRole('heading', { name: 'Top Endpoints' })).toBeInTheDocument();
+  });
 
   test('keeps machine counts without machine links and the ban action independent of the attacker row', async () => {
     mount();
@@ -609,7 +696,11 @@ describe('Statistics page', () => {
     }));
     vi.mocked(sessionFetch).mockImplementation(async (url) =>
       String(url).includes('/api/statistics/details')
-        ? Response.json({ kind: 'returned', ips: [ip('203.0.113.9'), ip('203.0.113.10')], total: 2 })
+        ? Response.json({
+            kind: 'returned',
+            ips: [ip('203.0.113.9'), ip('203.0.113.10')],
+            total: 2,
+          })
         : Response.json({ ...data, totals: { ...data.totals, returnedAfterRemediation: 2 } }),
     );
     mount();
@@ -619,7 +710,9 @@ describe('Statistics page', () => {
     expect(await within(finding).findByText('Decision added')).toBeInTheDocument();
     expect(lookupManualDecisions).toHaveBeenCalledWith(['203.0.113.9', '203.0.113.10']);
     expect(
-      within(within(finding).getByRole('row', { name: '203.0.113.10' })).getByRole('button', { name: 'Ban' }),
+      within(within(finding).getByRole('row', { name: '203.0.113.10' })).getByRole('button', {
+        name: 'Ban',
+      }),
     ).toBeInTheDocument();
     // A single pending value does not need a bulk action.
     expect(within(finding).queryByRole('button', { name: /Ban all/ })).not.toBeInTheDocument();
@@ -754,7 +847,15 @@ describe('Statistics page', () => {
         ],
         networks: [{ label: 'Example Cloud', count: 120, uniqueIPs: 25 }],
         quietMachines: [{ value: web, label: 'Web', previous: 80 }],
-        increases: [{ value: '["default","m-1"]', label: 'Server one', current: 60, previous: 10, change: 50 }],
+        increases: [
+          {
+            value: '["default","m-1"]',
+            label: 'Server one',
+            current: 60,
+            previous: 10,
+            change: 50,
+          },
+        ],
       } satisfies StatisticsResponse),
     );
     mount();
@@ -897,7 +998,11 @@ describe('Statistics page', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Add Decision' }));
     expect(await within(returned).findByText('Decision added')).toBeInTheDocument();
     expect(addDecision).toHaveBeenCalledWith(
-      expect.objectContaining({ ip: '203.0.113.9', duration: '7d', reason: 'Returned after remediation' }),
+      expect.objectContaining({
+        ip: '203.0.113.9',
+        duration: '7d',
+        reason: 'Returned after remediation',
+      }),
     );
 
     const network = screen.getByText(/Example Cloud accounts for 60%/).closest('li')!;
@@ -1038,7 +1143,9 @@ describe('Statistics page', () => {
       ),
     ).toBeInTheDocument();
     // A flagged submission blocks nothing, but its IPs are not a profile gap either.
-    const flagged = screen.getByRole('row', { name: 'crowdsecurity/suspicious-browser-submission' });
+    const flagged = screen.getByRole('row', {
+      name: 'crowdsecurity/suspicious-browser-submission',
+    });
     expect(within(flagged).getByText('20% by any scenario').closest('td')).not.toHaveClass('text-red-600');
     // Neither bot-detection alert is a hub item, so neither links to the hub.
     expect(within(flagged).queryByRole('link')).not.toBeInTheDocument();
@@ -1046,9 +1153,11 @@ describe('Statistics page', () => {
       within(screen.getByRole('row', { name: 'crowdsecurity/rejected-browser-submission' })).queryByRole('link'),
     ).not.toBeInTheDocument();
     expect(
-      within(screen.getByRole('row', { name: 'crowdsecurity/appsec-bot-challenge-too-many-submissions' })).getByRole(
-        'link',
-      ),
+      within(
+        screen.getByRole('row', {
+          name: 'crowdsecurity/appsec-bot-challenge-too-many-submissions',
+        }),
+      ).getByRole('link'),
     ).toHaveAttribute(
       'href',
       'https://app.crowdsec.net/hub/author/crowdsecurity/scenarios/appsec-bot-challenge-too-many-submissions',
@@ -1063,8 +1172,18 @@ describe('Statistics page', () => {
         : Response.json({
             ...data,
             botDetection: {
-              rejected: { alerts: 1837, uniqueIPs: 1416, remediatedIPsAnyScenario: 0, previous: null },
-              flagged: { alerts: 731, uniqueIPs: 602, remediatedIPsAnyScenario: 376, previous: null },
+              rejected: {
+                alerts: 1837,
+                uniqueIPs: 1416,
+                remediatedIPsAnyScenario: 0,
+                previous: null,
+              },
+              flagged: {
+                alerts: 731,
+                uniqueIPs: 602,
+                remediatedIPsAnyScenario: 376,
+                previous: null,
+              },
               bans: { remediations: 0, remediatedIPs: 0, previous: null },
             },
           } satisfies StatisticsResponse),
@@ -1100,6 +1219,7 @@ describe('Statistics page', () => {
     ['scenario', 'crowdsecurity/rejected-browser-submission'],
     ['machine', '["default","m-1"]'],
     ['target', 'web.example.com'],
+    ['endpoint', '/wp-login.php'],
   ] as const)('does not report missing bot bans while a %s filter excludes them', async (key, value) => {
     const data = payload();
     vi.mocked(sessionFetch).mockImplementation(async (url) =>
@@ -1221,7 +1341,13 @@ describe('Statistics page', () => {
         succeeded: 1,
         failed: 0,
       })
-      .mockResolvedValueOnce({ added: ['203.0.113.10'], allowlisted: [], results, succeeded: 1, failed: 0 });
+      .mockResolvedValueOnce({
+        added: ['203.0.113.10'],
+        allowlisted: [],
+        results,
+        succeeded: 1,
+        failed: 0,
+      });
     vi.mocked(sessionFetch).mockImplementation(async (url) => {
       if (String(url).includes('/api/statistics/details')) {
         // 30 matches: the first request lists 25, "Show more" asks for the rest.
@@ -1300,7 +1426,10 @@ describe('Statistics page', () => {
       })
       .mockResolvedValueOnce({
         added: [],
-        allowlisted: values.map((value) => ({ value, allowlisted: [{ ...edge, reason: 'office' }] })),
+        allowlisted: values.map((value) => ({
+          value,
+          allowlisted: [{ ...edge, reason: 'office' }],
+        })),
         results: [],
         succeeded: 0,
         failed: 0,
@@ -1375,8 +1504,24 @@ describe('Statistics page', () => {
           remediatedIPs: 1,
           repeatAttackers: 1,
         },
-        increases: [{ value: '["edge","proxy-02"]', label: 'proxy-02', current: 1896, previous: 366, change: 1530 }],
-        decreases: [{ value: '["default","web-01"]', label: 'web-01', current: 50, previous: 200, change: -150 }],
+        increases: [
+          {
+            value: '["edge","proxy-02"]',
+            label: 'proxy-02',
+            current: 1896,
+            previous: 366,
+            change: 1530,
+          },
+        ],
+        decreases: [
+          {
+            value: '["default","web-01"]',
+            label: 'web-01',
+            current: 50,
+            previous: 200,
+            change: -150,
+          },
+        ],
         quietMachines: [{ value: '["default","dev-bastion"]', label: 'dev-bastion', previous: 120 }],
       } satisfies StatisticsResponse),
     );
@@ -1460,7 +1605,11 @@ describe('Statistics polling', () => {
     vi.mocked(fetchConfig).mockResolvedValueOnce({
       statistics: {
         ...configuration,
-        status: { ...configuration.status, backlog: 55715, error: 'Statistics worker exceeded its 30-second timeout' },
+        status: {
+          ...configuration.status,
+          backlog: 55715,
+          error: 'Statistics worker exceeded its 30-second timeout',
+        },
       },
     } as ConfigResponse);
 
@@ -1491,7 +1640,11 @@ describe('Statistics polling', () => {
         return Response.json({ kind: 'returned', ips, total: ips.length });
       }
       const data = payload();
-      return Response.json({ ...data, revision, totals: { ...data.totals, returnedAfterRemediation: revision } });
+      return Response.json({
+        ...data,
+        revision,
+        totals: { ...data.totals, returnedAfterRemediation: revision },
+      });
     });
     mount();
     fireEvent.click(await screen.findByRole('button', { name: /1 IPs attacked again/ }));
@@ -1560,7 +1713,9 @@ describe('Statistics selection', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Last 7 days' }));
     await waitFor(() => expect(screen.getByTestId('location').textContent).toContain('range=7'));
     fireEvent.change(screen.getByRole('combobox', { name: 'Mode' }), { target: { value: 'all' } });
-    fireEvent.change(screen.getByRole('combobox', { name: 'Rankings' }), { target: { value: '20' } });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Rankings' }), {
+      target: { value: '20' },
+    });
     await waitFor(() =>
       expect(JSON.parse(localStorage.getItem('statistics_selection')!)).toEqual({
         preset: '7',
@@ -1590,7 +1745,12 @@ describe('Statistics selection', () => {
   test('restores a custom date range and lets the URL override it', async () => {
     localStorage.setItem(
       'statistics_selection',
-      JSON.stringify({ from: '2026-09-01', to: '2026-09-15', simulation: 'simulated', limit: '50' }),
+      JSON.stringify({
+        from: '2026-09-01',
+        to: '2026-09-15',
+        simulation: 'simulated',
+        limit: '50',
+      }),
     );
     const first = mount(<Statistics />, '/statistics');
     await waitFor(() => expect(sessionFetch).toHaveBeenCalled());
@@ -1638,7 +1798,12 @@ describe('Statistics settings', () => {
   test('locks managed controls and saves editable settings through the API', async () => {
     const managed = {
       ...configuration,
-      managed: { retentionDays: { path: 'statistics.retentionDays', env: 'CONFIG_STATISTICS_RETENTION_DAYS' } },
+      managed: {
+        retentionDays: {
+          path: 'statistics.retentionDays',
+          env: 'CONFIG_STATISTICS_RETENTION_DAYS',
+        },
+      },
     };
     vi.mocked(sessionFetch).mockResolvedValue(Response.json({ success: true, statistics: managed }));
     const showToast = vi.fn();
@@ -1654,7 +1819,9 @@ describe('Statistics settings', () => {
     const retention = await screen.findByRole('spinbutton', { name: /Retention/ });
     expect(retention).toBeDisabled();
     expect(screen.getByText(/CONFIG_STATISTICS_RETENTION_DAYS/)).toBeInTheDocument();
-    fireEvent.change(screen.getByRole('textbox', { name: /Job interval/ }), { target: { value: '30m' } });
+    fireEvent.change(screen.getByRole('textbox', { name: /Job interval/ }), {
+      target: { value: '30m' },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(showToast).toHaveBeenCalledWith('Settings saved.', 'success'));
     expect(sessionFetch).toHaveBeenCalledWith(
@@ -1664,5 +1831,228 @@ describe('Statistics settings', () => {
         body: JSON.stringify({ enabled: true, jobInterval: '30m', jobTimeBudget: '30s' }),
       }),
     );
+  });
+});
+
+describe('dismissing findings', () => {
+  const web = '["default","m-2"]';
+  const scenarioRow = (label: string, count = 80): StatisticsScenario => ({
+    label,
+    count,
+    uniqueIPs: 60,
+    machines: 2,
+    remediations: 0,
+    remediatedIPs: 0,
+    remediatedIPsAnyScenario: 0,
+    remediationTypes: [],
+    activeDays: 1,
+    firstActivity: null,
+    lastActivity: null,
+    previous: 10,
+  });
+  /** In order: a quiet machine, an unremediated scenario, returning IPs, and two in-band scenarios. */
+  const respond = (probing = 80) => {
+    const data = payload();
+    vi.mocked(sessionFetch).mockImplementation(async () =>
+      Response.json({
+        ...data,
+        totals: { ...data.totals, returnedAfterRemediation: 4 },
+        scenarios: [
+          scenarioRow('crowdsecurity/http-technology-probing', probing),
+          scenarioRow('crowdsecurity/vpatch-a'),
+          scenarioRow('crowdsecurity/vpatch-b'),
+        ],
+        quietMachines: [{ value: web, label: 'Web', previous: 80 }],
+      } satisfies StatisticsResponse),
+    );
+  };
+  const card = async () =>
+    (await screen.findByRole('heading', { name: 'Findings' })).closest('.rounded-xl') as HTMLElement;
+  const item = async (text: RegExp) => (await within(await card()).findByText(text)).closest('li')!;
+  const openMenu = async (text: RegExp) => {
+    fireEvent.click(within(await item(text)).getByRole('button', { name: 'Dismiss finding' }));
+    return within(screen.getByRole('menu'))
+      .getAllByRole('menuitem')
+      .map((entry) => entry.textContent);
+  };
+  const choose = (name: string) => fireEvent.click(screen.getByRole('menuitem', { name }));
+  const findingCount = async () => within(await card()).getAllByRole('button', { name: 'Dismiss finding' }).length;
+
+  test('hides a finding for good, whatever its counts are, and restores it', async () => {
+    respond();
+    const { unmount } = mount();
+    expect(await openMenu(/http-technology-probing raised 80 alerts/)).toEqual(['Dismiss', 'Hide for 30 days']);
+    choose('Dismiss');
+    await waitFor(() => expect(screen.queryByText(/http-technology-probing raised/)).not.toBeInTheDocument());
+    expect(dismissFinding).toHaveBeenCalledExactlyOnceWith({
+      instance: 'all',
+      type: 'unremediated-scenario',
+      subject: 'crowdsecurity/http-technology-probing',
+      days: null,
+    });
+    expect((await card()).contains(document.activeElement)).toBe(true);
+    unmount();
+
+    respond(95);
+    vi.mocked(fetchDismissedFindings).mockResolvedValue([
+      dismissed({
+        type: 'unremediated-scenario',
+        subject: 'crowdsecurity/http-technology-probing',
+      }),
+    ]);
+    mount();
+    await item(/Web raised no alerts/);
+    expect(screen.queryByText(/http-technology-probing raised/)).not.toBeInTheDocument();
+    const toggle = screen.getByRole('button', { name: '1 dismissed' });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(toggle);
+    const hidden = await item(/http-technology-probing raised 95 alerts/);
+    expect(within(hidden).queryByText(/Hidden until/)).not.toBeInTheDocument();
+    fireEvent.click(within(hidden).getByRole('button', { name: 'Restore' }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: /dismissed$/ })).not.toBeInTheDocument());
+    expect(restoreFinding).toHaveBeenCalledTimes(1);
+    expect(await findingCount()).toBe(5);
+  });
+
+  test('only offers to snooze findings that could mask something new, and shows until when', async () => {
+    respond();
+    mount();
+    expect(await openMenu(/4 IPs attacked again/)).toEqual(['Hide for 30 days']);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(await openMenu(/Web raised no alerts/)).toEqual(['Hide for 30 days']);
+    choose('Hide for 30 days');
+    fireEvent.click(await screen.findByRole('button', { name: '1 dismissed' }));
+    expect(within(await item(/Web raised no alerts/)).getByText(/^Hidden until /)).toBeInTheDocument();
+    expect(dismissFinding).toHaveBeenCalledExactlyOnceWith({
+      instance: 'all',
+      type: 'quiet-machine',
+      subject: web,
+      days: 30,
+    });
+  });
+
+  test('dismisses and restores all in-band findings at once', async () => {
+    respond();
+    mount();
+    expect(await openMenu(/vpatch-a/)).toEqual(['Dismiss', 'Hide for 30 days', 'Dismiss all in-band findings']);
+    choose('Dismiss all in-band findings');
+    fireEvent.click(await screen.findByRole('button', { name: '2 dismissed' }));
+    expect(dismissFinding).toHaveBeenCalledExactlyOnceWith({
+      instance: 'all',
+      type: 'in-band-scenario',
+      subject: '*',
+      days: null,
+    });
+    fireEvent.click(within(await item(/vpatch-b/)).getByRole('button', { name: 'Restore all in-band findings' }));
+    await waitFor(async () => expect(await findingCount()).toBe(5));
+    expect(restoreFinding).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ instance: 'all', type: 'in-band-scenario', subject: '*' }),
+    );
+  });
+
+  test('restoring all in-band findings includes ones dismissed individually', async () => {
+    respond();
+    vi.mocked(fetchDismissedFindings).mockResolvedValue([
+      dismissed({ type: 'in-band-scenario', subject: 'crowdsecurity/vpatch-a' }),
+      dismissed({
+        type: 'unremediated-scenario',
+        subject: 'crowdsecurity/http-technology-probing',
+      }),
+    ]);
+    mount();
+    await openMenu(/vpatch-b/);
+    choose('Dismiss all in-band findings');
+    fireEvent.click(await screen.findByRole('button', { name: '3 dismissed' }));
+    fireEvent.click(within(await item(/vpatch-b/)).getByRole('button', { name: 'Restore all in-band findings' }));
+    // Other types stay dismissed.
+    expect(await screen.findByRole('button', { name: '1 dismissed' })).toBeInTheDocument();
+    expect(await findingCount()).toBe(4);
+    expect(
+      vi
+        .mocked(restoreFinding)
+        .mock.calls.map(([entry]) => entry.subject)
+        .sort(),
+    ).toEqual(['*', 'crowdsecurity/vpatch-a']);
+  });
+
+  test.each(['', '&instance=default'])(
+    'keeps dismissals of the only instance that is still visible (%s)',
+    async (selection) => {
+      respond();
+      vi.mocked(fetchDismissedFindings).mockResolvedValue([
+        dismissed({
+          instance: 'default',
+          type: 'in-band-scenario',
+          subject: 'crowdsecurity/vpatch-a',
+        }),
+      ]);
+      mount(<Statistics />, `/statistics?from=2026-10-09&to=2026-11-07${selection}`);
+      fireEvent.click(await screen.findByRole('button', { name: '1 dismissed' }));
+      expect(within(await item(/vpatch-a/)).getByRole('button', { name: 'Restore' })).toBeInTheDocument();
+      // New ones apply everywhere, as there is no other instance to tell apart.
+      await openMenu(/vpatch-b/);
+      choose('Dismiss');
+      await screen.findByRole('button', { name: '2 dismissed' });
+      expect(dismissFinding).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ instance: 'all' }));
+    },
+  );
+
+  test('applies a dismissal to the instance it was made on, but machines to every view', async () => {
+    vi.mocked(fetchConfig).mockResolvedValue({
+      statistics: configuration,
+      lookback_days: 7,
+      instances: [
+        { id: 'default', name: 'Production' },
+        { id: 'lab', name: 'Lab' },
+      ],
+    } as ConfigResponse);
+    respond();
+    vi.mocked(fetchDismissedFindings).mockResolvedValue([
+      dismissed({ instance: 'lab', type: 'in-band-scenario', subject: 'crowdsecurity/vpatch-a' }),
+      dismissed({ type: 'in-band-scenario', subject: 'crowdsecurity/vpatch-b' }),
+      dismissed({ type: 'returned-ips', expiresAt: '2026-01-01T00:00:00Z' }),
+    ]);
+    const { unmount } = mount();
+    await item(/vpatch-a/);
+    // The expired entry no longer hides anything.
+    await item(/4 IPs attacked again/);
+    expect(screen.getByRole('button', { name: '1 dismissed' })).toBeInTheDocument();
+    unmount();
+
+    mount(<Statistics />, '/statistics?from=2026-10-09&to=2026-11-07&instance=lab');
+    expect(await screen.findByRole('button', { name: '2 dismissed' })).toBeInTheDocument();
+    await openMenu(/http-technology-probing/);
+    choose('Dismiss');
+    await screen.findByRole('button', { name: '3 dismissed' });
+    expect(dismissFinding).toHaveBeenLastCalledWith(
+      expect.objectContaining({ instance: 'lab', type: 'unremediated-scenario' }),
+    );
+    await openMenu(/Web raised no alerts/);
+    choose('Hide for 30 days');
+    await screen.findByRole('button', { name: '4 dismissed' });
+    expect(dismissFinding).toHaveBeenLastCalledWith(
+      expect.objectContaining({ instance: 'all', type: 'quiet-machine' }),
+    );
+  });
+
+  test('waits for the dismissed findings, shows all when they cannot load, and keeps a finding that cannot be saved', async () => {
+    respond();
+    let fail = (_error: Error) => {};
+    vi.mocked(fetchDismissedFindings).mockReturnValue(
+      new Promise((_resolve, reject) => {
+        fail = reject;
+      }),
+    );
+    vi.mocked(dismissFinding).mockRejectedValue(new Error('offline'));
+    mount();
+    expect(within(await card()).getByRole('status')).toHaveTextContent('Loading...');
+    expect(screen.queryByText(/Web raised no alerts/)).not.toBeInTheDocument();
+    fail(new Error('offline'));
+    await item(/Web raised no alerts/);
+    expect(await findingCount()).toBe(5);
+    await openMenu(/vpatch-a/);
+    choose('Dismiss');
+    expect(await within(await card()).findByRole('alert')).toHaveTextContent('Could not save the change. Try again.');
+    expect(await findingCount()).toBe(5);
   });
 });

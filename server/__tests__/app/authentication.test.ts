@@ -73,7 +73,7 @@ test('security middleware applies CSP, private API caching, origin checks, and b
   expect(csp).toContain("default-src 'self'");
   expect(csp).toContain("frame-ancestors 'none'");
   expect(pageHtml).toContain(
-    `<script nonce="${nonce}">window.__BASE_PATH__="/crowdsec";window.__BRANDING__={"appName":"CrowdSec Web UI","defaultAppName":"CrowdSec Web UI","logoUrl":null,"logoDarkUrl":null,"theme":{"light":{"accent":null,"neutral":null},"dark":{"accent":null,"neutral":null}}};</script>`,
+    `<script nonce="${nonce}">window.__BASE_PATH__="/crowdsec";window.__BRANDING__={"appName":"CrowdSec Web UI","defaultAppName":"CrowdSec Web UI","logoUrl":null,"logoDarkUrl":null,"theme":{"light":{"accent":null,"neutral":null,"sidebar":null},"dark":{"accent":null,"neutral":null,"sidebar":null}},"font":"system"};</script>`,
   );
   // The theme is applied in <head>, under the same nonce, before the body paints.
   const themeScript = `<script nonce="${nonce}">${THEME_BOOTSTRAP_SCRIPT}</script>`;
@@ -118,7 +118,10 @@ test('password throttling cannot be bypassed with spoofed forwarded addresses', 
     const response = await controller.fetch(
       new Request('http://localhost/crowdsec/api/auth/login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': `198.51.100.${attempt + 1}` },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': `198.51.100.${attempt + 1}`,
+        },
         body: JSON.stringify({ username: 'admin', password: 'WrongSecret123' }),
       }),
     );
@@ -225,7 +228,12 @@ cs_node_wl_hits_ok_total{name="crowdsecurity/whitelists",source="/var/log/auth.l
       machines: [expect.objectContaining({ name: 'edge-1', requests: 3 })],
       parserSources: [expect.objectContaining({ source: '/var/log/auth.log', successRate: 0.95 })],
       whitelists: [
-        expect.objectContaining({ name: 'crowdsecurity/whitelists', reason: 'private', hits: 5, whitelisted: 3 }),
+        expect.objectContaining({
+          name: 'crowdsecurity/whitelists',
+          reason: 'private',
+          hits: 5,
+          whitelisted: 3,
+        }),
       ],
     }),
   );
@@ -238,7 +246,10 @@ cs_node_wl_hits_ok_total{name="crowdsecurity/whitelists",source="/var/log/auth.l
     }),
   );
   expect(preferenceResponse.status).toBe(200);
-  expect(await preferenceResponse.json()).toEqual({ success: true, metrics_sidebar_visible: false });
+  expect(await preferenceResponse.json()).toEqual({
+    success: true,
+    metrics_sidebar_visible: false,
+  });
 
   const updatedConfigResponse = await controller.fetch(new Request('http://localhost/crowdsec/api/config'));
   expect(await updatedConfigResponse.json()).toEqual(expect.objectContaining({ metrics_sidebar_visible: false }));
@@ -708,7 +719,9 @@ test('dashboard auth supports optional TOTP for password login', async () => {
     }),
   );
   expect(setupAlreadyEnabled.status).toBe(400);
-  expect(await setupAlreadyEnabled.json()).toMatchObject({ error: 'TOTP is already enabled for this account' });
+  expect(await setupAlreadyEnabled.json()).toMatchObject({
+    error: 'TOTP is already enabled for this account',
+  });
 
   const disableWithoutPassword = await controller.fetch(
     new Request('http://localhost/crowdsec/api/auth/totp', {
@@ -787,7 +800,10 @@ test('dashboard auth supports optional TOTP for password login', async () => {
     new Request('http://localhost/crowdsec/api/auth/totp', {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json', cookie: sessionCookie },
-      body: JSON.stringify({ currentPassword: 'Secret123', code: await generate({ secret: totpSetupPayload.secret }) }),
+      body: JSON.stringify({
+        currentPassword: 'Secret123',
+        code: await generate({ secret: totpSetupPayload.secret }),
+      }),
     }),
   );
   expect(throttledDisable.status).toBe(429);
@@ -848,7 +864,10 @@ test('disabling TOTP requires a fresh authenticator code', async () => {
   expect(await wrongCode.json()).toMatchObject({ error: 'Invalid authenticator code' });
   expect(database.getAuthUserByUsername('admin')?.totp_enabled).toBe(1);
 
-  const disabled = await disable({ currentPassword: 'Secret123', code: await generate({ secret }) });
+  const disabled = await disable({
+    currentPassword: 'Secret123',
+    code: await generate({ secret }),
+  });
   expect(disabled.status).toBe(200);
   expect(await disabled.json()).toMatchObject({ totpEnabled: false });
   expect(database.getAuthUserByUsername('admin')?.totp_enabled).toBe(0);
@@ -938,7 +957,10 @@ test('dashboard auth enforces an environment-configured TOTP seed for the passwo
     }),
   );
   const sessionCookie = setup.headers.get('set-cookie') || '';
-  expect(database.getAuthUserByUsername('admin')).toMatchObject({ totp_enabled: 0, totp_secret: null });
+  expect(database.getAuthUserByUsername('admin')).toMatchObject({
+    totp_enabled: 0,
+    totp_secret: null,
+  });
 
   const status = await controller.fetch(
     new Request('http://localhost/crowdsec/api/auth/status', {
@@ -954,7 +976,9 @@ test('dashboard auth enforces an environment-configured TOTP seed for the passwo
     }),
   );
   expect(totpSetup.status).toBe(400);
-  expect(await totpSetup.json()).toMatchObject({ error: 'TOTP is already enabled for this account' });
+  expect(await totpSetup.json()).toMatchObject({
+    error: 'TOTP is already enabled for this account',
+  });
 
   const passwordOnlyLogin = await controller.fetch(
     new Request('http://localhost/crowdsec/api/auth/login', {
@@ -1150,7 +1174,11 @@ describe('OIDC role mapping', () => {
   });
 
   test('also applies the unmatched-user policy when group lists are empty', () => {
-    const emptyGroups = { oidcAdminGroups: [], oidcReadOnlyGroups: [], oidcUnmatchedRole: 'deny' as const };
+    const emptyGroups = {
+      oidcAdminGroups: [],
+      oidcReadOnlyGroups: [],
+      oidcUnmatchedRole: 'deny' as const,
+    };
     expect(resolveOidcRole(emptyGroups, ['admins'])).toBeNull();
     expect(resolveOidcRole({ ...emptyGroups, oidcUnmatchedRole: 'admin' }, [])).toBe('admin');
     expect(resolveOidcRole({ ...emptyGroups, oidcUnmatchedRole: 'read-only' }, [])).toBe('read-only');

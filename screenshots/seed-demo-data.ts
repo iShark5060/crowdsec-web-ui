@@ -71,6 +71,7 @@ type DemoAlertOptions = {
   asName: string;
   asNumber: number;
   target: string;
+  paths?: string[];
   machine: string;
   origin: string;
   latitude: number;
@@ -96,6 +97,9 @@ function buildEvents(alert: DemoAlertOptions) {
       { key: 'log_type', value: index % 2 === 0 ? 'auth' : 'access' },
       { key: 'method', value: index % 2 === 0 ? 'password' : 'GET' },
       { key: 'status', value: index % 2 === 0 ? 'failed' : '403' },
+      ...(alert.paths
+        ? [{ key: 'http_path', value: alert.paths[index % alert.paths.length] }]
+        : []),
     ],
   }));
 }
@@ -404,6 +408,7 @@ database.upsertNotificationRule({
   $type: 'alert-spike',
   $enabled: 1,
   $severity: 'critical',
+  $mark_read_on_delivery: 0,
   $channel_ids_json: JSON.stringify(['channel-ntfy']),
   $config_json: JSON.stringify({
     window_minutes: 60,
@@ -421,6 +426,7 @@ database.upsertNotificationRule({
   $type: 'application-update',
   $enabled: 1,
   $severity: 'info',
+  $mark_read_on_delivery: 0,
   $channel_ids_json: JSON.stringify(['channel-ntfy']),
   $config_json: JSON.stringify({}),
 });

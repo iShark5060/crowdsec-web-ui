@@ -1,7 +1,7 @@
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 
 import type { FacetResponse } from '../../../shared/contracts';
-import { QueryWorkerTimeoutError, type DatabaseQueryWorker } from '../../query-worker-client';
+import { DatabaseQueryWorker, QueryWorkerTimeoutError } from '../../query-worker-client';
 import { createController, destroyTempDir, sampleAlert, seedAlert } from './harness';
 
 describe('createApp facet API', () => {
@@ -35,7 +35,11 @@ describe('createApp facet API', () => {
       }),
     ];
     const { controller, database } = createController({
-      initialCacheState: { isInitialized: true, isComplete: true, lastUpdate: new Date().toISOString() },
+      initialCacheState: {
+        isInitialized: true,
+        isComplete: true,
+        lastUpdate: new Date().toISOString(),
+      },
     });
     alerts.forEach((alert) => seedAlert(database, alert));
 
@@ -112,7 +116,11 @@ describe('createApp facet API', () => {
 
   test('supports value search, empty buckets, and clamps facet limits', async () => {
     const { controller, database } = createController({
-      initialCacheState: { isInitialized: true, isComplete: true, lastUpdate: new Date().toISOString() },
+      initialCacheState: {
+        isInitialized: true,
+        isComplete: true,
+        lastUpdate: new Date().toISOString(),
+      },
     });
     seedAlert(
       database,
@@ -136,7 +144,10 @@ describe('createApp facet API', () => {
     const emptyResponse = await controller.fetch(
       new Request('http://localhost/crowdsec/api/alerts/facets?field=scenario'),
     );
-    expect(((await emptyResponse.json()) as FacetResponse).values).toContainEqual({ value: '', count: 1 });
+    expect(((await emptyResponse.json()) as FacetResponse).values).toContainEqual({
+      value: '',
+      count: 1,
+    });
 
     const searchResponse = await controller.fetch(
       new Request('http://localhost/crowdsec/api/alerts/facets?field=as&search=amazon&limit=999'),
@@ -166,7 +177,11 @@ describe('createApp facet API', () => {
   test('separates facet values from labels and expands multi-valued alert metadata', async () => {
     const now = Date.now();
     const { controller, database } = createController({
-      initialCacheState: { isInitialized: true, isComplete: true, lastUpdate: new Date().toISOString() },
+      initialCacheState: {
+        isInitialized: true,
+        isComplete: true,
+        lastUpdate: new Date().toISOString(),
+      },
     });
     seedAlert(
       database,
@@ -264,7 +279,11 @@ describe('createApp facet API', () => {
   test('returns decision action and active/expired status counts', async () => {
     const now = Date.now();
     const { controller, database } = createController({
-      initialCacheState: { isInitialized: true, isComplete: true, lastUpdate: new Date().toISOString() },
+      initialCacheState: {
+        isInitialized: true,
+        isComplete: true,
+        lastUpdate: new Date().toISOString(),
+      },
     });
     seedAlert(
       database,
@@ -345,7 +364,11 @@ describe('createApp facet API', () => {
     } as unknown as DatabaseQueryWorker;
     const { controller, database } = createController({
       facetQueryWorker,
-      initialCacheState: { isInitialized: true, isComplete: true, lastUpdate: new Date().toISOString() },
+      initialCacheState: {
+        isInitialized: true,
+        isComplete: true,
+        lastUpdate: new Date().toISOString(),
+      },
     });
 
     const response = await controller.fetch(new Request('http://localhost/crowdsec/api/alerts/facets?field=country'));
@@ -355,5 +378,83 @@ describe('createApp facet API', () => {
     controller.stopBackgroundTasks();
     database.close();
     destroyTempDir();
+  });
+
+  test('reads alert facets from the filter index only where that returns the same values faster', async () => {
+    const { controller, database } = createController({
+      initialCacheState: {
+        isInitialized: true,
+        isComplete: true,
+        lastUpdate: new Date().toISOString(),
+      },
+    });
+    [
+      sampleAlert({
+        id: 1,
+        uuid: 'scan-1',
+        scenario: 'ssh',
+        source: { ip: '1.1.1.1', cn: 'DE', as_name: 'Hetzner' },
+      }),
+      sampleAlert({
+        id: 2,
+        uuid: 'scan-2',
+        scenario: 'ssh',
+        source: { ip: '2.2.2.2', cn: 'US', as_name: 'AWS' },
+      }),
+      sampleAlert({
+        id: 3,
+        uuid: 'scan-3',
+        scenario: 'nginx',
+        source: { ip: '3.3.3.3', cn: 'DE', as_name: 'Hetzner' },
+      }),
+    ].forEach((alert) => seedAlert(database, alert));
+    const allSpy = vi.spyOn(DatabaseQueryWorker.prototype, 'all');
+    const filterIndex = 'FROM alerts INDEXED BY idx_alerts_filters';
+    const tableOrder = 'FROM alerts NOT INDEXED';
+
+    try {
+      for (const [query, table] of [
+        ['field=scenario', filterIndex],
+        ['field=as&country=DE', filterIndex],
+        ['field=scenario&instance=default&q=ip:1.1.1.1', filterIndex],
+        ['field=decision&q=scenario:ssh', filterIndex],
+        ['field=origin&scenario=ssh', filterIndex],
+        ['field=target', tableOrder],
+        ['field=machine', tableOrder],
+        // Conditions on columns outside the index need every row anyway.
+        ['field=scenario&q=target:ssh', tableOrder],
+        ['field=scenario&q=machine', tableOrder],
+        // Left to the planner: seekable conditions, and decisions of the matching alerts.
+        ['field=scenario&q=ip:1.1.1.1', null],
+        ['field=scenario&q=date>=2020-01-01', null],
+        ['field=target&country=DE', null],
+        ['field=decision', null],
+      ] as const) {
+        allSpy.mockClear();
+        const response = await controller.fetch(new Request(`http://localhost/crowdsec/api/alerts/facets?${query}`));
+        // oxlint-disable-next-line vitest/valid-expect -- upstream assertion message or pending rejection
+        expect(response.status, query).toBe(200);
+        const { values } = (await response.json()) as FacetResponse;
+        const [sql, params] = allSpy.mock.calls.find(([statement]) => statement.includes('facet_rows'))!;
+        // oxlint-disable-next-line vitest/valid-expect -- upstream assertion message or pending rejection
+        if (table) expect(sql, query).toContain(table);
+        // oxlint-disable-next-line vitest/valid-expect -- upstream assertion message or pending rejection
+        else expect(sql, query).not.toMatch(/FROM alerts (?:NOT INDEXED|INDEXED BY)/);
+
+        const unhinted = database.db
+          .prepare(sql.replace(/ (?:NOT INDEXED|INDEXED BY idx_alerts_filters)/g, ''))
+          .all(...params!) as Array<{ value: string; count: number }>;
+        // oxlint-disable-next-line vitest/valid-expect -- upstream assertion message or pending rejection
+        expect(
+          values.map(({ value, count }) => ({ value, count })),
+          query,
+        ).toEqual(unhinted.map(({ value, count }) => ({ value: value || '', count })));
+      }
+    } finally {
+      allSpy.mockRestore();
+      controller.stopBackgroundTasks();
+      database.close();
+      destroyTempDir();
+    }
   });
 });

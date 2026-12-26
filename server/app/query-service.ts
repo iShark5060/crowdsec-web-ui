@@ -41,8 +41,16 @@ import {
   createDashboardDecisionPrimaries,
   getDashboardBucketKeyFromTimestamp,
 } from './dashboard-stats';
-import { searchAstContainsField, type SqlCondition, type SqlWhere } from './search-sql';
+import {
+  decisionSearchReadsTableRow,
+  isAlertSearchCoveredByFilterIndex,
+  searchAstContainsField,
+  type AlertCountIndexHint,
+  type SqlCondition,
+  type SqlWhere,
+} from './search-sql';
 import type {
+  AlertExportKey,
   AlertListFilters,
   DashboardAlertStatsRecord,
   DashboardDecisionStatsRecord,
@@ -237,6 +245,16 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
   }
 
   /**
+   * Whether a scope selects every cached row. Rows of instances removed from the
+   * configuration are still filtered out, but they are too few to seek past.
+   */
+  function readsWholeCache(filters: { instanceId: string; scopeInstanceIds?: string[] }): boolean {
+    return (
+      !filters.scopeInstanceIds && (filters.instanceId === 'all' || config.instances.length === 1)
+    );
+  }
+
+  /**
    * Key of the instances a dashboard stats index covers: one instance ID, `all`, or `set:` and the
    * IDs a limited user may see. Instance IDs contain neither `:` nor `,`.
    */
@@ -418,7 +436,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
         listCacheKey,
         baseWhere,
         filteredWhere,
-        getAlertCountIndexHint(filters, searchAst),
+        getAlertCountIndexHint(filters, searchAst, readsWholeCache(filters)),
       );
       const windowPromise = queryAlertPageWindow(
         `${listCacheKey}:${pageRequest.pageSize}:${windowNumber}`,
@@ -473,7 +491,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     cacheKey: string,
     baseWhere: SqlWhere,
     filteredWhere: SqlWhere,
-    filteredIndexHint: '' | 'INDEXED BY idx_alerts_filters',
+    filteredIndexHint: AlertCountIndexHint,
   ): Promise<AlertListCounts> {
     // The first parameter is the moving lookback boundary; oldest_created_at governs its expiry.
     const baseKey = JSON.stringify([baseWhere.toSql(), ...baseWhere.params.slice(1)]);
@@ -497,7 +515,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
   function cachedAlertCount(
     cacheKey: string,
     where: SqlWhere,
-    indexHint: '' | 'INDEXED BY idx_alerts_filters' = '',
+    indexHint: AlertCountIndexHint = '',
     label?: string,
   ) {
     const now = Date.now();
@@ -528,7 +546,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
 
   async function queryAlertCountAndOldest(
     where: SqlWhere,
-    indexHint: '' | 'INDEXED BY idx_alerts_filters' = '',
+    indexHint: AlertCountIndexHint = '',
     label = 'baseline alert count',
   ): Promise<{ count: number; oldestCreatedAt: string | null }> {
     const row = await queryWorker.get<{ count: number; oldest_created_at: string | null }>(
@@ -631,7 +649,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
         listCacheKey,
         baseWhere,
         filteredWhere,
-        getAlertCountIndexHint(filters, searchAst),
+        getAlertCountIndexHint(filters, searchAst, readsWholeCache(filters)),
       );
       const offset = (pageRequest.page - 1) * pageRequest.pageSize;
       let windowSize = ALERT_SESSION_MIN_WINDOW;
@@ -906,13 +924,17 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
 
   async function queryAlertDecisionSummaries(
     alertIds: Array<string | number>,
+    instanceId?: string,
   ): Promise<Map<string, AlertDecisionSummary>> {
     const summaries = new Map<string, AlertDecisionSummary>();
     if (alertIds.length === 0) return summaries;
 
     const now = new Date().toISOString();
     const filterByAlertIds = alertIds.length <= 900;
-    const placeholders = filterByAlertIds ? alertIds.map(() => '?').join(', ') : '';
+    const where = createSqlWhere();
+    if (filterByAlertIds)
+      where.add(`alert_id IN (${alertIds.map(() => '?').join(', ')})`, ...alertIds);
+    if (instanceId !== undefined) where.add('instance_id = ?', instanceId);
     const rows = await queryWorker.all<{
       alert_id: string | number;
       origin?: string | null;
@@ -925,10 +947,10 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       SUM(CASE WHEN stop_at > ? THEN 1 ELSE 0 END) AS active_count,
       SUM(CASE WHEN stop_at <= ? THEN 1 ELSE 0 END) AS expired_count
     FROM decisions INDEXED BY idx_decisions_alert_summary
-    ${filterByAlertIds ? `WHERE alert_id IN (${placeholders})` : ''}
+    ${where.toSql()}
     GROUP BY alert_id, origin, simulated
   `,
-      filterByAlertIds ? [now, now, ...alertIds] : [now, now],
+      [now, now, ...where.params],
     );
 
     const originsByAlertId = new Map<string, Set<string>>();
@@ -987,7 +1009,13 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     activeDecisionListQueries += 1;
     try {
       const now = new Date().toISOString();
-      const query = buildDecisionListQuery(filters, searchAst, includeExpired, now);
+      const query = buildDecisionListQuery(
+        filters,
+        searchAst,
+        includeExpired,
+        now,
+        await pickDecisionCandidateSource(filters, searchAst, includeExpired, now),
+      );
       const countCacheKey = includeExpired
         ? null
         : JSON.stringify({
@@ -1005,7 +1033,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
           pageIndex * pageRequest.pageSize,
           (pageIndex + 1) * pageRequest.pageSize,
         );
-        rows = await queryPromotedDecisionRowsByInternalIds(pageInternalIds);
+        rows = await queryDecisionRowsByInternalIds(pageInternalIds, '0');
         counts = {
           total: window.total,
           unfilteredTotal: window.unfilteredTotal,
@@ -1031,29 +1059,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
         ]);
       }
 
-      const alertCoordinates = new Map<string, { latitude: number; longitude: number }>();
-      const decisions = rows.map((row) => {
-        const decision = decisionFromRow(row);
-        if (row.alert_kind) decision.kind = row.alert_kind;
-        if (row.alert_message) decision.message = row.alert_message;
-        decision.instance_name = instanceName(String(decision.instance_id || primaryInstance.id));
-        const latitude = normalizeDashboardCoordinate(row.latitude, -90, 90);
-        const longitude = normalizeDashboardCoordinate(row.longitude, -180, 180);
-        if (
-          row.alert_id !== undefined &&
-          row.alert_id !== null &&
-          latitude !== undefined &&
-          longitude !== undefined
-        ) {
-          alertCoordinates.set(alertLocationKey(row.instance_id, row.alert_id), {
-            latitude,
-            longitude,
-          });
-        }
-        decision.is_duplicate = row.is_duplicate === 1;
-        return toDecisionListItem(decision, includeExpired);
-      });
-      const data = await enrichDecisionLocations(decisions, alertCoordinates);
+      const data = await buildDecisionListItems(rows, includeExpired);
 
       return {
         data,
@@ -1083,23 +1089,201 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     }
   }
 
-  async function queryPromotedDecisionRowsByInternalIds(
+  async function buildDecisionListItems(
+    rows: DecisionQueryRow[],
+    includeExpired: boolean,
+  ): Promise<DecisionListItem[]> {
+    const alertCoordinates = new Map<string, { latitude: number; longitude: number }>();
+    const decisions = rows.map((row) => {
+      const decision = decisionFromRow(row);
+      if (row.alert_kind) decision.kind = row.alert_kind;
+      if (row.alert_message) decision.message = row.alert_message;
+      decision.instance_name = instanceName(String(decision.instance_id || primaryInstance.id));
+      const latitude = normalizeDashboardCoordinate(row.latitude, -90, 90);
+      const longitude = normalizeDashboardCoordinate(row.longitude, -180, 180);
+      if (
+        row.alert_id !== undefined &&
+        row.alert_id !== null &&
+        latitude !== undefined &&
+        longitude !== undefined
+      ) {
+        alertCoordinates.set(alertLocationKey(row.instance_id, row.alert_id), {
+          latitude,
+          longitude,
+        });
+      }
+      decision.is_duplicate = row.is_duplicate === 1;
+      return toDecisionListItem(decision, includeExpired);
+    });
+    return enrichDecisionLocations(decisions, alertCoordinates);
+  }
+
+  /**
+   * Every alert that matches list filters, newest first. An export reads them once and then loads
+   * the rows in batches, so a sync during the download cannot shift, repeat, or reorder rows; rows
+   * deleted meanwhile are left out.
+   *
+   * Alerts are named by instance and upstream ID, not by internal ID, so that what is read later
+   * can only ever be the same alert, whatever happened to the cache during a long download.
+   */
+  async function queryAlertExportKeys(
+    filters: AlertListFilters,
+    searchAst: SearchNode | null,
+  ): Promise<AlertExportKey[]> {
+    const { filteredWhere } = buildAlertListWhere(filters, searchAst);
+    const row = await queryWorker.get<{ keys: string | null }>(
+      `
+    SELECT json_group_array(json_array(instance_id, upstream_id)) AS keys
+    FROM (
+      SELECT instance_id, upstream_id
+      FROM alerts
+      ${filteredWhere.toSql()}
+      ORDER BY created_at DESC, id DESC
+    )
+  `,
+      filteredWhere.params,
+      { label: 'alert export keys' },
+    );
+    return JSON.parse(row.keys || '[]') as AlertExportKey[];
+  }
+
+  /**
+   * One batch of an alert export: the list items and, for their nested data, the cached records.
+   * Only instances in the scope of `filters` are read, whatever the keys name.
+   */
+  async function queryAlertExportBatch(
+    keys: AlertExportKey[],
+    filters: AlertListFilters,
+  ): Promise<Array<{ item: SlimAlert; record: AlertRecord }>> {
+    const upstreamIdsByInstance = new Map<string, string[]>(
+      scopedInstanceIds(filters.scopeInstanceIds).map((instanceId) => [instanceId, []]),
+    );
+    for (const [instanceId, upstreamId] of keys)
+      upstreamIdsByInstance.get(instanceId)?.push(upstreamId);
+
+    // A history sync writes while requests read, so the decisions, which are found by internal ID,
+    // are limited to the alert's instance too.
+    const summaries = new Map<string, AlertDecisionSummary>();
+    const rows = (
+      await Promise.all(
+        [...upstreamIdsByInstance].map(async ([instanceId, upstreamIds]) => {
+          if (upstreamIds.length === 0) return [];
+          const instanceRows = await queryWorker.all<NormalizedAlertRow>(
+            `
+      SELECT ${ALERT_RECORD_COLUMNS}
+      FROM alerts
+      WHERE instance_id = ? AND upstream_id IN (${upstreamIds.map(() => '?').join(',')})
+    `,
+            [instanceId, ...upstreamIds],
+            { label: 'alert export rows' },
+          );
+          const internalIds = instanceRows
+            .map((row) => row.internal_id)
+            .filter((id): id is string | number => id !== undefined);
+          for (const [id, summary] of await queryAlertDecisionSummaries(internalIds, instanceId))
+            summaries.set(id, summary);
+          return instanceRows;
+        }),
+      )
+    ).flat();
+    const order = new Map(
+      keys.map(([instanceId, upstreamId], index) => [
+        alertLocationKey(instanceId, upstreamId),
+        index,
+      ]),
+    );
+    const position = (row: NormalizedAlertRow) =>
+      order.get(alertLocationKey(row.instance_id, row.id)) ?? Number.MAX_SAFE_INTEGER;
+    rows.sort((left, right) => position(left) - position(right));
+
+    const recordKey = (alert: { instance_id?: string; id: string | number }) =>
+      alertLocationKey(alert.instance_id, alert.id);
+    const records = new Map(
+      rows.map((row) => {
+        const record: AlertRecord = alertFromRow(row);
+        return [recordKey(record), record];
+      }),
+    );
+    return (await buildSlimAlertList(rows, summaries)).map((item) => ({
+      item,
+      record: records.get(recordKey(item))!,
+    }));
+  }
+
+  /**
+   * The internal IDs of every decision that matches list filters, newest first, with the duplicates
+   * and expired decisions the list would show.
+   */
+  async function queryDecisionExportIds(
+    filters: DecisionListFilters,
+    searchAst: SearchNode | null,
+    includeExpired: boolean,
+  ): Promise<string[]> {
+    const now = new Date().toISOString();
+    const query = buildDecisionListQuery(
+      filters,
+      searchAst,
+      includeExpired,
+      now,
+      await pickDecisionCandidateSource(filters, searchAst, includeExpired, now),
+    );
+    const row = await queryWorker.get<{ ids: string | null }>(
+      `
+    ${query.cteSql}
+    SELECT json_group_array(id) AS ids
+    FROM (
+      SELECT decisions.id AS id
+      FROM ${query.fromSql}
+      ${query.outerWhereSql}
+      ORDER BY decisions.created_at DESC, decisions.id DESC
+    )
+  `,
+      query.params,
+      { label: 'decision export IDs' },
+    );
+    return (JSON.parse(row.ids || '[]') as Array<string | number>).map(String);
+  }
+
+  /**
+   * One batch of a decision export. `filters` tell whether duplicates can be among the IDs, and
+   * limit the batch to the instances in their scope.
+   */
+  async function queryDecisionExportBatch(
     internalIds: string[],
+    filters: DecisionListFilters,
+  ): Promise<DecisionListItem[]> {
+    // Without duplicates every row is the one its group is listed as, whatever its stored flag says.
+    const rows = await queryDecisionRowsByInternalIds(
+      internalIds,
+      filters.showDuplicates ? '(is_duplicate = 1)' : '0',
+      filters,
+    );
+    return buildDecisionListItems(rows, true);
+  }
+
+  async function queryDecisionRowsByInternalIds(
+    internalIds: string[],
+    isDuplicateSql: '0' | '(is_duplicate = 1)',
+    scope?: Pick<DecisionListFilters, 'instanceId' | 'scopeInstanceIds'>,
   ): Promise<DecisionQueryRow[]> {
     if (internalIds.length === 0) return [];
-    const placeholders = internalIds.map(() => '?').join(',');
+    const where = createSqlWhere();
+    where.add(`decisions.id IN (${internalIds.map(() => '?').join(',')})`, ...internalIds);
+    // The unary `+` keeps SQLite on the primary key instead of an instance index.
+    if (scope)
+      addInstanceScope(where, scope.instanceId, scope.scopeInstanceIds, '+decisions.instance_id');
     return queryWorker.all<DecisionQueryRow>(
       `
-    SELECT ${DECISION_RECORD_COLUMNS}, 0 AS is_duplicate,
+    SELECT ${DECISION_RECORD_COLUMNS}, ${isDuplicateSql} AS is_duplicate,
       (SELECT kind FROM alerts WHERE alerts.id = decisions.alert_id) AS alert_kind,
       (SELECT message FROM alerts WHERE alerts.id = decisions.alert_id) AS alert_message,
       (SELECT latitude FROM alerts WHERE alerts.id = decisions.alert_id) AS latitude,
       (SELECT longitude FROM alerts WHERE alerts.id = decisions.alert_id) AS longitude
     FROM decisions AS decisions
-    WHERE decisions.id IN (${placeholders})
+    ${where.toSql()}
     ORDER BY decisions.created_at DESC, decisions.id DESC
   `,
-      internalIds,
+      where.params,
     );
   }
 
@@ -1249,11 +1433,76 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     }
   }
 
+  /**
+   * How a decision search that needs the table row of each candidate reads them:
+   * `table` in table order, `active` by seeking the unexpired ones, or `planner`.
+   */
+  type DecisionCandidateSource = 'planner' | 'table' | 'active';
+
+  // Above this share of unexpired decisions, reading the whole table is cheaper
+  // than looking each of them up.
+  const DECISION_TABLE_READ_MIN_ACTIVE_SHARE = 0.25;
+  const ACTIVE_DECISION_SHARE_TTL_MS = 60_000;
+  let activeDecisionShare: { validUntil: number; promise: Promise<number> } | null = null;
+
+  function queryActiveDecisionShare(now: string): Promise<number> {
+    const nowTimestamp = Date.now();
+    if (activeDecisionShare && activeDecisionShare.validUntil > nowTimestamp)
+      return activeDecisionShare.promise;
+    const promise = queryWorker
+      .get<{ active: number; total: number }>(
+        `
+    SELECT (SELECT COUNT(*) FROM decisions WHERE stop_at > ?) AS active,
+      (SELECT COUNT(*) FROM decisions) AS total
+  `,
+        [now],
+        { label: 'active decision share' },
+      )
+      .then((row) => (row.total > 0 ? row.active / row.total : 0))
+      // It only picks between two ways of reading the same rows.
+      .catch(() => 0);
+    activeDecisionShare = { validUntil: nowTimestamp + ACTIVE_DECISION_SHARE_TTL_MS, promise };
+    return promise;
+  }
+
+  /**
+   * The planner has no statistics and reads the candidates through an index of the
+   * instance, which looks up every decision, expired ones included.
+   */
+  async function pickDecisionCandidateSource(
+    filters: DecisionListFilters,
+    searchAst: SearchNode | null,
+    includeExpired: boolean,
+    now: string,
+  ): Promise<DecisionCandidateSource> {
+    if (
+      !decisionSearchReadsTableRow(searchAst) ||
+      searchAstContainsField(searchAst, 'id', 'alert', 'date', 'ip') ||
+      filters.alertIds.length > 0 ||
+      filters.dateStart ||
+      filters.dateEnd ||
+      filters.ip ||
+      filters.country ||
+      filters.scenario ||
+      filters.as ||
+      filters.target
+    )
+      return 'planner';
+    if (readsWholeCache(filters)) {
+      // The cache holds little besides decisions of the window and unexpired ones.
+      if (includeExpired) return 'table';
+      if ((await queryActiveDecisionShare(now)) >= DECISION_TABLE_READ_MIN_ACTIVE_SHARE)
+        return 'table';
+    }
+    return includeExpired ? 'planner' : 'active';
+  }
+
   function buildDecisionListQuery(
     filters: DecisionListFilters,
     searchAst: SearchNode | null,
     includeExpired: boolean,
     now: string,
+    candidateSource: DecisionCandidateSource = 'planner',
   ): {
     baseWhere: SqlWhere;
     filteredWhere: SqlWhere;
@@ -1261,6 +1510,8 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     pageCteSql: string;
     fromSql: string;
     countFromSql: string;
+    /** Table the duplicate ranking reads its candidates from. */
+    candidatesSql: string;
     outerWhereSql: string;
     params: unknown[];
     dynamicDedup: boolean;
@@ -1282,14 +1533,19 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       decisionFiltersCanSplitDuplicateGroup(filters, searchAst, includeExpired);
     const filteredWhere = baseWhere.clone();
     const pageIndex = getDecisionPageIndexHint(filters, searchAst);
-    if (
+    let candidatesSql = 'decisions';
+    if (dynamicDedup && candidateSource === 'table') {
+      candidatesSql = 'decisions NOT INDEXED';
+    } else if (
       dynamicDedup &&
       !includeExpired &&
-      pageIndex === 'INDEXED BY idx_decisions_duplicate_filters'
+      (candidateSource === 'active' || pageIndex === 'INDEXED BY idx_decisions_duplicate_filters')
     ) {
       // Both flag values must participate in ranking. Listing them lets SQLite
       // seek by instance and expiration past the first column of the index.
       filteredWhere.add('decisions.is_duplicate IN (0, 1)');
+      if (candidateSource === 'active')
+        candidatesSql = 'decisions INDEXED BY idx_decisions_duplicate_filters';
     }
     addDecisionSqlFilters(filteredWhere, filters, !dynamicDedup);
     const searchWhere = compileDecisionSearchSql(searchAst, filters, now);
@@ -1307,6 +1563,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
         countFromSql: filters.showDuplicates
           ? 'decisions AS decisions'
           : 'decisions AS decisions INDEXED BY idx_decisions_duplicate_filters',
+        candidatesSql,
         outerWhereSql: filteredWhere.toSql(),
         params: filteredWhere.params,
         dynamicDedup: false,
@@ -1329,7 +1586,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
                 id DESC
             )
           END AS filtered_duplicate_rank
-        FROM decisions
+        FROM ${candidatesSql}
         ${filteredWhere.toSql()}
       )
     `,
@@ -1346,7 +1603,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
                 id DESC
             )
           END AS filtered_duplicate_rank
-        FROM decisions
+        FROM ${candidatesSql}
         ${filteredWhere.toSql()}
       )
     `,
@@ -1358,6 +1615,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       ranked_filtered_decisions AS ranked_decisions
       INNER JOIN decisions AS decisions ON decisions.id = ranked_decisions.ranked_id
     `.trim(),
+      candidatesSql,
       outerWhereSql: 'WHERE ranked_decisions.filtered_duplicate_rank = 1',
       params: [now, ...filteredWhere.params],
       dynamicDedup: true,
@@ -1526,18 +1784,20 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       alertWhere.add(alertSearchWhere.sql, ...alertSearchWhere.params);
     }
 
+    const decisionNow = new Date(nowTimestamp).toISOString();
     const decisionQuery = buildDecisionListQuery(
       decisionFilters,
       decisionSearchAst,
       false,
-      new Date(nowTimestamp).toISOString(),
+      decisionNow,
+      await pickDecisionCandidateSource(decisionFilters, decisionSearchAst, false, decisionNow),
     );
     // With only active decisions, every matching duplicate group contributes
     // exactly one row. Counting groups avoids sorting the candidates by rank
     // and joining the winning IDs back to the full decisions table.
     const decisionCountFrom = decisionQuery.dynamicDedup
       ? `(
-        SELECT simulated FROM decisions
+        SELECT simulated FROM ${decisionQuery.candidatesSql}
         ${decisionQuery.filteredWhere.toSql()}
         GROUP BY instance_id, value, simulated
       )`
@@ -1554,7 +1814,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       !filters.dateStart &&
       !filters.dateEnd
         ? 'INDEXED BY idx_alerts_instance_simulated_created'
-        : getAlertCountIndexHint(alertFilters, alertSearchAst);
+        : getAlertCountIndexHint(alertFilters, alertSearchAst, readsWholeCache(alertFilters));
     const [alertRows, decisionRows] = await Promise.all([
       analyticsQueryWorker.all<{ simulated: number; count: number }>(
         `
@@ -1589,6 +1849,56 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       .reduce((sum, row) => sum + Number(row.count || 0), 0);
 
     return { alerts, decisions, simulatedAlerts, simulatedDecisions };
+  }
+
+  type AlertFacetTableSql =
+    | 'alerts'
+    | 'alerts INDEXED BY idx_alerts_filters'
+    | 'alerts NOT INDEXED';
+
+  /**
+   * Picks how an alert facet reads its rows. A facet visits every alert of the
+   * window, and the planner prefers the instance/date index, which then looks up
+   * the wide table row of each one. Conditions that can seek to a few alerts are
+   * left to the planner.
+   */
+  function alertFacetTableSql(
+    field: string,
+    filters: AlertListFilters,
+    searchAst: SearchNode | null,
+  ): AlertFacetTableSql {
+    if (
+      filters.date ||
+      filters.dateStart ||
+      filters.dateEnd ||
+      searchAstContainsField(searchAst, 'date', 'id')
+    ) {
+      return 'alerts';
+    }
+    // Within one instance the planner misses the address index and reads every row.
+    if (filters.instanceId === 'all' && (filters.ip || searchAstContainsField(searchAst, 'ip')))
+      return 'alerts';
+    const columnFilters = Boolean(
+      filters.ip || filters.country || filters.scenario || filters.as || filters.target,
+    );
+    // Reading the table in order costs a third of looking every row up through an
+    // index. Free text still seeks: its matches are row IDs, which need no index.
+    // One instance of several may own only a few rows, so it keeps its index.
+    const readTable = readsWholeCache(filters) && !columnFilters ? 'alerts NOT INDEXED' : 'alerts';
+    // Their values are only in the table row.
+    if (field === 'target' || field === 'machine') return readTable;
+    // These two only select alert IDs, which the smaller instance/date index holds.
+    if ((field === 'decision' || field === 'origin') && !searchAst && !columnFilters)
+      return 'alerts';
+    // Target and machine conditions read columns outside the filter index.
+    if (
+      searchAst &&
+      (!isAlertSearchCoveredByFilterIndex(searchAst) ||
+        searchAstContainsField(searchAst, 'target', 'machine'))
+    ) {
+      return readTable;
+    }
+    return 'alerts INDEXED BY idx_alerts_filters';
   }
 
   async function queryAlertFacet(
@@ -1640,6 +1950,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
         origin: "COALESCE(TRIM(origins), '')",
       } as Record<string, string>
     )[request.field];
+    const tableSql = alertFacetTableSql(request.field, effectiveFilters, prunedSearchAst);
     const instanceLabel =
       request.field === 'instance'
         ? buildInstanceFacetLabelSql('instance_id', config.instances)
@@ -1668,9 +1979,9 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
         searchAst,
         {
           sql: `
-          WITH filtered_alerts AS (
+          WITH filtered_alerts AS MATERIALIZED (
             SELECT id
-            FROM alerts
+            FROM ${tableSql}
             ${filteredWhere.toSql()}
           )
           SELECT 'active' AS value, 'active' AS label
@@ -1713,9 +2024,9 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
         searchAst,
         {
           sql: `
-          WITH filtered_alerts AS (
+          WITH filtered_alerts AS MATERIALIZED (
             SELECT id
-            FROM alerts
+            FROM ${tableSql}
             ${filteredWhere.toSql()}
           ),
           distinct_origins AS (
@@ -1755,7 +2066,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
           sql: `
           WITH filtered_alerts AS (
             SELECT id, target, extra_data
-            FROM alerts
+            FROM ${tableSql}
             ${filteredWhere.toSql()}
           ),
           distinct_targets AS (
@@ -1775,21 +2086,8 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     }
     if (!valueSql) throw new Error(`Unsupported alert facet field: ${request.field}`);
 
-    // For full-window IP and country facets the filter index holds every field we need.
-    // The instance/date index would fetch the entire alert row for each value.
-    const useCoveringIndex =
-      (request.field === 'ip' || request.field === 'country') &&
-      !prunedSearchAst &&
-      !effectiveFilters.date &&
-      !effectiveFilters.dateStart &&
-      !effectiveFilters.dateEnd &&
-      !effectiveFilters.ip &&
-      !effectiveFilters.country &&
-      !effectiveFilters.scenario &&
-      !effectiveFilters.as &&
-      !effectiveFilters.target;
     const response = await queryFacetValues(
-      useCoveringIndex ? 'alerts INDEXED BY idx_alerts_filters' : 'alerts',
+      tableSql,
       valueSql,
       [],
       filteredWhere,
@@ -1824,6 +2122,12 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       prunedSearchAst,
       effectiveIncludeExpired,
       now,
+      await pickDecisionCandidateSource(
+        effectiveFilters,
+        prunedSearchAst,
+        effectiveIncludeExpired,
+        now,
+      ),
     );
 
     const valueDefinition =
@@ -1939,7 +2243,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
   }
 
   async function queryFacetValues(
-    tableName: 'alerts' | 'alerts INDEXED BY idx_alerts_filters' | 'decisions',
+    tableName: AlertFacetTableSql | 'decisions',
     valueSql: string,
     valueParams: unknown[],
     where: SqlWhere,
@@ -2537,7 +2841,9 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       const stale = [...state.dashboardStatsCaches.values()]
         .reverse()
         .find(
-          (candidate) => candidate.scope === instanceId && candidate.primaryOnly === primaryOnly,
+          (candidate) =>
+            candidate.scope === instanceId &&
+            (candidate.primaryOnly === primaryOnly || candidate.completeDecisions),
         );
       return stale
         ? updateDashboardStatsIndex(cacheKey, stale, instanceId, primaryOnly)
@@ -2552,19 +2858,55 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     return promise;
   }
 
-  // The two modes filter decisions differently, but use the same alert rows.
-  function reusableDashboardAlerts(
+  /**
+   * The index of the other mode, if it is at this position. Both modes use the
+   * same alert rows, and a decision table with every duplicate serves both.
+   */
+  function currentDashboardIndexOfOtherMode(
     instanceId: string,
     primaryOnly: boolean,
     position: DashboardChangePosition,
-  ): RecordTable<DashboardAlertStatsRecord> | undefined {
+  ): DashboardStatsCache | undefined {
     const otherMode = state.dashboardStatsCaches.get(
       getDashboardStatsCacheKey(instanceId, !primaryOnly),
     );
     return otherMode?.changeEpoch === position.epoch &&
       otherMode.changeRevision === position.revision
-      ? otherMode.alerts
+      ? otherMode
       : undefined;
+  }
+
+  /**
+   * Reads a table in batches, each continuing after the last ID of the one
+   * before. The next batch is requested before the current one is handed out, so
+   * the query worker reads it while this process handles the rows. At most two
+   * batches are held at a time.
+   */
+  async function* readDashboardBatches<Row>(
+    readBatch: (lastId: number) => Promise<Row[]>,
+    idOf: (row: Row) => number | null,
+    firstId: number,
+  ): AsyncGenerator<Row[], void, undefined> {
+    const read = async (lastId: number): Promise<Row[]> => {
+      await yieldDashboardWarmupToDecisionLists();
+      return readBatch(lastId);
+    };
+    let lastId = firstId;
+    let next = read(lastId);
+    while (true) {
+      const rows = await next;
+      if (rows.length === 0) return;
+      // A short batch is the last one.
+      if (rows.length < DASHBOARD_INDEX_BATCH_SIZE) {
+        yield rows;
+        return;
+      }
+      lastId = Number(idOf(rows[rows.length - 1]) || lastId);
+      next = read(lastId);
+      // A failure surfaces when the batch is awaited, not as an unhandled rejection.
+      next.catch(() => undefined);
+      yield rows;
+    }
   }
 
   async function buildDashboardStatsIndex(
@@ -2575,7 +2917,8 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     const changePosition = await getDashboardChangePosition();
     const since = new Date(Date.now() - config.lookbackMs).toISOString();
     const nowIso = new Date().toISOString();
-    const reusableAlerts = reusableDashboardAlerts(instanceId, primaryOnly, changePosition);
+    const otherMode = currentDashboardIndexOfOtherMode(instanceId, primaryOnly, changePosition);
+    const reusableAlerts = otherMode?.alerts;
 
     const parsedExtrasCache = new Map<string, Record<string, unknown>>();
     const parseCachedExtras = (raw: string | null | undefined): Record<string, unknown> => {
@@ -2611,16 +2954,15 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
         alertWhere.add('simulated = 0');
       }
       const alerts = new RecordTableBuilder<DashboardAlertStatsRecord>(dashboardAlertRecordSchema);
-      let lastAlertId = Number.MIN_SAFE_INTEGER;
-      while (true) {
-        await yieldDashboardWarmupToDecisionLists();
-        const batchWhere = alertWhere.clone();
-        batchWhere.add('id > ?', lastAlertId);
-        // Read forward from the last id. With the instance/created_at index SQLite
-        // would collect and sort every remaining alert of the window for each batch,
-        // which made a full build quadratic (56 s instead of 1 s for 300k alerts).
-        const alertRows = await analyticsQueryWorker.all<DashboardAlertIndexRow>(
-          `
+      const alertBatches = readDashboardBatches(
+        async (lastAlertId: number) => {
+          const batchWhere = alertWhere.clone();
+          batchWhere.add('id > ?', lastAlertId);
+          // Read forward from the last id. With the instance/created_at index SQLite
+          // would collect and sort every remaining alert of the window for each batch,
+          // which made a full build quadratic (56 s instead of 1 s for 300k alerts).
+          return analyticsQueryWorker.all<DashboardAlertIndexRow>(
+            `
       SELECT COALESCE(upstream_id, CAST(id AS TEXT)) AS id, id AS internal_id,
         instance_id, created_at, country, region, city, scenario, kind, as_name,
         source_ip, source_value, source_range, latitude, longitude, target,
@@ -2630,13 +2972,14 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       ORDER BY alerts.id ASC
       LIMIT ?
     `,
-          [...batchWhere.params, DASHBOARD_INDEX_BATCH_SIZE],
-          { label: 'dashboard alert index' },
-        );
-        if (alertRows.length === 0) {
-          break;
-        }
-
+            [...batchWhere.params, DASHBOARD_INDEX_BATCH_SIZE],
+            { label: 'dashboard alert index' },
+          );
+        },
+        (row) => row.internal_id,
+        Number.MIN_SAFE_INTEGER,
+      );
+      for await (const alertRows of alertBatches) {
         for (let index = 0; index < alertRows.length; index += 1) {
           const row = alertRows[index];
           const createdAt = row.created_at || '';
@@ -2685,10 +3028,26 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
           });
         }
 
-        lastAlertId = Number(alertRows[alertRows.length - 1]?.internal_id || lastAlertId);
         await delay(0);
       }
       alertRecords = alerts.build();
+    }
+
+    // A table with every duplicate serves both modes. Without one, the unfiltered
+    // dashboard loads only the primaries, and the first filtered request adds the
+    // duplicates to them instead of reading every decision again.
+    if (otherMode?.completeDecisions) {
+      return publishDashboardStatsIndex({
+        key: cacheKey,
+        scope: instanceId,
+        primaryOnly,
+        changeEpoch: changePosition.epoch,
+        changeRevision: changePosition.revision,
+        alerts: alertRecords,
+        decisions: otherMode.decisions,
+        completeDecisions: true,
+        hasDecisionsWithoutCountry: otherMode.hasDecisionsWithoutCountry,
+      });
     }
 
     const decisionWhere = createSqlWhere();
@@ -2697,22 +3056,37 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     if (!config.simulationsEnabled) {
       decisionWhere.add('simulated = 0');
     }
+    const primaries = otherMode?.decisions;
     if (primaryOnly) {
       // Expired rows remain available for history, while active duplicate
       // candidates are unnecessary for an unfiltered dashboard.
       decisionWhere.add('(stop_at <= ? OR is_duplicate = 0)', nowIso);
+    } else if (primaries) {
+      decisionWhere.add('is_duplicate = 1');
     }
     const decisions = new RecordTableBuilder<DashboardDecisionStatsRecord>(
       dashboardDecisionRecordSchema,
+      primaries,
     );
     let hasDecisionsWithoutCountry = false;
-    let lastDecisionRowId = 0;
-    while (true) {
-      await yieldDashboardWarmupToDecisionLists();
-      const batchWhere = decisionWhere.clone();
-      batchWhere.add('rowid > ?', lastDecisionRowId);
-      const decisionRows = await analyticsQueryWorker.all<DashboardDecisionIndexRow>(
-        `
+    // Duplicates that had already expired when the primaries were loaded.
+    const loadedDuplicateIds = new Set<string>();
+    if (primaries) {
+      const primaryDuplicateAt = primaries.column('isDuplicate');
+      const primaryInternalIdAt = primaries.column('internalId');
+      for (let index = 0; index < primaries.length; index += 1) {
+        if (index > 0 && index % DASHBOARD_COPY_YIELD_INTERVAL === 0) await delay(0);
+        decisions.copy(primaries, index);
+        if (primaryDuplicateAt(index)) loadedDuplicateIds.add(String(primaryInternalIdAt(index)));
+      }
+      hasDecisionsWithoutCountry = otherMode.hasDecisionsWithoutCountry ?? true;
+    }
+    const decisionBatches = readDashboardBatches(
+      async (lastDecisionRowId: number) => {
+        const batchWhere = decisionWhere.clone();
+        batchWhere.add('rowid > ?', lastDecisionRowId);
+        return analyticsQueryWorker.all<DashboardDecisionIndexRow>(
+          `
     SELECT rowid, id AS internal_id, COALESCE(upstream_id, CAST(id AS TEXT)) AS upstream_id,
       instance_id, alert_upstream_id, created_at, stop_at, value, country,
       region, city, scenario, as_name, target, type, origin, machine, duration,
@@ -2722,15 +3096,17 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     ORDER BY rowid ASC
     LIMIT ?
   `,
-        [...batchWhere.params, DASHBOARD_INDEX_BATCH_SIZE],
-        { label: 'dashboard decision index' },
-      );
-      if (decisionRows.length === 0) {
-        break;
-      }
-
+          [...batchWhere.params, DASHBOARD_INDEX_BATCH_SIZE],
+          { label: 'dashboard decision index' },
+        );
+      },
+      (row) => row.rowid,
+      0,
+    );
+    for await (const decisionRows of decisionBatches) {
       for (let index = 0; index < decisionRows.length; index += 1) {
         const row = decisionRows[index];
+        if (loadedDuplicateIds.has(String(row.internal_id))) continue;
         const createdAt = row.created_at || '';
         const timestamp = Date.parse(createdAt);
         if (!Number.isFinite(timestamp)) {
@@ -2775,11 +3151,10 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
         });
       }
 
-      lastDecisionRowId = Number(decisionRows[decisionRows.length - 1]?.rowid || lastDecisionRowId);
       await delay(0);
     }
 
-    const statsCache: DashboardStatsCache = {
+    return publishDashboardStatsIndex({
       key: cacheKey,
       scope: instanceId,
       primaryOnly,
@@ -2787,9 +3162,14 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       changeRevision: changePosition.revision,
       alerts: alertRecords,
       decisions: decisions.build(),
+      completeDecisions: !primaryOnly,
       hasDecisionsWithoutCountry,
-    };
-    if (cacheKey === getDashboardStatsCacheKey(instanceId, primaryOnly)) {
+    });
+  }
+
+  /** Stores an index unless its key has been invalidated while it was built. */
+  function publishDashboardStatsIndex(statsCache: DashboardStatsCache): DashboardStatsCache {
+    if (statsCache.key === getDashboardStatsCacheKey(statsCache.scope, statsCache.primaryOnly)) {
       storeDashboardStatsCache(statsCache);
     }
     return statsCache;
@@ -2838,7 +3218,9 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     }
 
     const changeParams = [stale.changeRevision, position.revision];
-    const reusableAlerts = reusableDashboardAlerts(instanceId, primaryOnly, position);
+    const otherMode = currentDashboardIndexOfOtherMode(instanceId, primaryOnly, position);
+    const reusableAlerts = otherMode?.alerts;
+    const reusableDecisions = otherMode?.completeDecisions ? otherMode : undefined;
     const [changedAlerts, changedDecisions] = await Promise.all([
       reusableAlerts
         ? []
@@ -2864,8 +3246,10 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
             changeParams,
             { label: 'dashboard alert delta' },
           ),
-      analyticsQueryWorker.all<DashboardDecisionIndexRow>(
-        `
+      reusableDecisions
+        ? []
+        : analyticsQueryWorker.all<DashboardDecisionIndexRow>(
+            `
       WITH changed(record_id) AS (
         SELECT record_id
         FROM dashboard_record_changes
@@ -2883,9 +3267,9 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       FROM changed
       LEFT JOIN decisions ON decisions.id = changed.record_id
     `,
-        changeParams,
-        { label: 'dashboard decision delta' },
-      ),
+            changeParams,
+            { label: 'dashboard decision delta' },
+          ),
     ]);
 
     const sinceTimestamp = Date.now() - config.lookbackMs;
@@ -2943,7 +3327,13 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     const staleDecisionCountry = stale.decisions.column('country');
     let decisionRecords: RecordTable<DashboardDecisionStatsRecord>;
     let hasDecisionsWithoutCountry = false;
-    if (changedDecisions.length === 0) {
+    // A table that already holds the duplicates keeps them for the other mode.
+    const completeDecisions = Boolean(reusableDecisions) || stale.completeDecisions;
+    const dropsDuplicates = !completeDecisions;
+    if (reusableDecisions) {
+      decisionRecords = reusableDecisions.decisions;
+      hasDecisionsWithoutCountry = reusableDecisions.hasDecisionsWithoutCountry ?? true;
+    } else if (changedDecisions.length === 0) {
       let anyDropped = false;
       for (let index = 0; index < stale.decisions.length; index += 1) {
         const stopTimestamp = staleDecisionStop(index);
@@ -2951,7 +3341,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
           anyDropped = true;
           break;
         }
-        if (primaryOnly && stopTimestamp > nowTimestamp && staleDecisionDuplicate(index)) {
+        if (dropsDuplicates && stopTimestamp > nowTimestamp && staleDecisionDuplicate(index)) {
           anyDropped = true;
           break;
         }
@@ -2969,7 +3359,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
           const stopTimestamp = staleDecisionStop(index);
           if (staleDecisionTimestamp(index) < sinceTimestamp && stopTimestamp <= nowTimestamp)
             continue;
-          if (primaryOnly && stopTimestamp > nowTimestamp && staleDecisionDuplicate(index))
+          if (dropsDuplicates && stopTimestamp > nowTimestamp && staleDecisionDuplicate(index))
             continue;
           if (
             !hasDecisionsWithoutCountry &&
@@ -2994,7 +3384,8 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
         const stopTimestamp = staleDecisionStop(index);
         if (staleDecisionTimestamp(index) < sinceTimestamp && stopTimestamp <= nowTimestamp)
           continue;
-        if (primaryOnly && stopTimestamp > nowTimestamp && staleDecisionDuplicate(index)) continue;
+        if (dropsDuplicates && stopTimestamp > nowTimestamp && staleDecisionDuplicate(index))
+          continue;
         if (changedDecisionIds.has(String(staleDecisionInternalId(index)))) continue;
         if (
           !hasDecisionsWithoutCountry &&
@@ -3008,7 +3399,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
         const record = dashboardDecisionRecordFromRow(
           row,
           instanceId,
-          primaryOnly,
+          dropsDuplicates,
           sinceTimestamp,
           nowTimestamp,
         );
@@ -3022,7 +3413,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       decisionRecords = decisions.build();
     }
 
-    const statsCache: DashboardStatsCache = {
+    return publishDashboardStatsIndex({
       key: cacheKey,
       scope: instanceId,
       primaryOnly,
@@ -3030,12 +3421,9 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       changeRevision: position.revision,
       alerts: alertRecords,
       decisions: decisionRecords,
+      completeDecisions,
       hasDecisionsWithoutCountry,
-    };
-    if (cacheKey === getDashboardStatsCacheKey(instanceId, primaryOnly)) {
-      storeDashboardStatsCache(statsCache);
-    }
-    return statsCache;
+    });
   }
 
   function dashboardAlertRecordFromRow(
@@ -3084,7 +3472,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
   function dashboardDecisionRecordFromRow(
     row: DashboardDecisionIndexRow,
     instanceId: string,
-    primaryOnly: boolean,
+    dropsDuplicates: boolean,
     sinceTimestamp: number,
     nowTimestamp: number,
   ): DashboardDecisionStatsRecord | null {
@@ -3097,7 +3485,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       (timestamp < sinceTimestamp && normalizedStopTimestamp <= nowTimestamp) ||
       !dashboardScopeIncludes(instanceId, row.instance_id) ||
       (!config.simulationsEnabled && row.simulated === 1) ||
-      (primaryOnly && normalizedStopTimestamp > nowTimestamp && row.is_duplicate === 1)
+      (dropsDuplicates && normalizedStopTimestamp > nowTimestamp && row.is_duplicate === 1)
     )
       return null;
     const extraData = parseRecordExtras(row.extra_data);
@@ -3131,8 +3519,26 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
 
   function storeDashboardStatsCache(statsCache: DashboardStatsCache): void {
     for (const [existingKey, cached] of state.dashboardStatsCaches) {
-      if (cached.scope === statsCache.scope && cached.primaryOnly === statsCache.primaryOnly) {
+      if (cached.scope !== statsCache.scope) continue;
+      if (cached.primaryOnly === statsCache.primaryOnly) {
         state.dashboardStatsCaches.delete(existingKey);
+      } else if (statsCache.completeDecisions) {
+        // This index serves the other mode too, so do not keep a second pair of
+        // tables for it: share these, or drop an index that has fallen behind.
+        const current =
+          cached.changeEpoch === statsCache.changeEpoch &&
+          cached.changeRevision === statsCache.changeRevision;
+        if (!current) {
+          state.dashboardStatsCaches.delete(existingKey);
+        } else if (cached.decisions !== statsCache.decisions) {
+          state.dashboardStatsCaches.set(existingKey, {
+            ...cached,
+            alerts: statsCache.alerts,
+            decisions: statsCache.decisions,
+            completeDecisions: true,
+            hasDecisionsWithoutCountry: statsCache.hasDecisionsWithoutCountry,
+          });
+        }
       }
     }
     state.dashboardStatsCaches.set(statsCache.key, statsCache);
@@ -4150,6 +4556,10 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     queryPaginatedAlerts,
     queryAlertSessions,
     queryPaginatedDecisions,
+    queryAlertExportKeys,
+    queryAlertExportBatch,
+    queryDecisionExportIds,
+    queryDecisionExportBatch,
     queryAlertFacet,
     queryDecisionFacet,
     enrichAlertLocations,

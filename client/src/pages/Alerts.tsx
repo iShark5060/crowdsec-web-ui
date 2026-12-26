@@ -60,6 +60,7 @@ import { EventCard } from '../components/EventCard';
 import { ExternalLinksMenu } from '../components/ExternalLinksMenu';
 import { FilterContextAction } from '../components/FilterBar';
 import { HighlightedSearchInput } from '../components/HighlightedSearchInput';
+import { ListExport } from '../components/ListExport';
 import { MetadataFieldOrderModal } from '../components/MetadataFieldOrderModal';
 import {
   QuickFilterDisabledNotice,
@@ -3437,6 +3438,14 @@ export function Alerts() {
             />
             {t('common.refreshing')}
           </span>
+          <ListExport
+            page="alerts"
+            filters={facetFilters}
+            visibleColumns={visibleAlertColumns}
+            instanceNames={instances}
+            disabled={queryError !== null || !hasLoadedAlerts}
+            groupedView={groupedView}
+          />
           {canManageEnforcement && (
             <button
               aria-label={t('pages.alerts.deleteSelected')}

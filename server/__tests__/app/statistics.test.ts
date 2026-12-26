@@ -9,7 +9,10 @@ import { createController, destroyTempDir, sampleAlert, seedAlert, tempDir } fro
 
 const controllers: ReturnType<typeof createController>['controller'][] = [];
 const start = (options: Parameters<typeof createController>[0] = {}) => {
-  const result = createController({ initialCacheState: { isInitialized: true, isComplete: true }, ...options });
+  const result = createController({
+    initialCacheState: { isInitialized: true, isComplete: true },
+    ...options,
+  });
   controllers.push(result.controller);
   return result;
 };
@@ -18,7 +21,11 @@ const request = (url: string, body?: unknown) =>
     `http://localhost/crowdsec/api/${url}`,
     body === undefined
       ? undefined
-      : { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
+      : {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        },
   );
 afterEach(() => {
   for (const controller of controllers.splice(0)) {
@@ -62,14 +69,24 @@ describe('statistics API and worker lifecycle', () => {
     const data = await response.json();
     expect(data.totals).toMatchObject({ alerts: 1, uniqueIPs: 1, remediations: 1, decisions: 1 });
     expect(data.machines[0]).toMatchObject({ label: 'Server one', alerts: 1, remediations: 1 });
-    expect(data.scenarios[0]).toMatchObject({ count: 1, uniqueIPs: 1, remediations: 1, remediatedIPs: 1 });
+    expect(data.scenarios[0]).toMatchObject({
+      count: 1,
+      uniqueIPs: 1,
+      remediations: 1,
+      remediatedIPs: 1,
+    });
     const scenarioResponse = await controller.fetch(
       request(`statistics?scenario=${encodeURIComponent(data.scenarios[0].label)}`),
     );
     expect((await scenarioResponse.json()).totals.alerts).toBe(1);
     expect((await (await controller.fetch(request('statistics?scenario=other'))).json()).totals.alerts).toBe(0);
     const ips = await (await controller.fetch(request('statistics/details?kind=ips'))).json();
-    expect(ips).toMatchObject({ kind: 'ips', ranges: [], ips: [{ alerts: 1, remediations: 1 }], total: 1 });
+    expect(ips).toMatchObject({
+      kind: 'ips',
+      ranges: [],
+      ips: [{ alerts: 1, remediations: 1 }],
+      total: 1,
+    });
     expect(
       await (await controller.fetch(request('statistics/details?kind=returned&history=1&size=50'))).json(),
     ).toEqual({ kind: 'returned', ips: [], total: 0 });
@@ -79,7 +96,10 @@ describe('statistics API and worker lifecycle', () => {
         request(`statistics/details?kind=machines&machines=${encodeURIComponent(JSON.stringify([machine]))}`),
       )
     ).json();
-    expect(machines.machines[0]).toMatchObject({ value: machine, scenarios: [{ current: 1, previous: 0 }] });
+    expect(machines.machines[0]).toMatchObject({
+      value: machine,
+      scenarios: [{ current: 1, previous: 0 }],
+    });
     expect(data.configuration.status.backfillPending).toBe(false);
     expect(data.series[0].alerts).toBeNull();
     expect(data.coverage.comparisonPartial).toBe(true);
@@ -111,7 +131,12 @@ describe('statistics API and worker lifecycle', () => {
     const config = await (await controller.fetch(request('config'))).json();
     expect(config.statistics).toMatchObject({
       settings: { retentionDays: 90, jobInterval: '30m', enabled: false },
-      managed: { retentionDays: { path: 'statistics.retentionDays', env: 'CONFIG_STATISTICS_RETENTION_DAYS' } },
+      managed: {
+        retentionDays: {
+          path: 'statistics.retentionDays',
+          env: 'CONFIG_STATISTICS_RETENTION_DAYS',
+        },
+      },
     });
     expect((await controller.fetch(request('config/statistics', { retentionDays: 30 }))).status).toBe(409);
     for (const settings of [
@@ -170,17 +195,27 @@ describe('statistics API and worker lifecycle', () => {
     const { controller } = start();
     const query = vi.spyOn(controller.statistics, 'query').mockResolvedValue({} as never);
     const details = vi.spyOn(controller.statistics, 'details').mockResolvedValue({} as never);
-    const filters = 'country=de&network=Example%20Cloud&target=web.example.com';
+    const filters = 'country=de&network=Example%20Cloud&target=web.example.com&endpoint=%2F.env';
     expect((await controller.fetch(request(`statistics?${filters}`))).status).toBe(200);
     // Each instance's manual decision scenarios separate manual alerts from detected ones.
     expect(query).toHaveBeenCalledWith(
-      expect.objectContaining({ country: 'DE', network: 'Example Cloud', target: 'web.example.com' }),
+      expect.objectContaining({
+        country: 'DE',
+        network: 'Example Cloud',
+        target: 'web.example.com',
+        endpoint: '/.env',
+      }),
       { default: ['manual/web-ui'] },
       undefined,
     );
     expect((await controller.fetch(request(`statistics/details?kind=ips&${filters}`))).status).toBe(200);
     expect(details).toHaveBeenCalledWith(
-      expect.objectContaining({ country: 'DE', network: 'Example Cloud', target: 'web.example.com' }),
+      expect.objectContaining({
+        country: 'DE',
+        network: 'Example Cloud',
+        target: 'web.example.com',
+        endpoint: '/.env',
+      }),
       expect.anything(),
       { default: ['manual/web-ui'] },
       undefined,
@@ -198,6 +233,9 @@ describe('statistics API and worker lifecycle', () => {
       `network=${'a'.repeat(257)}`,
       'target=%20',
       `target=${'a'.repeat(257)}`,
+      'endpoint=',
+      'endpoint=admin',
+      `endpoint=/${'a'.repeat(256)}`,
     ]) {
       expect([value, (await controller.fetch(request(`statistics?${value}`))).status]).toEqual([value, 400]);
     }
@@ -213,7 +251,10 @@ describe('statistics API and worker lifecycle', () => {
     first.database.close();
     controllers.pop();
     const second = start();
-    expect(second.controller.statistics.configuration().settings).toMatchObject({ enabled: true, jobInterval: '30m' });
+    expect(second.controller.statistics.configuration().settings).toMatchObject({
+      enabled: true,
+      jobInterval: '30m',
+    });
     const before = await (await second.controller.fetch(request('statistics'))).json();
     expect(before.configuration.status.lastSuccess).toBeTruthy();
     second.database.clearSyncData();
@@ -245,7 +286,10 @@ describe('statistics API and worker lifecycle', () => {
     first.database.close();
     controllers.pop();
     const second = start();
-    expect(second.controller.statistics.configuration().settings).toMatchObject({ enabled: true, retentionDays: 90 });
+    expect(second.controller.statistics.configuration().settings).toMatchObject({
+      enabled: true,
+      retentionDays: 90,
+    });
     second.database.setMeta('statistics_settings', '{not json');
     second.database.setMeta('statistics_existing_install_default_disabled', 'true');
     second.controller.stopBackgroundTasks();
@@ -293,7 +337,10 @@ describe('statistics API and worker lifecycle', () => {
   test('supports rollback-journal storage', async () => {
     const { controller, database } = start({
       env: { CONFIG_STORAGE_WAL_ENABLED: 'false', CONFIG_STATISTICS_ENABLED: 'true' },
-      database: new CrowdsecDatabase({ cachePath: path.join(tempDir, 'test.db'), walEnabled: false }),
+      database: new CrowdsecDatabase({
+        cachePath: path.join(tempDir, 'test.db'),
+        walEnabled: false,
+      }),
     });
     seedAlert(database, sampleAlert());
     await controller.statistics.run();
@@ -330,7 +377,10 @@ describe('statistics API and worker lifecycle', () => {
       controller.statistics.update({ enabled: true }),
       controller.statistics.update({ jobInterval: '30m' }),
     ]);
-    expect(controller.statistics.configuration().settings).toMatchObject({ enabled: true, jobInterval: '30m' });
+    expect(controller.statistics.configuration().settings).toMatchObject({
+      enabled: true,
+      jobInterval: '30m',
+    });
     await controller.statistics.update({ enabled: false });
     const original = database.setMeta.bind(database);
     const save = vi.spyOn(database, 'setMeta').mockImplementation((key, value) => {
@@ -345,6 +395,8 @@ describe('statistics API and worker lifecycle', () => {
     expect(controller.statistics.configuration().settings.enabled).toBe(false);
     expect(database.getMeta('statistics_capture_enabled')?.value).toBe('false');
     seedAlert(database, sampleAlert());
-    expect(database.db.prepare('SELECT COUNT(*) AS n FROM statistics_outbox').get()).toEqual({ n: 0 });
+    expect(database.db.prepare('SELECT COUNT(*) AS n FROM statistics_outbox').get()).toEqual({
+      n: 0,
+    });
   });
 });

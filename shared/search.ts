@@ -156,6 +156,9 @@ export type DecisionSearchCompileResult =
   | SearchCompileFailure;
 
 const regionNames = new Intl.DisplayNames(['en'], { type: 'region' });
+// A search asks for the name of every record's country, and Intl looks it up anew each time.
+const countryNames = new Map<string, string>();
+const MAX_CACHED_COUNTRY_NAMES = 1_000;
 
 const alertFieldDefinitions: SearchFieldDefinition[] = [
   {
@@ -1254,7 +1257,7 @@ function searchNodePrecedence(node: SearchNode): number {
   return 4;
 }
 
-function formatSearchValue(value: string, forceQuote = false, allowColon = false): string {
+export function formatSearchValue(value: string, forceQuote = false, allowColon = false): string {
   if (
     forceQuote ||
     value.length === 0 ||
@@ -2375,11 +2378,20 @@ function getCountryName(code?: string | null): string {
   if (!code) {
     return '';
   }
-  try {
-    return regionNames.of(code.toUpperCase()) || code;
-  } catch {
-    return code;
+  const cached = countryNames.get(code);
+  if (cached !== undefined) {
+    return cached;
   }
+  let name = code;
+  try {
+    name = regionNames.of(code.toUpperCase()) || code;
+  } catch {
+    // Not a region code.
+  }
+  if (countryNames.size < MAX_CACHED_COUNTRY_NAMES) {
+    countryNames.set(code, name);
+  }
+  return name;
 }
 
 function matchesSimulationTerm(isSimulated: boolean, value: string): boolean {

@@ -91,10 +91,12 @@ type SyncWorkerRequest =
       syncState: string;
     };
 
-type SyncWorkerResponse = {
+export type SyncWorkerResponse = {
   id: number;
   result?: unknown;
   error?: string;
+  /** Memory the helper occupies after the request. */
+  rssBytes?: number;
 };
 
 /** Sent by the worker while a request runs, naming the step it has started. */
@@ -111,6 +113,15 @@ const DUPLICATE_REFRESH_TIMEOUT_MS = 2 * 60_000;
 // Phases at least this long also log their duration when they finish.
 const SLOW_PHASE_LOG_MS = 60_000;
 const SLOW_PHASE_REPEAT_LOG_MS = 5 * 60_000;
+
+/**
+ * A helper that has grown past this keeps the memory of its largest batch, for
+ * example a refreshed blocklist, because the C library does not return it. The
+ * regular refresh interval is shorter than the idle limit, so without a separate
+ * limit such a helper would never exit. A new one starts at about 85 MB.
+ */
+const LARGE_HELPER_BYTES = 160 * 1024 * 1024;
+const LARGE_HELPER_IDLE_TIMEOUT_MS = 3_000;
 
 type PendingRequest = {
   worker: Worker;
@@ -152,6 +163,7 @@ export class DatabaseSyncWorker {
   /** The helper defers search index and change tracking updates until `rebuildSearchIndexes` runs. */
   private deferredIndexWindowOpen = false;
   private idleTimeout: NodeJS.Timeout | null = null;
+  private helperRssBytes = 0;
   private readonly idleTimeoutMs: number;
   private readonly transactionContext = new AsyncLocalStorage<{
     worker: Worker;
@@ -373,7 +385,8 @@ export class DatabaseSyncWorker {
    * The helper holds no state that its database does not: duplicate tracking
    * and deletion tombstones are reloaded from committed data, exactly as after
    * an aborted refresh. Between refreshes it only occupies memory, so it exits
-   * once no operation or transaction has needed it for a while.
+   * once no operation or transaction has needed it for a while, and sooner if
+   * it has grown large.
    */
   private retireWhenIdle(): void {
     // The deferred-index window lives in the helper's memory until the rebuild
@@ -382,12 +395,17 @@ export class DatabaseSyncWorker {
       return;
     this.clearIdleTimeout();
     const worker = this.worker;
-    this.idleTimeout = setTimeout(() => {
-      this.idleTimeout = null;
-      if (this.activeOperations > 0 || this.deferredIndexWindowOpen || this.worker !== worker)
-        return;
-      this.retireWorker(worker, new Error('idle'), { quiet: true });
-    }, this.idleTimeoutMs);
+    this.idleTimeout = setTimeout(
+      () => {
+        this.idleTimeout = null;
+        if (this.activeOperations > 0 || this.deferredIndexWindowOpen || this.worker !== worker)
+          return;
+        this.retireWorker(worker, new Error('idle'), { quiet: true });
+      },
+      this.helperRssBytes > LARGE_HELPER_BYTES
+        ? Math.min(this.idleTimeoutMs, LARGE_HELPER_IDLE_TIMEOUT_MS)
+        : this.idleTimeoutMs,
+    );
     this.idleTimeout.unref();
   }
 
@@ -484,6 +502,7 @@ export class DatabaseSyncWorker {
     });
     worker.unref();
     this.worker = worker;
+    this.helperRssBytes = 0;
     return worker;
   }
 
@@ -523,6 +542,7 @@ export class DatabaseSyncWorker {
     this.pending.delete(message.id);
     clearTimeout(pending.timeout);
     this.finishPhase(pending);
+    this.helperRssBytes = message.rssBytes ?? 0;
     if (message.error) pending.reject(new Error(message.error));
     else pending.resolve(message.result);
   }

@@ -13,7 +13,11 @@ import type { ConfigResponse } from '../../../types';
 import { Settings } from '../../Settings';
 import { SettingsRouter } from './router';
 
-const adminPermissions = { mode: 'admin', can_manage_enforcement: true, can_manage_settings: true } as const;
+const adminPermissions = {
+  mode: 'admin',
+  can_manage_enforcement: true,
+  can_manage_settings: true,
+} as const;
 
 function mockAdminConfig() {
   vi.mocked(fetchConfig).mockResolvedValue({
@@ -23,7 +27,13 @@ function mockAdminConfig() {
     refresh_interval: 30000,
     current_interval_name: '30s',
     lapi_status: { isConnected: true, lastCheck: null, lastError: null, offline_since: null },
-    sync_status: { isSyncing: false, progress: 100, message: 'done', startedAt: null, completedAt: null },
+    sync_status: {
+      isSyncing: false,
+      progress: 100,
+      message: 'done',
+      startedAt: null,
+      completedAt: null,
+    },
     simulations_enabled: true,
     machine_features_enabled: false,
     origin_features_enabled: false,
@@ -40,6 +50,7 @@ function renderSettings(branding: Partial<BrandingContextValue> = {}) {
     logoUrl: null,
     logoDarkUrl: null,
     theme: DEFAULT_BRANDING_THEME,
+    font: 'system',
     setBranding,
     refreshBranding: vi.fn(),
     ...branding,
@@ -57,7 +68,10 @@ function renderSettings(branding: Partial<BrandingContextValue> = {}) {
 }
 
 function jsonResponse(body: unknown, status = 200) {
-  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
 }
 
 describe('Settings branding', () => {
@@ -67,6 +81,7 @@ describe('Settings branding', () => {
       logoUrl: '/api/branding/logo?v=1',
       logoDarkUrl: null,
       theme: DEFAULT_BRANDING_THEME,
+      font: 'system',
     });
     expect(await screen.findByRole('tab', { name: 'pages.settings.account' })).toHaveAttribute('aria-selected', 'true');
     expect(screen.queryByRole('tab', { name: 'pages.settings.branding' })).not.toBeInTheDocument();
@@ -82,6 +97,7 @@ describe('Settings branding', () => {
       logoUrl: null,
       logoDarkUrl: null,
       theme: DEFAULT_BRANDING_THEME,
+      font: 'system',
     };
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse(saved));
     vi.stubGlobal('fetch', fetchMock);
@@ -107,6 +123,49 @@ describe('Settings branding', () => {
     expect(addToast).toHaveBeenCalledWith('Settings saved.', 'success');
   });
 
+  test('saves the font only when asked and surfaces server errors', async () => {
+    const user = userEvent.setup();
+    mockAdminConfig();
+    const saved = {
+      appName: 'CrowdSec Web UI',
+      defaultAppName: 'CrowdSec Web UI',
+      logoUrl: null,
+      logoDarkUrl: null,
+      theme: DEFAULT_BRANDING_THEME,
+      font: 'inter',
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ error: 'Database is busy' }, 500))
+      .mockResolvedValueOnce(jsonResponse(saved));
+    vi.stubGlobal('fetch', fetchMock);
+    const { setBranding, addToast } = renderSettings();
+    const fontSelect = await screen.findByLabelText('Font');
+    await waitFor(() => expect(fontSelect).toBeEnabled());
+    expect(fontSelect).toHaveValue('system');
+    expect(screen.getByRole('option', { name: 'Match language (IBM Plex Sans)' })).toBeInTheDocument();
+
+    await user.selectOptions(fontSelect, 'Inter');
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(addToast).toHaveBeenLastCalledWith('Database is busy', 'danger'));
+    expect(setBranding).not.toHaveBeenCalled();
+    expect(fontSelect).toHaveValue('inter');
+
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(setBranding).toHaveBeenCalledWith(saved));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/branding/font',
+      expect.objectContaining({
+        method: 'PUT',
+        body: JSON.stringify({ font: 'inter' }),
+      }),
+    );
+    expect(addToast).toHaveBeenLastCalledWith('Settings saved.', 'success');
+  });
+
   test('uploads a logo and rejects unsupported or oversized files before uploading', async () => {
     const user = userEvent.setup({ applyAccept: false });
     mockAdminConfig();
@@ -116,13 +175,16 @@ describe('Settings branding', () => {
       logoUrl: '/api/branding/logo?v=abc',
       logoDarkUrl: null,
       theme: DEFAULT_BRANDING_THEME,
+      font: 'system',
     };
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse(uploaded));
     vi.stubGlobal('fetch', fetchMock);
     const { setBranding, addToast } = renderSettings();
     await waitFor(() =>
       expect(
-        within(screen.getByTestId('settings-logo-default')).getByRole('button', { name: 'pages.settings.uploadLogo' }),
+        within(screen.getByTestId('settings-logo-default')).getByRole('button', {
+          name: 'pages.settings.uploadLogo',
+        }),
       ).toBeEnabled(),
     );
     const input = screen.getByTestId('settings-logo-input');
@@ -156,6 +218,7 @@ describe('Settings branding', () => {
           logoUrl: null,
           logoDarkUrl: null,
           theme: DEFAULT_BRANDING_THEME,
+          font: 'system',
         }),
       );
     vi.stubGlobal('fetch', fetchMock);
@@ -164,6 +227,7 @@ describe('Settings branding', () => {
       logoUrl: '/api/branding/logo?v=abc',
       logoDarkUrl: null,
       theme: DEFAULT_BRANDING_THEME,
+      font: 'system',
     });
     await waitFor(() => expect(screen.getByRole('button', { name: 'pages.settings.resetLogo' })).toBeEnabled());
 
@@ -179,6 +243,7 @@ describe('Settings branding', () => {
         logoUrl: null,
         logoDarkUrl: null,
         theme: DEFAULT_BRANDING_THEME,
+        font: 'system',
       }),
     );
     expect(fetchMock).toHaveBeenLastCalledWith('/api/branding/logo', { method: 'DELETE' });
@@ -194,6 +259,7 @@ describe('Settings branding', () => {
       logoUrl: null,
       logoDarkUrl: '/api/branding/logo/dark?v=abc',
       theme: DEFAULT_BRANDING_THEME,
+      font: 'system',
     };
     const removed = { ...uploaded, logoDarkUrl: null };
     const fetchMock = vi
@@ -204,11 +270,15 @@ describe('Settings branding', () => {
     const { setBranding, addToast } = renderSettings();
     await waitFor(() =>
       expect(
-        within(screen.getByTestId('settings-logo-dark')).getByRole('button', { name: 'pages.settings.uploadLogo' }),
+        within(screen.getByTestId('settings-logo-dark')).getByRole('button', {
+          name: 'pages.settings.uploadLogo',
+        }),
       ).toBeEnabled(),
     );
     expect(
-      within(screen.getByTestId('settings-logo-dark')).queryByRole('button', { name: 'pages.settings.removeLogo' }),
+      within(screen.getByTestId('settings-logo-dark')).queryByRole('button', {
+        name: 'pages.settings.removeLogo',
+      }),
     ).not.toBeInTheDocument();
 
     await user.upload(
@@ -231,20 +301,27 @@ describe('Settings branding', () => {
       logoUrl: null,
       logoDarkUrl: null,
       theme: DEFAULT_BRANDING_THEME,
+      font: 'system',
     };
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse(removed));
     vi.stubGlobal('fetch', fetchMock);
-    const { setBranding, addToast } = renderSettings({ logoDarkUrl: '/api/branding/logo/dark?v=abc' });
+    const { setBranding, addToast } = renderSettings({
+      logoDarkUrl: '/api/branding/logo/dark?v=abc',
+    });
     await waitFor(() =>
       expect(
-        within(screen.getByTestId('settings-logo-dark')).getByRole('button', { name: 'pages.settings.removeLogo' }),
+        within(screen.getByTestId('settings-logo-dark')).getByRole('button', {
+          name: 'pages.settings.removeLogo',
+        }),
       ).toBeEnabled(),
     );
     expect(screen.getByAltText('pages.settings.darkLogoAlt')).toHaveAttribute('src', '/api/branding/logo/dark?v=abc');
     expect(screen.queryByRole('button', { name: 'pages.settings.resetLogo' })).not.toBeInTheDocument();
 
     await user.click(
-      within(screen.getByTestId('settings-logo-dark')).getByRole('button', { name: 'pages.settings.removeLogo' }),
+      within(screen.getByTestId('settings-logo-dark')).getByRole('button', {
+        name: 'pages.settings.removeLogo',
+      }),
     );
     await waitFor(() => expect(setBranding).toHaveBeenCalledWith(removed));
     expect(fetchMock).toHaveBeenLastCalledWith('/api/branding/logo/dark', { method: 'DELETE' });
@@ -254,13 +331,17 @@ describe('Settings branding', () => {
   test('edits, previews, and saves the colors for each theme', async () => {
     const user = userEvent.setup();
     mockAdminConfig();
-    const savedTheme = { light: { accent: '#e11d48', neutral: null }, dark: { accent: null, neutral: 'zinc' } };
+    const savedTheme = {
+      light: { accent: '#e11d48', neutral: null, sidebar: null },
+      dark: { accent: null, neutral: 'zinc', sidebar: null },
+    };
     const saved = {
       appName: 'CrowdSec Web UI',
       defaultAppName: 'CrowdSec Web UI',
       logoUrl: null,
       logoDarkUrl: null,
       theme: savedTheme,
+      font: 'system',
     };
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse(saved));
     vi.stubGlobal('fetch', fetchMock);
@@ -308,20 +389,62 @@ describe('Settings branding', () => {
     expect(addToast).toHaveBeenLastCalledWith('Settings saved.', 'success');
   });
 
+  test('switches the sidebar between light and a custom color per theme', async () => {
+    const user = userEvent.setup();
+    mockAdminConfig();
+    const fetchMock = vi.fn().mockImplementation(async () => jsonResponse({ appName: 'CrowdSec Web UI' }));
+    vi.stubGlobal('fetch', fetchMock);
+    renderSettings();
+    const light = within(await screen.findByTestId('settings-theme-light'));
+    const dark = within(screen.getByTestId('settings-theme-dark'));
+    const sidebarVariable = (mode: string) =>
+      screen.getByTestId(`settings-theme-preview-${mode}`).style.getPropertyValue('--color-sidebar');
+    await waitFor(() => expect(light.getByLabelText('pages.settings.sidebarColor')).toBeEnabled());
+    expect(sidebarVariable('light')).toBe('var(--color-gray-900)');
+    expect(sidebarVariable('dark')).toBe('var(--color-gray-950)');
+
+    await user.selectOptions(light.getByLabelText('pages.settings.sidebarColor'), 'light');
+    expect(sidebarVariable('light')).toBe('#ffffff');
+    expect(sidebarVariable('dark')).toBe('var(--color-gray-950)');
+    expect(light.queryByLabelText('pages.settings.sidebarColors.custom')).not.toBeInTheDocument();
+
+    await user.selectOptions(dark.getByLabelText('pages.settings.sidebarColor'), 'custom');
+    const custom = dark.getByLabelText('pages.settings.sidebarColors.custom');
+    // Emptying the field keeps the last valid color instead of leaving the custom mode.
+    await user.clear(custom);
+    expect(sidebarVariable('dark')).toBe('#1e293b');
+    await user.type(custom, '#0f766e');
+    expect(sidebarVariable('dark')).toBe('#0f766e');
+
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    expect(JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body))).toEqual({
+      theme: {
+        light: { accent: null, neutral: null, sidebar: 'light' },
+        dark: { accent: null, neutral: null, sidebar: '#0f766e' },
+      },
+    });
+  });
+
   test('warns about low contrast and restores the default colors', async () => {
     const user = userEvent.setup();
     mockAdminConfig();
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ error: 'Database is busy' }, 500));
     vi.stubGlobal('fetch', fetchMock);
     const { setBranding, addToast } = renderSettings({
-      theme: { light: { accent: '#16a34a', neutral: 'stone' }, dark: { accent: null, neutral: null } },
+      theme: {
+        light: { accent: '#16a34a', neutral: 'stone', sidebar: null },
+        dark: { accent: null, neutral: null, sidebar: null },
+      },
     });
     const light = within(await screen.findByTestId('settings-theme-light'));
     await waitFor(() => expect(light.getByLabelText('pages.settings.accentColor')).toBeEnabled());
     expect(light.getByLabelText('pages.settings.accentColor')).toHaveValue('#16a34a');
     expect(light.getByText('pages.settings.lowAccentContrast')).toBeInTheDocument();
 
-    fireEvent.change(light.getByLabelText('pages.settings.accentColorPicker'), { target: { value: '#2563EB' } });
+    fireEvent.change(light.getByLabelText('pages.settings.accentColorPicker'), {
+      target: { value: '#2563EB' },
+    });
     expect(light.getByLabelText('pages.settings.accentColor')).toHaveValue('#2563eb');
     expect(light.queryByText('pages.settings.lowAccentContrast')).not.toBeInTheDocument();
 

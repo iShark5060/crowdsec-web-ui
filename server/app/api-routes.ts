@@ -1028,7 +1028,6 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
           : state.statisticsSidebarVisible,
     };
   };
-  const FONT_PREFERENCE_PATTERN = /^[a-z0-9-]{1,64}$/;
 
   const managedByConfigResponse = (context: HonoContext, setting: string) =>
     context.json(
@@ -1649,19 +1648,6 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
     }
   });
 
-  app.put(`${config.basePath}/api/config/font`, ensureAuth, async (context) => {
-    const body = await context.req.json<{ font?: unknown }>().catch(() => null);
-    const font = body?.font;
-    if (typeof font !== 'string' || !FONT_PREFERENCE_PATTERN.test(font)) {
-      return context.json({ error: 'Invalid font preference' }, 400);
-    }
-    // Without users the browser keeps the font on its own.
-    const userId = preferenceUserId(context);
-    if (userId)
-      await syncWorker.runExclusive(() => database.setUserPreference(userId, 'font', font));
-    return context.json({ success: true, font });
-  });
-
   app.put(`${config.basePath}/api/config/theme`, ensureAuth, async (context) => {
     const body = await context.req.json<{ theme?: unknown }>().catch(() => null);
     const theme = body?.theme;
@@ -1839,7 +1825,7 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
   app.get(`${config.basePath}/api/notifications/settings`, ensureAuth, (context) =>
     // Channels and rules can name any instance; users limited to some instances see none of them.
     instanceAccess.scope(context)
-      ? context.json({ channels: [], rules: [] })
+      ? context.json({ channels: [], turned_off_types: [], rules: [] })
       : Response.json(notificationService.listSettings()),
   );
 
@@ -2326,6 +2312,8 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
               instance_name: instance.name,
               success: false,
               error: error?.message || String(error),
+              // CrowdSec has the decision; only the local list could not be refreshed.
+              ...(upstreamAdded ? { added: true } : {}),
             };
           }
         }),

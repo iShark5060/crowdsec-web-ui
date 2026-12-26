@@ -11,6 +11,7 @@ import {
   fetchNotificationSettings,
   fetchNotificationsPaginated,
   markNotificationRead,
+  updateNotificationRule,
 } from '../../../lib/api';
 import { Notifications } from '../../Notifications';
 import { buildNotificationPage, buildSettings } from './harness';
@@ -25,7 +26,13 @@ describe('Notifications page configuration', () => {
       refresh_interval: 30000,
       current_interval_name: '30s',
       lapi_status: { isConnected: true, lastCheck: null, lastError: null, offline_since: null },
-      sync_status: { isSyncing: false, progress: 100, message: 'done', startedAt: null, completedAt: null },
+      sync_status: {
+        isSyncing: false,
+        progress: 100,
+        message: 'done',
+        startedAt: null,
+        completedAt: null,
+      },
       simulations_enabled: true,
       machine_features_enabled: false,
       origin_features_enabled: false,
@@ -45,6 +52,7 @@ describe('Notifications page configuration', () => {
             enabled: true,
             severity: 'warning',
             channel_ids: ['channel-1'],
+            mark_read_on_delivery: false,
             config: {
               window_minutes: 60,
               alert_threshold: 5,
@@ -157,12 +165,29 @@ describe('Notifications page configuration', () => {
     expect(screen.getByLabelText('Topic')).toBeInTheDocument();
 
     await user.selectOptions(screen.getByLabelText('Type'), 'mqtt');
-    expect(screen.getByLabelText('Broker URL')).toBeInTheDocument();
-    expect(screen.getByLabelText('Connect Timeout (ms)')).toBeInTheDocument();
+    expect(screen.getByLabelText('Topic')).toHaveAttribute('placeholder', 'crowdsec/notifications');
+    expect(screen.getByText(/the broker set up under Settings → Integrations/)).toBeInTheDocument();
+    expect(screen.queryByLabelText('Password')).not.toBeInTheDocument();
 
     await user.selectOptions(screen.getByLabelText('Type'), 'webhook');
     expect(screen.getByText('Query Parameters')).toBeInTheDocument();
     expect(screen.getByLabelText('Body Template')).toBeInTheDocument();
+  });
+
+  test('says that nothing is sent through an integration that is turned off', async () => {
+    const user = userEvent.setup();
+    vi.mocked(fetchNotificationSettings).mockResolvedValue(buildSettings({ turned_off_types: ['mqtt', 'telegram'] }));
+    render(<Notifications />);
+    const hint = /turned off under Settings → Integrations/;
+    // The destination in the list.
+    expect(await screen.findByText(hint)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /add destination/i }));
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).queryByText(hint)).not.toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText('Type'), 'telegram');
+    expect(within(dialog).getByText(hint)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Connect chat' })).toBeDisabled();
   });
 
   test('submits the email subject prefix from the destination form', async () => {
@@ -287,6 +312,26 @@ describe('Notifications page configuration', () => {
 
   test('shows unchanged placeholder for stored secrets when editing', async () => {
     const user = userEvent.setup();
+    vi.mocked(fetchNotificationSettings).mockResolvedValueOnce(
+      buildSettings({
+        channels: [
+          {
+            id: 'channel-1',
+            name: 'Gotify',
+            type: 'gotify',
+            enabled: true,
+            config: {
+              gotifyUrl: 'https://gotify.example.com',
+              gotifyToken: '(stored)',
+              gotifyPriorityOverride: 'auto',
+            },
+            configured_secrets: ['gotifyToken'],
+            created_at: '2026-03-28T12:00:00.000Z',
+            updated_at: '2026-03-28T12:00:00.000Z',
+          },
+        ],
+      }),
+    );
     render(<Notifications />);
 
     await waitFor(() => expect(screen.getByRole('button', { name: 'Edit destination' })).toBeInTheDocument());
@@ -330,6 +375,73 @@ describe('Notifications page configuration', () => {
     expect(within(modal).getByText('mqtt')).toBeInTheDocument();
   });
 
+  test('offers marking as read on delivery only while a destination is selected', async () => {
+    const user = userEvent.setup();
+    render(<Notifications />);
+
+    await user.click(await screen.findByRole('button', { name: 'Add Rule' }));
+    const modal = screen.getByRole('dialog', { name: 'New Rule' });
+    const toggle = within(modal).getByRole('switch', { name: 'Mark as read when delivered' });
+    const destination = within(modal).getByRole('checkbox', { name: /Ops MQTT/ });
+    expect(toggle).toBeDisabled();
+    expect(toggle).not.toBeChecked();
+
+    await user.click(destination);
+    await user.click(toggle);
+    expect(toggle).toBeChecked();
+
+    await user.click(destination);
+    expect(toggle).toBeDisabled();
+    expect(toggle).not.toBeChecked();
+
+    await user.type(within(modal).getByLabelText('Name'), 'Quiet rule');
+    await user.click(within(modal).getByRole('button', { name: /save rule/i }));
+    await waitFor(() =>
+      expect(createNotificationRule).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          channel_ids: [],
+          mark_read_on_delivery: false,
+        }),
+      ),
+    );
+  });
+
+  test('loads and saves marking as read on delivery for an existing rule', async () => {
+    const user = userEvent.setup();
+    vi.mocked(fetchNotificationSettings).mockResolvedValue(
+      buildSettings({
+        rules: [
+          {
+            id: 'rule-1',
+            name: 'Quiet rule',
+            type: 'application-update',
+            enabled: true,
+            severity: 'info',
+            channel_ids: ['channel-1'],
+            mark_read_on_delivery: true,
+            config: {},
+            created_at: '2026-03-28T12:00:00.000Z',
+            updated_at: '2026-03-28T12:00:00.000Z',
+          },
+        ],
+      }),
+    );
+    render(<Notifications />);
+
+    await user.click(await screen.findByRole('button', { name: 'Edit rule' }));
+    expect(screen.getByRole('switch', { name: 'Mark as read when delivered' })).toBeChecked();
+    await user.click(screen.getByRole('button', { name: /save rule/i }));
+    await waitFor(() =>
+      expect(updateNotificationRule).toHaveBeenCalledWith(
+        'rule-1',
+        expect.objectContaining({
+          channel_ids: ['channel-1'],
+          mark_read_on_delivery: true,
+        }),
+      ),
+    );
+  });
+
   test('keeps recent notifications newest-first while restoring destination and rule order after remounting', async () => {
     window.localStorage.setItem(
       'crowdsec-web-ui:notifications:notification-order',
@@ -350,17 +462,10 @@ describe('Notifications page configuration', () => {
             type: 'mqtt',
             enabled: true,
             config: {
-              brokerUrl: 'mqtt://broker.example.com:1883',
-              username: 'ops',
-              password: '(stored)',
-              clientId: '',
-              keepaliveSeconds: 60,
-              connectTimeoutMs: 10000,
-              qos: 1,
               topic: 'crowdsec/notifications',
               retainEvents: false,
             },
-            configured_secrets: ['password'],
+            configured_secrets: [],
             created_at: '2026-03-28T12:00:00.000Z',
             updated_at: '2026-03-28T12:00:00.000Z',
           },
@@ -383,6 +488,7 @@ describe('Notifications page configuration', () => {
             enabled: true,
             severity: 'warning',
             channel_ids: ['channel-1'],
+            mark_read_on_delivery: false,
             config: {
               window_minutes: 60,
               alert_threshold: 10,
@@ -398,6 +504,7 @@ describe('Notifications page configuration', () => {
             enabled: true,
             severity: 'critical',
             channel_ids: ['channel-2'],
+            mark_read_on_delivery: false,
             config: {
               max_cve_age_days: 14,
               filters: {
@@ -523,7 +630,7 @@ describe('Notifications page configuration', () => {
     await user.type(screen.getByLabelText('Name'), 'LAPI health');
     await user.clear(screen.getByLabelText('Outage Threshold (seconds)'));
     await user.type(screen.getByLabelText('Outage Threshold (seconds)'), '90');
-    await user.click(screen.getAllByRole('switch')[1]);
+    await user.click(screen.getByRole('switch', { name: /send recovery notification/i }));
     await user.click(screen.getByRole('button', { name: /save rule/i }));
 
     expect(createNotificationRule).toHaveBeenCalledWith(
@@ -557,8 +664,8 @@ describe('Notifications page configuration', () => {
     await user.type(screen.getByLabelText('Country Filter (ISO Codes)'), 'us, DE');
     await user.type(screen.getByLabelText('Scenario Contains'), 'ssh');
     await user.type(screen.getByLabelText('Target Contains'), 'sshd');
-    await user.click(screen.getAllByRole('switch')[1]);
-    await user.click(screen.getAllByRole('switch')[2]);
+    await user.click(screen.getByRole('switch', { name: /include simulated decisions/i }));
+    await user.click(screen.getByRole('switch', { name: /exclude selected countries/i }));
     await user.click(screen.getByRole('button', { name: /save rule/i }));
 
     expect(createNotificationRule).toHaveBeenCalledWith(
@@ -684,17 +791,10 @@ describe('Notifications page configuration', () => {
             type: 'mqtt',
             enabled: true,
             config: {
-              brokerUrl: 'mqtt://broker.example.com:1883',
-              username: 'ops',
-              password: '(stored)',
-              clientId: '',
-              keepaliveSeconds: 60,
-              connectTimeoutMs: 10000,
-              qos: 1,
               topic: 'crowdsec/notifications',
               retainEvents: false,
             },
-            configured_secrets: ['password'],
+            configured_secrets: [],
             created_at: '2026-03-28T12:00:00.000Z',
             updated_at: '2026-03-28T12:00:00.000Z',
           },
@@ -707,6 +807,7 @@ describe('Notifications page configuration', () => {
             enabled: true,
             severity: 'warning',
             channel_ids: [],
+            mark_read_on_delivery: false,
             config: {
               max_cve_age_days: 14,
               filters: {

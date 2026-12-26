@@ -7,6 +7,7 @@ import { createApp } from '../server/app';
 import { attachCacheUpdateWebSocket } from '../server/cache-update-websocket';
 import { HEALTHCHECK_PORT_FILE_ENV, writeHealthPortFile } from '../server/container-health';
 import { CrowdsecDatabase } from '../server/database';
+import { startHeapTrimmer } from '../server/heap-trimmer';
 import { installTimestampedConsole } from '../server/logging';
 import { parseGoDuration } from '../server/utils/duration';
 import {
@@ -666,19 +667,22 @@ function decisionSummary(decision: AlertDecision & { duration: string }) {
   };
 }
 
-function buildEvents(createdAt: string, target: string) {
-  return [
-    {
-      timestamp: createdAt,
-      meta: [
-        { key: 'target_fqdn', value: target },
-        { key: 'service', value: target },
-        { key: 'log_type', value: target === 'ssh' ? 'auth' : 'access' },
-        { key: 'method', value: target === 'ssh' ? 'password' : 'GET' },
-        { key: 'status', value: target === 'ssh' ? 'failed' : '403' },
-      ],
-    },
-  ];
+function buildEvents(
+  createdAt: string,
+  target: string,
+  paths: Array<string | undefined> = [undefined],
+) {
+  return paths.map((path) => ({
+    timestamp: createdAt,
+    meta: [
+      { key: 'target_fqdn', value: target },
+      { key: 'service', value: target },
+      { key: 'log_type', value: target === 'ssh' ? 'auth' : 'access' },
+      { key: 'method', value: target === 'ssh' ? 'password' : 'GET' },
+      { key: 'status', value: target === 'ssh' ? 'failed' : '403' },
+      ...(path ? [{ key: 'http_path', value: path }] : []),
+    ],
+  }));
 }
 
 // Refresh alerts return to a few attackers, so their sessions grow while the
@@ -794,7 +798,7 @@ function buildStatisticsAlert(
     machine_id: shape.machine,
     machine_alias: shape.machine,
     events_count: shape.eventsCount,
-    events: buildEvents(createdAt, shape.target),
+    events: buildEvents(createdAt, shape.target, shape.paths),
     decisions,
     target: shape.target,
     simulated: shape.simulated,
@@ -1494,6 +1498,9 @@ const loadTestLapiClients = multiInstanceProfile
     ])
   : undefined;
 
+// As in server/index.ts, so that measured memory matches the real server.
+startHeapTrimmer();
+
 const controller = createApp({
   config,
   database,
@@ -1526,7 +1533,12 @@ const controller = createApp({
       headers: { 'content-type': 'text/plain; version=0.0.4' },
     });
   },
-  mqttPublishImpl: async () => {},
+  mqttOpen: async () => ({
+    publish: async () => {},
+    subscribe: async () => () => {},
+    closed: new Promise(() => {}),
+    close: async () => {},
+  }),
 });
 
 function formatElapsed(ms: number): string {

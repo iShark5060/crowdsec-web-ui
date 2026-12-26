@@ -2,8 +2,8 @@ import { Download } from 'lucide-react';
 import { useState } from 'react';
 
 import { apiUrl } from '../lib/basePath';
+import { startDownload } from '../lib/download';
 import { useI18n } from '../lib/i18n';
-import { sessionFetch } from '../lib/sessionFetch';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/Card';
 
 interface ExportSettingsProps {
@@ -43,16 +43,7 @@ export function ExportSettings({ lookbackPeriod, showToast }: ExportSettingsProp
     const url = apiUrl(`/api/export?alerts=${selected.alerts}&decisions=${selected.decisions}`);
     setStarting(true);
     try {
-      // The file is streamed by the browser's own download, which cannot show an error.
-      // HEAD checks the session and permissions first without building the export.
-      const response = await sessionFetch(url, { method: 'HEAD' });
-      if (!response.ok) throw new Error(t('pages.settings.exportError'));
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = '';
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
+      if (!(await startDownload(url))) throw new Error(t('pages.settings.exportError'));
       showToast(t('pages.settings.exportStarted'), 'success');
     } catch (error) {
       showToast(error instanceof Error ? error.message : t('pages.settings.exportError'), 'danger');

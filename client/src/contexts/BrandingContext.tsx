@@ -7,10 +7,14 @@ import {
   getInitialBranding,
   type PublicBranding,
 } from '../lib/branding';
+import { applyFontPreset, loadFontPreset, resolveFontPreset } from '../lib/font';
+import { useI18n } from '../lib/i18n';
 import { BrandingContext, type BrandingContextValue } from './branding-context';
 
 export function BrandingProvider({ children }: { children: ReactNode }) {
+  const { language } = useI18n();
   const [branding, setBranding] = useState<PublicBranding>(getInitialBranding);
+  const fontPreset = resolveFontPreset(branding.font, language);
 
   const refreshBranding = useCallback(async () => {
     setBranding(await fetchBranding());
@@ -38,6 +42,15 @@ export function BrandingProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     applyThemeBranding(branding.theme);
   }, [branding.theme]);
+
+  useEffect(() => {
+    applyFontPreset(fontPreset);
+    if (!fontPreset) return;
+
+    loadFontPreset(fontPreset).catch((error) => {
+      console.error(`Failed to load ${fontPreset.label}`, error);
+    });
+  }, [fontPreset]);
 
   const value = useMemo<BrandingContextValue>(
     () => ({ ...branding, setBranding, refreshBranding }),

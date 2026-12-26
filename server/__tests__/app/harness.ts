@@ -12,7 +12,6 @@ import { createRuntimeConfig } from '../../config';
 import { CrowdsecDatabase } from '../../database';
 import { createDisabledIpGeolocator } from '../../ip-geolocation';
 import { LapiClient, type LapiRequestInit } from '../../lapi';
-import type { MqttPublishConfig } from '../../notifications/mqtt-client';
 import { getAlertTargets, getAlertTargetSummary, resolveAlertHistoryAt } from '../../utils/alerts';
 
 export let tempDir: string;
@@ -397,7 +396,7 @@ export function createController(
     notificationFetchResolver?: (url: string, init?: RequestInit) => Response | Promise<Response> | undefined;
     metricsFetchResolver?: (url: string, init?: RequestInit) => Response | Promise<Response> | undefined;
     crowdsecUpdateChecker?: CreateAppOptions['crowdsecUpdateChecker'];
-    mqttPublishResolver?: (config: MqttPublishConfig, payload: string) => void | Promise<void>;
+    mqttOpen?: CreateAppOptions['mqttOpen'];
     syncWorker?: CreateAppOptions['syncWorker'];
     queryWorker?: CreateAppOptions['queryWorker'];
     analyticsQueryWorker?: CreateAppOptions['analyticsQueryWorker'];
@@ -537,9 +536,11 @@ export function createController(
       }
       return new Response('', { status: 404 });
     },
-    mqttPublishImpl: async (config, payload) => {
-      await options.mqttPublishResolver?.(config, payload);
-    },
+    mqttOpen:
+      options.mqttOpen ||
+      (async () => {
+        throw new Error('Unexpected MQTT connection');
+      }),
     attackLocationResolver: options.attackLocationResolver || {
       resolve: async (locations) => locations,
     },

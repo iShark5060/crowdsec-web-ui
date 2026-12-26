@@ -8,7 +8,16 @@ import {
   type ReactNode,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
+import {
+  ComposedChart,
+  Bar,
+  Line,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  ResponsiveContainer,
+} from 'recharts';
 
 import { DASHBOARD_COLORS } from '../lib/dashboardColors';
 import { useI18n } from '../lib/i18n';
@@ -17,6 +26,7 @@ import {
   type BrushWindow,
   getBrushSelectionPayload,
   getDraggedBrushWindow,
+  getTrendLine,
   type SliderDragMode,
   type SliderDragState,
 } from './DashboardCharts.helpers';
@@ -154,6 +164,8 @@ interface ActivityBarChartProps {
   setGranularity: (value: Granularity) => void;
   scaleMode?: ScaleMode;
   setScaleMode?: (value: ScaleMode) => void;
+  showTrend?: boolean;
+  setShowTrend?: (value: boolean) => void;
   onDateRangeSelect?: (dateRange: DateRangeSelection | null, isAtEnd: boolean) => void;
   selectedDateRange: DateRangeSelection | null;
   isSticky: boolean;
@@ -172,14 +184,17 @@ export const CustomTooltip = ({ active, payload, label }: CustomTooltipProps) =>
       t('components.dashboardCharts.simulationAlerts'),
       t('components.dashboardCharts.simulationDecisions'),
     ];
-    const sortedPayload = [...payload].sort((left, right) => {
-      const leftIndex = tooltipOrder.indexOf(left.name || '');
-      const rightIndex = tooltipOrder.indexOf(right.name || '');
-      return (
-        (leftIndex === -1 ? Number.MAX_SAFE_INTEGER : leftIndex) -
-        (rightIndex === -1 ? Number.MAX_SAFE_INTEGER : rightIndex)
-      );
-    });
+    // The trend line has no tooltip entry; the tooltip lists exact counts only.
+    const sortedPayload = payload
+      .filter((entry) => entry.dataKey !== 'alertsTrend')
+      .sort((left, right) => {
+        const leftIndex = tooltipOrder.indexOf(left.name || '');
+        const rightIndex = tooltipOrder.indexOf(right.name || '');
+        return (
+          (leftIndex === -1 ? Number.MAX_SAFE_INTEGER : leftIndex) -
+          (rightIndex === -1 ? Number.MAX_SAFE_INTEGER : rightIndex)
+        );
+      });
 
     return (
       <div className="rounded-lg border border-gray-200 bg-white p-3 shadow-lg dark:border-gray-700 dark:bg-gray-800">
@@ -235,6 +250,8 @@ export function ActivityBarChart({
   setGranularity,
   scaleMode,
   setScaleMode,
+  showTrend = false,
+  setShowTrend,
   onDateRangeSelect,
   selectedDateRange,
   isSticky,
@@ -660,6 +677,22 @@ export function ActivityBarChart({
     }, 0);
   }, [filteredData]);
 
+  const chartData = useMemo(() => {
+    if (!showTrend) {
+      return filteredData;
+    }
+
+    // The slider always ends at the current bucket, which is still filling up.
+    const lastBucketKey = filteredData.at(-1)?.bucketKey;
+    const isLastBucketIncomplete =
+      lastBucketKey !== undefined && lastBucketKey === sliderData.at(-1)?.bucketKey;
+    const alertsTrend = getTrendLine(
+      filteredData.map((item) => item.alerts + item.simulatedAlerts),
+      isLastBucketIncomplete,
+    );
+    return filteredData.map((item, index) => ({ ...item, alertsTrend: alertsTrend[index] }));
+  }, [filteredData, showTrend, sliderData]);
+
   const symlogTicks = useMemo(() => getSymlogTicks(yAxisMax), [yAxisMax]);
 
   const granularities: Granularity[] = ['day', 'hour'];
@@ -693,6 +726,15 @@ export function ActivityBarChart({
             )}
           </CardTitle>
           <div className="flex max-w-full flex-nowrap items-center gap-2 overflow-x-auto">
+            <button
+              type="button"
+              aria-pressed={showTrend}
+              title={t('components.dashboardCharts.trendHelp')}
+              onClick={() => setShowTrend?.(!showTrend)}
+              className="aria-pressed:bg-primary-50 aria-pressed:text-primary-700 dark:aria-pressed:bg-primary-900/40 dark:aria-pressed:text-primary-300 rounded-md border border-gray-200 px-2.5 py-1.5 text-xs font-medium text-gray-600 transition-colors hover:bg-gray-50 dark:border-gray-600 dark:text-gray-300 dark:hover:bg-gray-700"
+            >
+              {t('components.dashboardCharts.trend')}
+            </button>
             <div
               className="flex divide-x divide-gray-200 rounded-md border border-gray-200 dark:divide-gray-600 dark:border-gray-600"
               role="group"
@@ -747,8 +789,8 @@ export function ActivityBarChart({
         {/* Main Chart Section */}
         <div className="relative min-h-0 flex-1 outline-none">
           <ResponsiveContainer width="100%" height="100%">
-            <BarChart
-              data={filteredData}
+            <ComposedChart
+              data={chartData}
               margin={{ top: 12, right: 8, left: 0, bottom: 0 }}
               barGap={2}
             >
@@ -823,7 +865,20 @@ export function ActivityBarChart({
                   minPointSize={getMinBarPointSize}
                 />
               )}
-            </BarChart>
+              {showTrend && (
+                <Line
+                  isAnimationActive={false}
+                  dataKey="alertsTrend"
+                  // Neutral, so it stays visible on the bars and does not read as another series.
+                  className="text-gray-700 dark:text-gray-200"
+                  stroke="currentColor"
+                  strokeWidth={2}
+                  strokeDasharray="6 4"
+                  dot={false}
+                  activeDot={false}
+                />
+              )}
+            </ComposedChart>
           </ResponsiveContainer>
         </div>
 

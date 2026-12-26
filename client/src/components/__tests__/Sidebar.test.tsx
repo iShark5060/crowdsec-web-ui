@@ -379,6 +379,41 @@ describe('Sidebar', () => {
     expect(history.pathname).toBe('/');
   });
 
+  test('keeps the acrylic sidebar until a branding sidebar color is set', async () => {
+    vi.mocked(useNotificationUnreadCount).mockReturnValue({
+      unreadCount: 0,
+      setUnreadCount: vi.fn(),
+      refreshUnreadCount: vi.fn(),
+    });
+
+    const { rerender } = renderSidebar();
+    const aside = document.querySelector('aside');
+    expect(aside?.className).toContain('acrylic');
+    expect(aside?.className).not.toContain('bg-sidebar');
+
+    rerender(
+      <MemoryRouter>
+        <Provide
+          context={BrandingContext}
+          value={{
+            ...DEFAULT_BRANDING,
+            theme: {
+              light: { accent: null, neutral: null, sidebar: 'light' },
+              dark: { accent: null, neutral: null, sidebar: null },
+            },
+            setBranding: vi.fn(),
+            refreshBranding: vi.fn(),
+          }}
+        >
+          <Sidebar isOpen onClose={vi.fn()} onToggle={vi.fn()} />
+        </Provide>
+      </MemoryRouter>,
+    );
+    const branded = document.querySelector('aside');
+    expect(branded?.className).toContain('bg-sidebar');
+    expect(branded?.className).not.toContain('acrylic');
+  });
+
   test('links to settings and keeps controls out of the sidebar', async () => {
     vi.mocked(useNotificationUnreadCount).mockReturnValue({
       unreadCount: 0,

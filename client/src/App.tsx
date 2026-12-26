@@ -11,7 +11,6 @@ import { RefreshProvider } from './contexts/RefreshContext';
 import { ToastProvider } from './contexts/ToastContext';
 import { useSyncStatus } from './contexts/useSyncStatus';
 import { getBasePath } from './lib/basePath';
-import { normalizeFontPreference, useFont } from './lib/font';
 import { normalizeLanguagePreference, useI18n } from './lib/i18n';
 import { isSignedOutPath, normalizeThemeMode, ThemeContext, useTheme } from './lib/theme';
 
@@ -62,10 +61,8 @@ function RouteFallback() {
 function useUserPreferenceSync() {
   const { authenticated, preferences, user } = useAuth();
   const { setLanguagePreference } = useI18n();
-  const { setFontPreference } = useFont();
   const userId = user?.userId;
   const language = preferences?.language;
-  const font = preferences?.font;
   const theme = preferences?.theme;
   const [, setTheme] = useContext(ThemeContext);
 
@@ -76,8 +73,7 @@ function useUserPreferenceSync() {
   useEffect(() => {
     if (!authenticated || userId === undefined) return;
     if (language) setLanguagePreference(normalizeLanguagePreference(language), { sync: false });
-    if (font) setFontPreference(normalizeFontPreference(font), { sync: false });
-  }, [authenticated, font, language, setFontPreference, setLanguagePreference, userId]);
+  }, [authenticated, language, setLanguagePreference, userId]);
 }
 
 function ProtectedProviders({ children }: { children: ReactNode }) {

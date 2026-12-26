@@ -42,22 +42,31 @@ describe('branding', () => {
       logoUrl: null,
       logoDarkUrl: null,
       theme: DEFAULT_BRANDING_THEME,
+      font: 'system',
     });
-    expect(normalizeBranding({ appName: '  ', logoUrl: '', logoDarkUrl: null, theme: DEFAULT_BRANDING_THEME })).toEqual(
-      {
-        appName: 'CrowdSec Web UI',
-        defaultAppName: 'CrowdSec Web UI',
-        logoUrl: null,
+    expect(
+      normalizeBranding({
+        appName: '  ',
+        logoUrl: '',
         logoDarkUrl: null,
         theme: DEFAULT_BRANDING_THEME,
-      },
-    );
+        font: 'system',
+      }),
+    ).toEqual({
+      appName: 'CrowdSec Web UI',
+      defaultAppName: 'CrowdSec Web UI',
+      logoUrl: null,
+      logoDarkUrl: null,
+      theme: DEFAULT_BRANDING_THEME,
+      font: 'system',
+    });
     window.__BRANDING__ = {
       appName: 'Acme',
       defaultAppName: 'CrowdSec Web UI',
       logoUrl: '/logo?v=1',
       logoDarkUrl: null,
       theme: DEFAULT_BRANDING_THEME,
+      font: 'system',
     };
     expect(getInitialBranding()).toEqual({
       appName: 'Acme',
@@ -65,6 +74,7 @@ describe('branding', () => {
       logoUrl: '/logo?v=1',
       logoDarkUrl: null,
       theme: DEFAULT_BRANDING_THEME,
+      font: 'system',
     });
   });
 
@@ -79,6 +89,7 @@ describe('branding', () => {
       logoUrl: '/api/branding/logo?v=1',
       logoDarkUrl: null,
       theme: DEFAULT_BRANDING_THEME,
+      font: 'system',
     });
     expect(document.title).toBe('Acme SOC');
     expect(icon.getAttribute('href')).toBe('/api/branding/logo?v=1');
@@ -92,6 +103,7 @@ describe('branding', () => {
       logoUrl: null,
       logoDarkUrl: null,
       theme: DEFAULT_BRANDING_THEME,
+      font: 'system',
     });
     expect(document.title).toBe('CrowdSec Web UI');
     expect(icon.getAttribute('href')).toBe('./logo-sidebar.png');
@@ -110,6 +122,7 @@ describe('branding', () => {
       logoUrl: null,
       logoDarkUrl: null,
       theme: DEFAULT_BRANDING_THEME,
+      font: 'system',
     });
     expect(icon.getAttribute('href')).toBe('/crowdsec/logo-sidebar.png');
     expect(icon.getAttribute('type')).toBe('image/png');
@@ -122,6 +135,7 @@ describe('branding', () => {
       logoUrl: null,
       logoDarkUrl: null,
       theme: DEFAULT_BRANDING_THEME,
+      font: 'system',
     };
     let resolveFetch: (response: Response) => void = () => undefined;
     vi.stubGlobal(
@@ -150,6 +164,7 @@ describe('branding', () => {
           logoUrl: '/api/branding/logo?v=2',
           logoDarkUrl: null,
           theme: DEFAULT_BRANDING_THEME,
+          font: 'system',
         }),
       ),
     );
@@ -164,14 +179,21 @@ describe('branding', () => {
       normalizeBranding({
         appName: 'Acme',
         logoDarkUrl: '/api/branding/logo/dark?v=1',
-        theme: { light: { accent: '#E11D48', neutral: 'bogus' }, dark: { neutral: 'zinc' } },
+        theme: {
+          light: { accent: '#E11D48', neutral: 'bogus', sidebar: null },
+          dark: { neutral: 'zinc' },
+        },
       }),
     ).toEqual({
       appName: 'Acme',
       defaultAppName: 'CrowdSec Web UI',
       logoUrl: null,
       logoDarkUrl: '/api/branding/logo/dark?v=1',
-      theme: { light: { accent: '#e11d48', neutral: null }, dark: { accent: null, neutral: 'zinc' } },
+      theme: {
+        light: { accent: '#e11d48', neutral: null, sidebar: null },
+        dark: { accent: null, neutral: 'zinc', sidebar: null },
+      },
+      font: 'system',
     });
   });
 
@@ -181,7 +203,10 @@ describe('branding', () => {
     injected.textContent = ':root{--color-primary-600:#000000;}';
     document.head.appendChild(injected);
 
-    applyThemeBranding({ light: { accent: '#e11d48', neutral: null }, dark: { accent: null, neutral: 'slate' } });
+    applyThemeBranding({
+      light: { accent: '#e11d48', neutral: null, sidebar: null },
+      dark: { accent: null, neutral: 'slate', sidebar: null },
+    });
     const style = document.getElementById('branding-theme');
     expect(style).toBe(injected);
     expect(style?.textContent).toContain('--color-primary-600:#e11d48;');
@@ -190,7 +215,10 @@ describe('branding', () => {
     applyThemeBranding(DEFAULT_BRANDING_THEME);
     expect(document.getElementById('branding-theme')).toBeNull();
 
-    applyThemeBranding({ light: { accent: null, neutral: 'stone' }, dark: { accent: null, neutral: null } });
+    applyThemeBranding({
+      light: { accent: null, neutral: 'stone', sidebar: null },
+      dark: { accent: null, neutral: null, sidebar: null },
+    });
     expect(document.getElementById('branding-theme')?.textContent).toMatch(/^:root\{--color-gray-50:/);
   });
 

@@ -47,6 +47,7 @@ import { CountryFlag } from '../components/CountryFlag';
 import { ExternalLinksMenu } from '../components/ExternalLinksMenu';
 import { FilterContextAction } from '../components/FilterBar';
 import { HighlightedSearchInput } from '../components/HighlightedSearchInput';
+import { ListExport } from '../components/ListExport';
 import {
   QuickFilterDisabledNotice,
   QuickFilters,
@@ -1843,6 +1844,13 @@ export function Decisions() {
             />
             {t('common.refreshing')}
           </span>
+          <ListExport
+            page="decisions"
+            filters={facetFilters}
+            visibleColumns={visibleDecisionColumns}
+            instanceNames={instances}
+            disabled={queryError !== null || !hasLoadedDecisions}
+          />
           {canManageEnforcement && (
             <div className="flex shrink-0 items-center gap-2">
               <button
