@@ -6,6 +6,7 @@ import {
   Link2,
   LockKeyhole,
   Palette,
+  Plug,
   Plus,
   QrCode,
   RotateCcw,
@@ -38,13 +39,17 @@ import {
   isValidDefaultDecisionDuration,
   type ManagedSettingSource,
 } from '../../../shared/contracts';
+import { AUTO_FONT_SETTING, SYSTEM_FONT_SETTING, type FontSetting } from '../../../shared/fonts';
 import { AppLogo } from '../components/AppLogo';
 import { BrandingColorsSettings } from '../components/BrandingColorsSettings';
 import { DangerZoneSettings } from '../components/DangerZoneSettings';
 import { ExportSettings } from '../components/ExportSettings';
 import { ExternalLinksSettings } from '../components/ExternalLinksSettings';
+import { MqttSettings } from '../components/MqttSettings';
 import { OidcLinkSettings } from '../components/OidcLinkSettings';
 import { StatisticsSettings } from '../components/StatisticsSettings';
+import { TelegramLinkSettings } from '../components/TelegramLinkSettings';
+import { TelegramSettings } from '../components/TelegramSettings';
 import { Badge } from '../components/ui/Badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/Card';
 import { Modal } from '../components/ui/Modal';
@@ -59,7 +64,6 @@ import {
   fetchConfig,
   updateAllowlistsSidebarPreference,
   updateStatisticsSidebarPreference,
-  updateFontPreference,
   updateLanguagePreference,
   updateThemePreference,
   updateManualDecisionDefaultDuration,
@@ -73,20 +77,14 @@ import {
   MAX_APP_LOGO_BYTES,
   MAX_APP_NAME_LENGTH,
   resetAppLogo,
+  updateAppFont,
   updateAppName,
   updateAppTheme,
   uploadAppLogo,
   type AppLogoVariant,
 } from '../lib/branding';
 import { useDateTime } from '../lib/dateTime';
-import {
-  AUTO_FONT_SETTING,
-  FONT_PRESETS,
-  SYSTEM_FONT_SETTING,
-  resolveFontPreset,
-  useFont,
-  type FontPreference,
-} from '../lib/font';
+import { FONT_PRESETS, resolveFontPreset } from '../lib/font';
 import {
   BROWSER_LANGUAGE_SETTING,
   SUPPORTED_LANGUAGES,
@@ -173,6 +171,7 @@ const SETTINGS_TABS = [
   'general',
   'authentication',
   'users',
+  'integrations',
   'branding',
   'links',
   'export',
@@ -183,7 +182,9 @@ const SETTINGS_TAB_PARAM = 'tab';
 function sameTheme(left: BrandingTheme, right: BrandingTheme): boolean {
   return THEME_MODES.every(
     (mode) =>
-      left[mode].accent === right[mode].accent && left[mode].neutral === right[mode].neutral,
+      left[mode].accent === right[mode].accent &&
+      left[mode].neutral === right[mode].neutral &&
+      left[mode].sidebar === right[mode].sidebar,
   );
 }
 
@@ -221,7 +222,6 @@ export function Settings() {
   const { intervalMs, setIntervalMs } = useRefresh();
   const { authEnabled, user: authUser, refresh: refreshAuth } = useAuth();
   const { browserLanguage, preference, setLanguagePreference, t } = useI18n();
-  const { preference: savedFontPreference, setFontPreference } = useFont();
   const { formatDate } = useDateTime();
   const {
     appName,
@@ -229,6 +229,7 @@ export function Settings() {
     logoUrl,
     logoDarkUrl,
     theme: brandingTheme,
+    font: brandingFont,
     setBranding,
   } = useBranding();
   const toast = useOptionalToast();
@@ -241,7 +242,6 @@ export function Settings() {
   const [languagePreference, setLanguagePreferenceValue] = useState<LanguagePreference>(preference);
   const [savedTheme, setTheme] = useContext(ThemeContext);
   const [themePreference, setThemePreference] = useState<ThemeMode | null>(null);
-  const [fontPreference, setFontPreferenceValue] = useState<FontPreference>(savedFontPreference);
   const [refreshInterval, setRefreshInterval] = useState(intervalMs);
   const [manualRefreshEnabled, setManualRefreshEnabled] = useState(false);
   const [metricsSidebarVisible, setMetricsSidebarVisible] = useState(true);
@@ -256,6 +256,7 @@ export function Settings() {
   );
   const [appNameDraft, setAppNameDraft] = useState<string | null>(null);
   const [themeDraft, setThemeDraft] = useState<BrandingTheme | null>(null);
+  const [fontDraft, setFontDraft] = useState<FontSetting | null>(null);
   const [isSavingBranding, setIsSavingBranding] = useState(false);
   const [updatingLogo, setUpdatingLogo] = useState<AppLogoVariant | null>(null);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
@@ -411,10 +412,9 @@ export function Settings() {
 
   const canManageSettings = config ? config.permissions?.can_manage_settings !== false : false;
   const hasLanguageChange = languagePreference !== preference;
-  const hasFontChange = fontPreference !== savedFontPreference;
   const autoFontPreset = resolveFontPreset(
     AUTO_FONT_SETTING,
-    resolveLanguagePreference(languagePreference),
+    resolveLanguagePreference(preference),
   );
   const hasRefreshChange = refreshInterval !== intervalMs;
   const savedManualRefreshEnabled = config?.manual_refresh_enabled === true;
@@ -447,6 +447,7 @@ export function Settings() {
   const appNameValue = appNameDraft ?? savedAppNameValue;
   const hasAppNameChange = appNameValue.trim() !== savedAppNameValue;
   const themeValue = themeDraft ?? brandingTheme;
+  const fontValue = fontDraft ?? brandingFont;
   const maxLogoSize = `${MAX_APP_LOGO_BYTES / 1024} KB`;
   const configuredScenarios = config?.manual_decision_scenario_settings?.configured ?? [];
   const lockedScenarios = [...new Set([DEFAULT_MANUAL_DECISION_SCENARIO, ...configuredScenarios])];
@@ -512,6 +513,12 @@ export function Settings() {
       label: t('pages.settings.users'),
       icon: Users,
       visible: authEnabled && authUser?.role === 'admin',
+    },
+    {
+      id: 'integrations',
+      label: t('pages.settings.integrations'),
+      icon: Plug,
+      visible: canManageSettings,
     },
     {
       id: 'branding',
@@ -623,10 +630,6 @@ export function Settings() {
         await updateLanguagePreference(languagePreference);
         setLanguagePreference(languagePreference, { sync: false });
       }
-      if (hasFontChange) {
-        await updateFontPreference(fontPreference);
-        setFontPreference(fontPreference, { sync: false });
-      }
       if (themePreference !== null) {
         if (authEnabled) await updateThemePreference(themePreference);
         setTheme(themePreference);
@@ -692,6 +695,19 @@ export function Settings() {
           console.error('Failed to save application name', error);
           showToast(
             error instanceof Error ? error.message : t('pages.settings.failedToSaveAppName'),
+            'danger',
+          );
+          return;
+        }
+      }
+      if (fontValue !== brandingFont) {
+        try {
+          setBranding(await updateAppFont(fontValue));
+          setFontDraft(null);
+        } catch (error) {
+          console.error('Failed to save font', error);
+          showToast(
+            error instanceof Error ? error.message : t('pages.settings.failedToSaveFont'),
             'danger',
           );
           return;
@@ -1207,8 +1223,8 @@ export function Settings() {
               )}
             </CardHeader>
             <CardContent>
-              <div className="grid gap-6 md:grid-cols-3">
-                <div className="min-w-0 space-y-2">
+              <div className="grid gap-6 md:grid-cols-6">
+                <div className="min-w-0 space-y-2 md:col-span-3">
                   <label htmlFor="settings-language" className={labelClass}>
                     {t('pages.settings.language')}
                   </label>
@@ -1236,34 +1252,7 @@ export function Settings() {
                   </p>
                 </div>
 
-                <div className="min-w-0 space-y-2">
-                  <label htmlFor="settings-font" className={labelClass}>
-                    {t('pages.settings.font')}
-                  </label>
-                  <select
-                    id="settings-font"
-                    value={fontPreference}
-                    onChange={(event) =>
-                      setFontPreferenceValue(event.target.value as FontPreference)
-                    }
-                    className={inputClass}
-                  >
-                    <option value={SYSTEM_FONT_SETTING}>{t('pages.settings.fontSystem')}</option>
-                    <option value={AUTO_FONT_SETTING}>
-                      {t('pages.settings.fontAuto', { font: autoFontPreset?.label ?? '' })}
-                    </option>
-                    {FONT_PRESETS.map((preset) => (
-                      <option key={preset.id} value={preset.id}>
-                        {preset.label}
-                      </option>
-                    ))}
-                  </select>
-                  <p className="text-xs text-gray-500 dark:text-gray-400">
-                    {t('pages.settings.fontHelp')}
-                  </p>
-                </div>
-
-                <div className="min-w-0 space-y-2">
+                <div className="min-w-0 space-y-2 md:col-span-3">
                   <label htmlFor="settings-theme" className={labelClass}>
                     {t('pages.settings.theme')}
                   </label>
@@ -1283,7 +1272,7 @@ export function Settings() {
                   </p>
                 </div>
 
-                <div className="flex items-start gap-4 rounded-lg border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-800">
+                <div className="flex items-start gap-4 rounded-lg border border-gray-200 bg-white p-4 md:col-span-2 dark:border-gray-700 dark:bg-gray-800">
                   <Switch
                     id="settings-metrics-sidebar"
                     checked={metricsSidebarVisible}
@@ -1303,7 +1292,7 @@ export function Settings() {
                   </div>
                 </div>
 
-                <div className="flex items-start gap-4 rounded-lg border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-800">
+                <div className="flex items-start gap-4 rounded-lg border border-gray-200 bg-white p-4 md:col-span-2 dark:border-gray-700 dark:bg-gray-800">
                   <Switch
                     id="settings-allowlists-sidebar"
                     checked={allowlistsSidebarVisible}
@@ -1323,7 +1312,7 @@ export function Settings() {
                   </div>
                 </div>
 
-                <div className="flex items-start gap-4 rounded-lg border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-800">
+                <div className="flex items-start gap-4 rounded-lg border border-gray-200 bg-white p-4 md:col-span-2 dark:border-gray-700 dark:bg-gray-800">
                   <Switch
                     id="settings-statistics-sidebar"
                     checked={statisticsSidebarVisible}
@@ -1536,6 +1525,13 @@ export function Settings() {
 
           {authEnabled && (
             <OidcLinkSettings
+              inputClass={inputClass}
+              labelClass={labelClass}
+              showToast={showToast}
+            />
+          )}
+          {authEnabled && (
+            <TelegramLinkSettings
               inputClass={inputClass}
               labelClass={labelClass}
               showToast={showToast}
@@ -2163,6 +2159,23 @@ export function Settings() {
         </TabPanel>
       )}
 
+      {activeTab === 'integrations' && (
+        <TabPanel idPrefix="settings" id="integrations" className="space-y-6">
+          <TelegramSettings
+            inputClass={inputClass}
+            labelClass={labelClass}
+            renderManagedLock={renderManagedLock}
+            showToast={showToast}
+          />
+          <MqttSettings
+            instances={config?.instances ?? []}
+            inputClass={inputClass}
+            labelClass={labelClass}
+            showToast={showToast}
+          />
+        </TabPanel>
+      )}
+
       {activeTab === 'branding' && (
         <TabPanel idPrefix="settings" id="branding">
           <Card>
@@ -2188,6 +2201,32 @@ export function Settings() {
                   />
                   <p className="text-xs text-gray-500 dark:text-gray-400">
                     {t('pages.settings.appNameHelp', { defaultName: defaultAppName })}
+                  </p>
+                </div>
+
+                <div className="space-y-2">
+                  <label htmlFor="settings-font" className={labelClass}>
+                    {t('pages.settings.font')}
+                  </label>
+                  <select
+                    id="settings-font"
+                    value={fontValue}
+                    onChange={(event) => setFontDraft(event.target.value as FontSetting)}
+                    disabled={!canManageSettings || isSavingBranding}
+                    className={inputClass}
+                  >
+                    <option value={SYSTEM_FONT_SETTING}>{t('pages.settings.fontSystem')}</option>
+                    <option value={AUTO_FONT_SETTING}>
+                      {t('pages.settings.fontAuto', { font: autoFontPreset?.label ?? '' })}
+                    </option>
+                    {FONT_PRESETS.map((preset) => (
+                      <option key={preset.id} value={preset.id}>
+                        {preset.label}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-xs text-gray-500 dark:text-gray-400">
+                    {t('pages.settings.fontHelp')}
                   </p>
                 </div>
 

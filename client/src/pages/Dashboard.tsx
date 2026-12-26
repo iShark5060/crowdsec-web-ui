@@ -679,6 +679,9 @@ export function Dashboard() {
   const [scaleMode, setScaleMode] = useState<ScaleMode>(() =>
     parseStoredScaleMode(localStorage.getItem('dashboard_scale_mode')),
   );
+  const [showTrend, setShowTrend] = useState(
+    () => localStorage.getItem('dashboard_show_trend') === 'true',
+  );
 
   // Percentage Basis: 'filtered' or 'global'
   const [percentageBasis, setPercentageBasis] = useState<PercentageBasis>(() =>
@@ -804,6 +807,10 @@ export function Dashboard() {
   useEffect(() => {
     localStorage.setItem('dashboard_scale_mode', scaleMode);
   }, [scaleMode]);
+
+  useEffect(() => {
+    localStorage.setItem('dashboard_show_trend', String(showTrend));
+  }, [showTrend]);
 
   useEffect(() => {
     localStorage.setItem('dashboard_percentage_basis', percentageBasis);
@@ -1799,6 +1806,8 @@ export function Dashboard() {
                 setGranularity={handleGranularityChange}
                 scaleMode={scaleMode}
                 setScaleMode={setScaleMode}
+                showTrend={showTrend}
+                setShowTrend={setShowTrend}
               >
                 {summary}
               </ActivityBarChart>

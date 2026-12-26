@@ -3,7 +3,6 @@ import path from 'path';
 import { describe, expect, test } from 'vitest';
 
 import { CrowdsecDatabase } from '../../database';
-import type { MqttPublishConfig } from '../../notifications/mqtt-client';
 import { createController, destroyTempDir, tempDir } from './harness';
 
 describe('createApp notification rules', () => {

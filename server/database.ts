@@ -76,6 +76,8 @@ const STATE_SETTING_KEYS = new Set([
   'manual_decision_default_duration',
   'refresh_interval_ms',
   'manual_refresh_enabled',
+  'telegram_settings',
+  'mqtt_settings',
 ]);
 const STATE_SETTING_PREFIXES = ['auth_', 'branding_'];
 const DECISION_DUPLICATE_RANK_VERSION = '2';
@@ -324,6 +326,12 @@ export type DecisionDataRow = NormalizedDecisionRow;
 export type DecisionWithInternalAlertRow = DecisionDataRow & {
   internal_alert_id?: string | number | null;
 };
+/** Lowest internal ID given to an alert that has been deleted since. */
+const ALERT_ID_FLOOR_META_KEY = 'alert_id_floor';
+/** Highest internal IDs held by an alert and a decision when the primary instance last changed. */
+const ALERT_ID_CEILING_META_KEY = 'alert_id_ceiling';
+const DECISION_ID_CEILING_META_KEY = 'decision_id_ceiling';
+
 /** Where the next page of a full export starts: the last row read. */
 export type ExportCursorRow = { created_at: string; internal_id: string | number };
 export type ExportBatchOptions = {
@@ -464,6 +472,27 @@ export interface AuthUserRow {
   updated_at: string;
 }
 
+/** Why a Telegram link ended. The row stays until the user links again, so the bot can explain it. */
+export type TelegramLinkEndReason = 'disconnected' | 'credentials' | 'account';
+
+export interface TelegramLinkRow {
+  user_id: number;
+  telegram_user_id: string;
+  telegram_name: string;
+  telegram_username: string | null;
+  // The sign-in type used when linking. SSO links use the role from the identity provider.
+  auth_kind: 'local' | 'sso';
+  allow_changes: number;
+  // The user's own limit in days; NULL uses the administrator's.
+  max_days: number | null;
+  linked_at: string;
+  last_sign_in_at: string;
+  // The days-left threshold of the last expiry reminder; NULL after each sign-in.
+  reminded_days: number | null;
+  ended_at: string | null;
+  ended_reason: TelegramLinkEndReason | null;
+}
+
 export type OidcLinkMethod = 'verified' | 'username';
 export type AuthUserLoginMethod = 'password' | 'passkey' | 'oidc';
 
@@ -511,7 +540,9 @@ export class CrowdsecDatabase {
   private ownsDecisionDuplicateDirtyMarker = false;
   private decisionDuplicateDirtyKeys = new Map<string, DecisionDuplicateKeyRow>();
   private alertDeletionTombstones = new Set<string>();
-  private cachedPrimaryInstanceId: string | undefined = undefined;
+  private cachedPrimaryInstance:
+    | { id: string; reservedAlertId: number; reservedDecisionId: number }
+    | undefined = undefined;
   private lastResolvedAlertKey: string | null = null;
   private lastResolvedAlertInternalId = 0;
 
@@ -534,7 +565,6 @@ export class CrowdsecDatabase {
   private readonly getDecisionByIdStatement: any;
   private readonly getDecisionIdsByAlertIdStatement: any;
   private readonly getActiveDecisionByValueStatement: any;
-  private readonly deleteAlertStatement: any;
   private readonly deleteDecisionsByAlertIdStatement: any;
   private readonly getMetaStatement: any;
   private readonly setMetaStatement: any;
@@ -601,10 +631,12 @@ export class CrowdsecDatabase {
   private readonly upsertDecisionSearchRowStatement: any | null;
   // Internal id lookups run for every imported alert and decision.
   private readonly alertIdByUpstreamStatement: any;
-  private readonly alertInstanceByIdStatement: any;
+  private readonly alertIdTakenStatement: any;
   private readonly minimumAlertIdStatement: any;
+  private readonly nextAlertIdStatement: any;
+  private readonly lowerAlertIdFloorStatement: any;
   private readonly decisionIdByUpstreamStatement: any;
-  private readonly decisionInstanceByIdStatement: any;
+  private readonly decisionIdTakenStatement: any;
 
   constructor(options: DatabaseOptions = {}) {
     const paths = resolveDatabasePaths(options);
@@ -755,16 +787,24 @@ export class CrowdsecDatabase {
     this.alertIdByUpstreamStatement = this.db.prepare(
       'SELECT id FROM alerts WHERE instance_id = ? AND upstream_id = ?',
     );
-    this.alertInstanceByIdStatement = this.db.prepare(
-      'SELECT instance_id FROM alerts WHERE id = ?',
-    );
+    this.alertIdTakenStatement = this.db.prepare('SELECT 1 FROM alerts WHERE id = ?');
     this.minimumAlertIdStatement = this.db.prepare('SELECT MIN(id) AS minimum FROM alerts');
+    this.nextAlertIdStatement = this.db.prepare(`
+      SELECT MIN(
+        0,
+        COALESCE((SELECT MIN(id) FROM alerts), 0),
+        COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = '${ALERT_ID_FLOOR_META_KEY}'), 0)
+      ) - 1 AS id
+    `);
+    this.lowerAlertIdFloorStatement = this.db.prepare(`
+      INSERT INTO meta(key, value) VALUES ('${ALERT_ID_FLOOR_META_KEY}', ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+      WHERE CAST(excluded.value AS INTEGER) < CAST(value AS INTEGER)
+    `);
     this.decisionIdByUpstreamStatement = this.db.prepare(
       'SELECT id FROM decisions WHERE instance_id = ? AND upstream_id = ?',
     );
-    this.decisionInstanceByIdStatement = this.db.prepare(
-      'SELECT instance_id FROM decisions WHERE id = ?',
-    );
+    this.decisionIdTakenStatement = this.db.prepare('SELECT 1 FROM decisions WHERE id = ?');
 
     this.insertDecisionStatement = this.db.query(`
       INSERT INTO decisions (
@@ -881,7 +921,6 @@ export class CrowdsecDatabase {
       ORDER BY stop_at DESC
       LIMIT 1
     `);
-    this.deleteAlertStatement = this.db.query('DELETE FROM alerts WHERE id = $id');
     this.deleteDecisionsByAlertIdStatement = this.db.query(
       'DELETE FROM decisions WHERE alert_id = $alert_id',
     );
@@ -1046,20 +1085,20 @@ export class CrowdsecDatabase {
       'DELETE FROM notification_channels WHERE id = $id',
     );
     this.listNotificationRulesStatement = this.stateQuery(`
-      SELECT id, created_at, updated_at, name, type, enabled, severity, channel_ids_json, config_json
+      SELECT id, created_at, updated_at, name, type, enabled, severity, channel_ids_json, mark_read_on_delivery, config_json
       FROM notification_rules
       ORDER BY created_at DESC
     `);
     this.getNotificationRuleByIdStatement = this.stateQuery(`
-      SELECT id, created_at, updated_at, name, type, enabled, severity, channel_ids_json, config_json
+      SELECT id, created_at, updated_at, name, type, enabled, severity, channel_ids_json, mark_read_on_delivery, config_json
       FROM notification_rules
       WHERE id = $id
     `);
     this.upsertNotificationRuleStatement = this.stateQuery(`
       INSERT OR REPLACE INTO notification_rules (
-        id, created_at, updated_at, name, type, enabled, severity, channel_ids_json, config_json
+        id, created_at, updated_at, name, type, enabled, severity, channel_ids_json, mark_read_on_delivery, config_json
       )
-      VALUES ($id, $created_at, $updated_at, $name, $type, $enabled, $severity, $channel_ids_json, $config_json)
+      VALUES ($id, $created_at, $updated_at, $name, $type, $enabled, $severity, $channel_ids_json, $mark_read_on_delivery, $config_json)
     `);
     this.deleteNotificationRuleStatement = this.stateQuery(
       'DELETE FROM notification_rules WHERE id = $id',
@@ -1163,6 +1202,7 @@ export class CrowdsecDatabase {
           ON CONFLICT(decision_id) DO UPDATE SET fts_rowid = excluded.fts_rowid
         `)
       : null;
+    this.keepAlertIdsOfRemainingDecisions();
   }
 
   close(): void {
@@ -1214,6 +1254,7 @@ export class CrowdsecDatabase {
     if (dashboardTrackingEnabled) this.setMeta('dashboard_change_tracking_enabled', 'false');
     try {
       this.db.exec('DELETE FROM decisions');
+      this.keepLowestAlertId(() => true);
       this.db.exec('DELETE FROM alerts');
       this.db.exec(
         "DELETE FROM meta WHERE key IN ('statistics_backfill_alerts', 'statistics_backfill_decisions')",
@@ -1682,8 +1723,7 @@ export class CrowdsecDatabase {
       'DELETE FROM decisions WHERE alert_id IN',
       staleIds,
     );
-    const alerts = runChunkedIdMutation(this.db, 'DELETE FROM alerts WHERE id IN', staleIds);
-    if (alerts > 0) this.lastResolvedAlertKey = null;
+    const alerts = this.deleteAlertRows(staleIds);
     this.deleteAlertSearchIndexes(staleIds);
     return { alerts, decisions };
   }
@@ -1730,10 +1770,9 @@ export class CrowdsecDatabase {
       );
       if (ids.length === 0) break;
       remaining -= ids.length;
-      changes += runChunkedIdMutation(this.db, 'DELETE FROM alerts WHERE id IN', ids);
+      changes += this.deleteAlertRows(ids);
       this.deleteAlertSearchIndexes(ids);
     }
-    if (changes > 0) this.lastResolvedAlertKey = null;
     return changes;
   }
 
@@ -1793,11 +1832,18 @@ export class CrowdsecDatabase {
     return false;
   }
 
-  private getPrimaryInstanceId(): string {
-    if (this.cachedPrimaryInstanceId === undefined) {
-      this.cachedPrimaryInstanceId = this.getMeta('multi_instance_primary_id')?.value || 'default';
+  /** The primary instance, with the highest internal IDs it must leave to the previous one. */
+  private getPrimaryInstance() {
+    if (this.cachedPrimaryInstance === undefined) {
+      // The reserved IDs are stored before the instance, so they are read after it.
+      const id = this.getMeta('multi_instance_primary_id')?.value || 'default';
+      this.cachedPrimaryInstance = {
+        id,
+        reservedAlertId: Number(this.getMeta(ALERT_ID_CEILING_META_KEY)?.value ?? 0),
+        reservedDecisionId: Number(this.getMeta(DECISION_ID_CEILING_META_KEY)?.value ?? 0),
+      };
     }
-    return this.cachedPrimaryInstanceId;
+    return this.cachedPrimaryInstance;
   }
 
   private resolveAlertInternalId(instanceId: string, upstreamId: string | number): number {
@@ -1814,15 +1860,76 @@ export class CrowdsecDatabase {
       return id;
     }
     const numeric = Number(upstreamId);
-    const primaryId = this.getPrimaryInstanceId();
-    if (instanceId === primaryId && Number.isSafeInteger(numeric) && numeric > 0) {
-      const numericOwner = this.alertInstanceByIdStatement.get(numeric) as
-        | { instance_id: string }
-        | undefined;
-      if (!numericOwner) return numeric;
-    }
-    const row = this.minimumAlertIdStatement.get() as { minimum: number | null };
-    return row.minimum === null || row.minimum >= 0 ? -1 : row.minimum - 1;
+    const primary = this.getPrimaryInstance();
+    if (
+      instanceId === primary.id &&
+      Number.isSafeInteger(numeric) &&
+      numeric > primary.reservedAlertId &&
+      !this.alertIdTakenStatement.get(numeric)
+    )
+      return numeric;
+    return (this.nextAlertIdStatement.get() as { id: number }).id;
+  }
+
+  /**
+   * Deletes alerts by internal ID. All deletions of single alerts go through here: list caches
+   * and running requests can still hold the IDs, so an ID must never name another alert later.
+   * New alerts are numbered down from the lowest ID in the table, so only deleting that one could
+   * free an ID for reuse; it is kept as the floor then. Other deletions and inserts write nothing.
+   */
+  private deleteAlertRows(ids: string[]): number {
+    if (ids.length === 0) return 0;
+    this.keepLowestAlertId((lowest) => ids.includes(lowest));
+    const changes = runChunkedIdMutation(this.db, 'DELETE FROM alerts WHERE id IN', ids);
+    if (changes > 0) this.lastResolvedAlertKey = null;
+    return changes;
+  }
+
+  private keepLowestAlertId(isDeleted: (lowest: string) => boolean): void {
+    const { minimum } = this.minimumAlertIdStatement.get() as { minimum: number | null };
+    if (minimum !== null && minimum < 0 && isDeleted(String(minimum)))
+      this.lowerAlertIdFloorStatement.run(String(minimum));
+  }
+
+  /**
+   * Expired decisions can outlive their alert and still name its internal ID. Versions that kept no
+   * floor can have left such decisions below the lowest alert, where the next alert would adopt them.
+   */
+  private keepAlertIdsOfRemainingDecisions(): void {
+    const { lowest } = this.db.prepare('SELECT MIN(alert_id) AS lowest FROM decisions').get() as {
+      lowest: number | null;
+    };
+    if (lowest === null || lowest >= 0) return;
+    const next = (this.nextAlertIdStatement.get() as { id: number }).id;
+    if (lowest <= next) this.lowerAlertIdFloorStatement.run(String(lowest));
+  }
+
+  /**
+   * Alerts and decisions of the primary instance use their upstream ID as internal ID. When
+   * another instance becomes the primary one, it must not take over the IDs of the previous one.
+   */
+  private reserveIdsOfPreviousPrimary(): void {
+    const reserve = (key: string, highestIdSql: string) =>
+      this.db
+        .prepare(`
+      INSERT INTO meta(key, value)
+      SELECT ?, CAST(highest AS TEXT) FROM (${highestIdSql}) WHERE highest > 0
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+      WHERE CAST(excluded.value AS INTEGER) > CAST(value AS INTEGER)
+    `)
+        .run(key);
+    // Expired decisions can outlive their alert and still name its ID.
+    reserve(
+      ALERT_ID_CEILING_META_KEY,
+      `
+      SELECT MAX(COALESCE((SELECT MAX(id) FROM alerts), 0), COALESCE((SELECT MAX(alert_id) FROM decisions), 0)) AS highest
+    `,
+    );
+    // The IDs of other instances' decisions start with the instance.
+    reserve(
+      DECISION_ID_CEILING_META_KEY,
+      "SELECT MAX(CAST(id AS INTEGER)) AS highest FROM decisions WHERE id NOT GLOB '*[^0-9]*'",
+    );
   }
 
   private resolveDecisionInternalId(instanceId: string, upstreamId: string | number): string {
@@ -1831,12 +1938,11 @@ export class CrowdsecDatabase {
       | { id: string }
       | undefined;
     if (existing) return String(existing.id);
-    const primaryId = this.getPrimaryInstanceId();
-    if (instanceId !== primaryId) return `${instanceId}\u001f${rawId}`;
-    const owner = this.decisionInstanceByIdStatement.get(rawId) as
-      | { instance_id: string }
-      | undefined;
-    return !owner ? rawId : `${instanceId}\u001f${rawId}`;
+    const primary = this.getPrimaryInstance();
+    if (instanceId !== primary.id) return `${instanceId}\u001f${rawId}`;
+    const taken =
+      Number(rawId) <= primary.reservedDecisionId || this.decisionIdTakenStatement.get(rawId);
+    return !taken ? rawId : `${instanceId}\u001f${rawId}`;
   }
 
   updateDecision(params: DecisionUpdateParams): void {
@@ -1902,8 +2008,7 @@ export class CrowdsecDatabase {
       'DELETE FROM decisions WHERE alert_id IN',
       staleIds,
     );
-    const alerts = runChunkedIdMutation(this.db, 'DELETE FROM alerts WHERE id IN', staleIds);
-    if (alerts > 0) this.lastResolvedAlertKey = null;
+    const alerts = this.deleteAlertRows(staleIds);
     this.deleteAlertSearchIndexes(staleIds);
     return { alerts, decisions };
   }
@@ -1979,8 +2084,7 @@ export class CrowdsecDatabase {
       'DELETE FROM decisions WHERE alert_id IN',
       normalizedIds,
     );
-    const alerts = runChunkedIdMutation(this.db, 'DELETE FROM alerts WHERE id IN', normalizedIds);
-    if (alerts > 0) this.lastResolvedAlertKey = null;
+    const alerts = this.deleteAlertRows(normalizedIds);
     this.deleteAlertSearchIndexes(normalizedIds);
     return { alerts, decisions };
   }
@@ -2335,8 +2439,7 @@ export class CrowdsecDatabase {
   }
 
   deleteAlert(id: string | number): void {
-    this.deleteAlertStatement.run({ $id: id });
-    this.lastResolvedAlertKey = null;
+    this.deleteAlertRows([String(id)]);
     this.deleteAlertSearchIndex(id);
   }
 
@@ -2851,10 +2954,12 @@ export class CrowdsecDatabase {
 
   setMeta(key: string, value: string): void {
     const statement = isStateSettingKey(key) ? this.setSettingStatement : this.setMetaStatement;
-    statement.run(key, value);
     if (key === 'multi_instance_primary_id') {
-      this.cachedPrimaryInstanceId = value || 'default';
+      const previous = this.getMeta(key)?.value;
+      if (previous && previous !== value) this.reserveIdsOfPreviousPrimary();
     }
+    statement.run(key, value);
+    if (key === 'multi_instance_primary_id') this.cachedPrimaryInstance = undefined;
   }
 
   isAuthMigrationDefaultDisabled(): boolean {
@@ -2916,6 +3021,7 @@ export class CrowdsecDatabase {
   }
 
   updateAuthUserPassword(id: number, passwordHash: string): boolean {
+    this.endTelegramLink(id, 'credentials');
     return (
       this.updateAuthUserPasswordStatement.run({
         $id: id,
@@ -2972,10 +3078,119 @@ export class CrowdsecDatabase {
     this.db
       .prepare('UPDATE auth_users SET last_login_at = ?, last_login_method = ? WHERE id = ?')
       .run(new Date().toISOString(), method, id);
+    this.renewTelegramLink(id, method === 'oidc' ? 'sso' : 'local');
+  }
+
+  /** The user's Telegram link, including one that ended. */
+  getTelegramLink(userId: number): TelegramLinkRow | null {
+    return (
+      (this.db
+        .prepare('SELECT * FROM telegram_links WHERE user_id = ?')
+        .get(userId) as TelegramLinkRow | null) || null
+    );
+  }
+
+  getTelegramLinkByAccount(telegramUserId: string): TelegramLinkRow | null {
+    return (
+      (this.db
+        .prepare('SELECT * FROM telegram_links WHERE telegram_user_id = ?')
+        .get(telegramUserId) as TelegramLinkRow | null) || null
+    );
+  }
+
+  listActiveTelegramLinks(): TelegramLinkRow[] {
+    return this.db
+      .prepare('SELECT * FROM telegram_links WHERE ended_at IS NULL')
+      .all() as TelegramLinkRow[];
+  }
+
+  /** Links a Telegram account, starting as view only. Returns false when another user has it linked. */
+  saveTelegramLink(params: {
+    userId: number;
+    telegramUserId: string;
+    name: string;
+    username: string | null;
+    authKind: 'local' | 'sso';
+  }): boolean {
+    return this.db.transaction(() => {
+      const owner = this.getTelegramLinkByAccount(params.telegramUserId);
+      if (owner && owner.user_id !== params.userId && !owner.ended_at) return false;
+      this.db
+        .prepare('DELETE FROM telegram_links WHERE user_id = ? OR telegram_user_id = ?')
+        .run(params.userId, params.telegramUserId);
+      const now = new Date().toISOString();
+      this.db
+        .prepare(`
+        INSERT INTO telegram_links (user_id, telegram_user_id, telegram_name, telegram_username, auth_kind, linked_at, last_sign_in_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `)
+        .run(
+          params.userId,
+          params.telegramUserId,
+          params.name,
+          params.username,
+          params.authKind,
+          now,
+          now,
+        );
+      return true;
+    })();
+  }
+
+  updateTelegramLink(
+    userId: number,
+    changes: { allowChanges?: boolean; maxDays?: number | null },
+  ): void {
+    if (changes.allowChanges !== undefined) {
+      this.db
+        .prepare(
+          'UPDATE telegram_links SET allow_changes = ? WHERE user_id = ? AND ended_at IS NULL',
+        )
+        .run(changes.allowChanges ? 1 : 0, userId);
+    }
+    if (changes.maxDays !== undefined) {
+      this.db
+        .prepare(
+          'UPDATE telegram_links SET max_days = ?, reminded_days = NULL WHERE user_id = ? AND ended_at IS NULL',
+        )
+        .run(changes.maxDays, userId);
+    }
+  }
+
+  /**
+   * Restarts the expiry of a link after a web sign-in. The two sign-ins of an account can have
+   * different roles, so only the one that made the link renews it.
+   */
+  renewTelegramLink(userId: number, kind: 'local' | 'sso'): void {
+    this.db
+      .prepare(`
+      UPDATE telegram_links SET last_sign_in_at = ?, reminded_days = NULL
+      WHERE user_id = ? AND ended_at IS NULL AND auth_kind = ?
+    `)
+      .run(new Date().toISOString(), userId, kind);
+  }
+
+  setTelegramLinkReminded(userId: number, days: number): void {
+    this.db
+      .prepare('UPDATE telegram_links SET reminded_days = ? WHERE user_id = ?')
+      .run(days, userId);
+  }
+
+  /** Ends a user's Telegram link. With `kind`, only a link made with that sign-in type. */
+  endTelegramLink(userId: number, reason: TelegramLinkEndReason, kind?: 'local' | 'sso'): boolean {
+    return (
+      this.db
+        .prepare(`
+      UPDATE telegram_links SET ended_at = ?, ended_reason = ?, allow_changes = 0
+      WHERE user_id = ? AND ended_at IS NULL AND (? IS NULL OR auth_kind = ?)
+    `)
+        .run(new Date().toISOString(), reason, userId, kind ?? null, kind ?? null).changes > 0
+    );
   }
 
   /** Disabling an account also ends its sessions. */
   setAuthUserDisabled(id: number, disabled: boolean): boolean {
+    if (disabled) this.endTelegramLink(id, 'account');
     return (
       this.db
         .prepare(`
@@ -2991,6 +3206,7 @@ export class CrowdsecDatabase {
 
   /** Sets a password chosen by an administrator and ends the account's sessions. */
   resetAuthUserPassword(id: number, passwordHash: string, changeRequired: boolean): boolean {
+    this.endTelegramLink(id, 'credentials');
     return (
       this.db
         .prepare(`
@@ -3005,6 +3221,7 @@ export class CrowdsecDatabase {
   /** Removes the account's TOTP secret and passkeys and ends its sessions. */
   resetAuthUserSecondFactors(id: number): boolean {
     return this.db.transaction(() => {
+      this.endTelegramLink(id, 'credentials');
       this.db.prepare('DELETE FROM webauthn_credentials WHERE user_id = ?').run(id);
       return (
         this.db
@@ -3018,13 +3235,15 @@ export class CrowdsecDatabase {
     })();
   }
 
-  /** Deletes an account together with its passkeys, preferences and saved search filters. */
+  /** Deletes an account together with its passkeys, preferences, saved search filters and dismissed findings. */
   deleteAuthUser(id: number): boolean {
     return this.db.transaction(() => {
       this.db.prepare('DELETE FROM webauthn_credentials WHERE user_id = ?').run(id);
       this.db.prepare('DELETE FROM user_preferences WHERE user_id = ?').run(id);
       this.db.prepare('DELETE FROM saved_search_filters WHERE owner_id = ?').run(id);
       this.db.prepare('DELETE FROM recent_search_filters WHERE owner_id = ?').run(id);
+      this.db.prepare('DELETE FROM dismissed_findings WHERE owner_id = ?').run(id);
+      this.db.prepare('DELETE FROM telegram_links WHERE user_id = ?').run(id);
       return this.db.prepare('DELETE FROM auth_users WHERE id = ?').run(id).changes > 0;
     })();
   }
@@ -3046,6 +3265,7 @@ export class CrowdsecDatabase {
   }
 
   updateAuthUserTotp(id: number, secret: string | null, enabled: boolean): boolean {
+    this.endTelegramLink(id, 'credentials');
     return (
       this.updateAuthUserTotpStatement.run({
         $id: id,
@@ -3147,10 +3367,10 @@ export class CrowdsecDatabase {
 
   /**
    * Links an SSO identity to a local account. If the identity already has a separate SSO-only
-   * account, that account is merged: its saved search filters move over and it is removed. A link
-   * the owner verified ends the account's other sessions; one matched by username does not, because
-   * that sign-in must have no effect on local sessions. Merging must not bring back a disabled
-   * account, so one is left alone.
+   * account, that account is merged: its saved search filters and dismissed findings move over and
+   * it is removed. A link the owner verified ends the account's other sessions; one matched by
+   * username does not, because that sign-in must have no effect on local sessions. Merging must not
+   * bring back a disabled account, so one is left alone.
    * Returns false when the identity belongs to a disabled account or one with local credentials.
    */
   linkOidcIdentity(
@@ -3168,6 +3388,9 @@ export class CrowdsecDatabase {
         // A filter whose name the local account already uses stays behind and is removed with the account.
         this.db
           .prepare('UPDATE OR IGNORE saved_search_filters SET owner_id = ? WHERE owner_id = ?')
+          .run(target.id, owner.id);
+        this.db
+          .prepare('UPDATE OR IGNORE dismissed_findings SET owner_id = ? WHERE owner_id = ?')
           .run(target.id, owner.id);
         this.deleteAuthUser(owner.id);
       }
@@ -3207,6 +3430,7 @@ export class CrowdsecDatabase {
    * separate account again instead of linking automatically.
    */
   unlinkOidcIdentity(userId: number): boolean {
+    this.endTelegramLink(userId, 'account', 'sso');
     return (
       this.db
         .prepare(`
@@ -3278,6 +3502,8 @@ export class CrowdsecDatabase {
    * password on the account keeps its local role, which the provider has no say over.
    */
   denyOidcIdentity(issuer: string, subject: string): boolean {
+    const user = this.getAuthUserByOidcIdentity(issuer, subject);
+    if (user) this.endTelegramLink(user.id, 'account', 'sso');
     return (
       this.denyOidcIdentityStatement.run({
         $oidc_issuer: issuer,
@@ -3433,6 +3659,7 @@ export class CrowdsecDatabase {
     $enabled: number;
     $severity: string;
     $channel_ids_json: string;
+    $mark_read_on_delivery: number;
     $config_json: string;
   }): void {
     this.upsertNotificationRuleStatement.run({
@@ -3674,8 +3901,19 @@ export class CrowdsecDatabase {
 
   private clearSearchIndexes(): void {
     if (!this.searchIndexAvailable) return;
-    this.runSearchIndexStatement('DELETE FROM alerts_fts');
-    this.runSearchIndexStatement('DELETE FROM decisions_fts');
+    try {
+      // Deleting from an FTS5 table removes every trigram of every row one by
+      // one, which took 13 s for 300k alerts and decisions. Recreating the
+      // tables only frees their pages.
+      this.db.transaction(() => {
+        this.db.exec('DROP TABLE IF EXISTS alerts_fts');
+        this.db.exec('DROP TABLE IF EXISTS decisions_fts');
+        this.db.exec(CREATE_SEARCH_INDEX_TABLES_SQL);
+      })();
+    } catch {
+      this.runSearchIndexStatement('DELETE FROM alerts_fts');
+      this.runSearchIndexStatement('DELETE FROM decisions_fts');
+    }
     this.runSearchIndexStatement('DELETE FROM decision_fts_rows');
   }
 
@@ -4206,6 +4444,21 @@ function createStateSchema(db: Database, schema: string, fresh: boolean): void {
       PRIMARY KEY (user_id, key)
     );
 
+    CREATE TABLE IF NOT EXISTS ${schema}.telegram_links (
+      user_id INTEGER PRIMARY KEY REFERENCES auth_users(id) ON DELETE CASCADE,
+      telegram_user_id TEXT NOT NULL UNIQUE,
+      telegram_name TEXT NOT NULL,
+      telegram_username TEXT,
+      auth_kind TEXT NOT NULL,
+      allow_changes INTEGER NOT NULL DEFAULT 0,
+      max_days INTEGER,
+      linked_at TEXT NOT NULL,
+      last_sign_in_at TEXT NOT NULL,
+      reminded_days INTEGER,
+      ended_at TEXT,
+      ended_reason TEXT
+    );
+
     CREATE TABLE IF NOT EXISTS ${schema}.oidc_revoked_sessions (
       issuer TEXT NOT NULL,
       session_id TEXT NOT NULL,
@@ -4252,6 +4505,7 @@ function createStateSchema(db: Database, schema: string, fresh: boolean): void {
       enabled INTEGER NOT NULL DEFAULT 1,
       severity TEXT NOT NULL,
       channel_ids_json TEXT NOT NULL,
+      mark_read_on_delivery INTEGER NOT NULL DEFAULT 0,
       config_json TEXT NOT NULL
     );
 
@@ -4306,6 +4560,16 @@ function createStateSchema(db: Database, schema: string, fresh: boolean): void {
     CREATE INDEX IF NOT EXISTS ${schema}.idx_recent_search_filters_owner_used
       ON recent_search_filters(owner_id, used_at_ms DESC);
 
+    CREATE TABLE IF NOT EXISTS ${schema}.dismissed_findings (
+      owner_id INTEGER NOT NULL,
+      instance TEXT NOT NULL,
+      type TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      dismissed_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER,
+      PRIMARY KEY(owner_id, instance, type, subject)
+    );
+
     CREATE TABLE IF NOT EXISTS ${schema}.pending_alert_deletions (
       alert_id TEXT PRIMARY KEY,
       decision_ids_json TEXT NOT NULL,
@@ -4359,6 +4623,15 @@ function createStateSchema(db: Database, schema: string, fresh: boolean): void {
     if (!authUserColumns.includes(column)) {
       db.exec(`ALTER TABLE ${schema}.auth_users ADD COLUMN ${column} TEXT`);
     }
+  }
+  // Column added after notification_rules was introduced.
+  const notificationRuleColumns = (
+    db.prepare(`PRAGMA ${schema}.table_info(notification_rules)`).all() as Array<{ name: string }>
+  ).map((column) => column.name);
+  if (!notificationRuleColumns.includes('mark_read_on_delivery')) {
+    db.exec(
+      `ALTER TABLE ${schema}.notification_rules ADD COLUMN mark_read_on_delivery INTEGER NOT NULL DEFAULT 0`,
+    );
   }
   // Only new installations enable authentication by default; migrated ones keep their previous state.
   db.prepare(
@@ -4680,19 +4953,46 @@ function alertRowsToLegacyPayloads(rows: AlertDataRow[]): RowWithRawData[] {
   }));
 }
 
+const CREATE_SEARCH_INDEX_TABLES_SQL = `
+  CREATE VIRTUAL TABLE IF NOT EXISTS alerts_fts USING fts5(
+    alert_id UNINDEXED,
+    search_text,
+    tokenize = 'trigram'
+  );
+  CREATE VIRTUAL TABLE IF NOT EXISTS decisions_fts USING fts5(
+    decision_id UNINDEXED,
+    search_text,
+    tokenize = 'trigram'
+  );
+`;
+
+// FTS5 collects new entries in memory and writes a segment whenever this many
+// bytes are reached; segments are then merged again and again. A larger buffer
+// for the bulk insert means fewer merges, but also larger segments, which the
+// first small writes afterwards have to merge: with 64 MB, the two refreshes
+// after importing 300k alerts took 4 s each instead of 0.6 s. The value is
+// stored in the table, so it is reset to the FTS5 default in the same transaction.
+const FTS_DEFAULT_HASH_BYTES = 1024 * 1024;
+const FTS_BULK_HASH_BYTES = 2 * 1024 * 1024;
+
+function bulkInsertSearchRows(
+  db: Database,
+  table: 'alerts_fts' | 'decisions_fts',
+  insertSql: string,
+): void {
+  const setHashSize = (bytes: number) =>
+    db.exec(`INSERT INTO ${table}(${table}, rank) VALUES ('hashsize', ${bytes})`);
+  db.transaction(() => {
+    setHashSize(FTS_BULK_HASH_BYTES);
+    db.exec(insertSql);
+    setHashSize(FTS_DEFAULT_HASH_BYTES);
+  })();
+}
+
 function initSearchIndexes(db: Database): boolean {
   try {
+    db.exec(CREATE_SEARCH_INDEX_TABLES_SQL);
     db.exec(`
-      CREATE VIRTUAL TABLE IF NOT EXISTS alerts_fts USING fts5(
-        alert_id UNINDEXED,
-        search_text,
-        tokenize = 'trigram'
-      );
-      CREATE VIRTUAL TABLE IF NOT EXISTS decisions_fts USING fts5(
-        decision_id UNINDEXED,
-        search_text,
-        tokenize = 'trigram'
-      );
       CREATE TABLE IF NOT EXISTS decision_fts_rows (
         decision_id TEXT PRIMARY KEY,
         fts_rowid INTEGER NOT NULL UNIQUE
@@ -4714,27 +5014,35 @@ function backfillSearchIndexes(db: Database, onPhase?: MaintenancePhaseListener)
     (db.query('SELECT COUNT(*) AS count FROM alerts_fts').get() as CountRow | null)?.count || 0;
   if (alertCount === 0) {
     onPhase?.('search index for alerts');
-    db.exec(`
+    bulkInsertSearchRows(
+      db,
+      'alerts_fts',
+      `
       INSERT INTO alerts_fts(rowid, alert_id, search_text)
       SELECT CAST(id AS INTEGER), CAST(id AS TEXT), search_text
       FROM alerts
       WHERE id <> 0
         AND search_text IS NOT NULL
         AND search_text <> ''
-    `);
+    `,
+    );
   }
 
   const decisionCount =
     (db.query('SELECT COUNT(*) AS count FROM decisions_fts').get() as CountRow | null)?.count || 0;
   if (decisionCount === 0) {
     onPhase?.('search index for decisions');
-    db.exec(`
+    bulkInsertSearchRows(
+      db,
+      'decisions_fts',
+      `
       INSERT INTO decisions_fts(decision_id, search_text)
       SELECT CAST(id AS TEXT), search_text
       FROM decisions
       WHERE search_text IS NOT NULL
         AND search_text <> ''
-    `);
+    `,
+    );
   }
   synchronizeDecisionSearchRows(db, onPhase);
 }

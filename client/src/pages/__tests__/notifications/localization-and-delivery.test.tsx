@@ -28,6 +28,7 @@ describe('Notifications page localization and delivery', () => {
             enabled: true,
             severity: 'warning',
             channel_ids: ['channel-1'],
+            mark_read_on_delivery: false,
             config: {
               window_minutes: 60,
               filters: {},
@@ -98,6 +99,7 @@ describe('Notifications page localization and delivery', () => {
             enabled: true,
             severity: 'info',
             channel_ids: [],
+            mark_read_on_delivery: false,
             config: {},
             created_at: '2026-09-24T10:00:00.000Z',
             updated_at: '2026-09-24T10:00:00.000Z',
@@ -224,7 +226,12 @@ describe('Notifications page localization and delivery', () => {
     render(
       <Provide
         context={BrandingContext}
-        value={{ ...DEFAULT_BRANDING, appName: 'Acme SOC', setBranding: vi.fn(), refreshBranding: vi.fn() }}
+        value={{
+          ...DEFAULT_BRANDING,
+          appName: 'Acme SOC',
+          setBranding: vi.fn(),
+          refreshBranding: vi.fn(),
+        }}
       >
         <Notifications />
       </Provide>,
@@ -291,6 +298,7 @@ describe('Notifications page localization and delivery', () => {
             enabled: false,
             severity: 'warning',
             channel_ids: ['channel-1'],
+            mark_read_on_delivery: false,
             config: { window_minutes: 60, filters: {} },
             created_at: '2026-03-28T12:00:00.000Z',
             updated_at: '2026-03-28T12:00:00.000Z',
@@ -338,6 +346,7 @@ describe('Notifications page localization and delivery', () => {
             enabled: true,
             severity: 'warning',
             channel_ids: ['channel-1'],
+            mark_read_on_delivery: false,
             config: {
               window_minutes: 60,
               alert_threshold: 10,

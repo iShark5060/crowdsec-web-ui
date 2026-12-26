@@ -110,7 +110,10 @@ describe('notification delivery', () => {
       config: {
         url: 'https://example.com/webhook',
         method: 'POST',
-        body: { mode: 'json', template: '{"title":{{event.titleJson}},"rule":{{event.rule_nameJson}}}' },
+        body: {
+          mode: 'json',
+          template: '{"title":{{event.titleJson}},"rule":{{event.rule_nameJson}}}',
+        },
         retryAttempts: 0,
       },
     });
@@ -140,7 +143,10 @@ describe('notification delivery', () => {
     });
     expect(current.message).toContain('1 alerts matched');
     expect(sentBodies).toHaveLength(2);
-    expect(JSON.parse(sentBodies[1] || '{}')).toMatchObject({ rule: 'Admin panel', title: current.title });
+    expect(JSON.parse(sentBodies[1] || '{}')).toMatchObject({
+      rule: 'Admin panel',
+      title: current.title,
+    });
     expect(service.listNotifications().data).toEqual([]);
     expect(database.listNotificationIncidentsByRule(rule.id)).toEqual([]);
     database.close();
@@ -221,5 +227,235 @@ describe('notification delivery', () => {
       warn.mockRestore();
       database.close();
     }
+  });
+
+  describe('mark read on delivery', () => {
+    const now = new Date('2026-03-28T12:00:00.000Z');
+
+    async function evaluateWith(options: { markRead?: boolean; channels: Array<{ ok: boolean; enabled?: boolean }> }) {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const { database, service } = createService({
+        fetchImpl: async (input) => new Response('{}', { status: String(input).includes('/ok') ? 200 : 400 }),
+      });
+      try {
+        const channelIds: string[] = [];
+        for (const [index, { ok, enabled }] of options.channels.entries()) {
+          const channel = await service.createChannel({
+            name: `Webhook ${index}`,
+            type: 'webhook',
+            enabled: enabled !== false,
+            config: {
+              url: `https://example.com/${ok ? 'ok' : 'fail'}`,
+              method: 'POST',
+              body: { mode: 'json', template: '{"title":{{event.titleJson}}}' },
+              retryAttempts: 0,
+            },
+          });
+          channelIds.push(channel.id);
+        }
+        await service.createRule({
+          name: 'Threshold',
+          type: 'alert-threshold',
+          enabled: true,
+          severity: 'warning',
+          channel_ids: channelIds,
+          mark_read_on_delivery: options.markRead,
+          config: { window_minutes: 60, alert_threshold: 1 },
+        });
+        insertAlert(database, createAlert(1, '2026-03-28T11:55:00.000Z'));
+        await service.evaluateRules(now);
+        const { data, unread_count } = service.listNotifications();
+        expect(data).toHaveLength(1);
+        return {
+          readAt: data[0]?.read_at,
+          unread: unread_count,
+          statuses: data[0]?.deliveries.map((item) => item.status).sort(),
+        };
+      } finally {
+        warn.mockRestore();
+        database.close();
+      }
+    }
+
+    test('saves the notification as read when every enabled destination accepted it', async () => {
+      expect(
+        await evaluateWith({
+          markRead: true,
+          channels: [{ ok: true }, { ok: true }, { ok: false, enabled: false }],
+        }),
+      ).toEqual({ readAt: now.toISOString(), unread: 0, statuses: ['delivered', 'delivered'] });
+    });
+
+    test.each([
+      ['the option is not set', { channels: [{ ok: true }] }, ['delivered']],
+      ['the delivery fails', { markRead: true, channels: [{ ok: false }] }, ['failed']],
+      [
+        'one of several deliveries fails',
+        { markRead: true, channels: [{ ok: true }, { ok: false }] },
+        ['delivered', 'failed'],
+      ],
+      ['the destination is disabled', { markRead: true, channels: [{ ok: true, enabled: false }] }, []],
+      ['the rule has no destination', { markRead: true, channels: [] }, []],
+    ])('keeps the notification unread when %s', async (_name, options, statuses) => {
+      expect(await evaluateWith(options)).toEqual({ readAt: null, unread: 1, statuses });
+    });
+
+    test('keeps the saved option when an update omits it and does not resend after a change', async () => {
+      const fetchImpl = vi.fn(async () => Response.json({ ok: true }));
+      const { database, service } = createService({ fetchImpl });
+      const channel = await service.createChannel({
+        name: 'Webhook',
+        type: 'webhook',
+        enabled: true,
+        config: {
+          url: 'https://example.com/ok',
+          method: 'POST',
+          body: { mode: 'json', template: '{}' },
+          retryAttempts: 0,
+        },
+      });
+      const input = {
+        name: 'Threshold',
+        type: 'alert-threshold' as const,
+        enabled: true,
+        severity: 'warning' as const,
+        channel_ids: [channel.id],
+        config: { window_minutes: 60, alert_threshold: 1 },
+      };
+      const rule = await service.createRule(input);
+      expect(rule.mark_read_on_delivery).toBe(false);
+      insertAlert(database, createAlert(1, '2026-03-28T11:55:00.000Z'));
+      await service.evaluateRules(now);
+
+      await service.updateRule(rule.id, { ...input, mark_read_on_delivery: true });
+      expect((await service.updateRule(rule.id, input)).mark_read_on_delivery).toBe(true);
+      expect(service.listSettings().rules[0]?.mark_read_on_delivery).toBe(true);
+      await service.evaluateRules(new Date('2026-03-28T12:01:00.000Z'));
+
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      expect(service.listNotifications()).toMatchObject({
+        unread_count: 1,
+        data: [{ read_at: null }],
+      });
+      expect(
+        (await service.updateRule(rule.id, { ...input, mark_read_on_delivery: false })).mark_read_on_delivery,
+      ).toBe(false);
+      database.close();
+    });
+  });
+
+  describe('an integration that is turned off', () => {
+    const now = new Date('2026-03-28T12:00:00.000Z');
+    const REASON = 'MQTT is turned off';
+
+    async function setUp(options: { isOff: boolean; publishMqtt?: () => Promise<void>; onWebhook?: () => void }) {
+      const state = { isOff: options.isOff };
+      const publishMqtt = vi.fn(async () => {
+        await options.publishMqtt?.();
+      });
+      const { database, service } = createService({
+        publishMqtt,
+        fetchImpl: async () => {
+          options.onWebhook?.();
+          return Response.json({ ok: true });
+        },
+        describeTurnedOff: (type) => (type === 'mqtt' && state.isOff ? REASON : null),
+      });
+      const mqtt = await service.createChannel({
+        name: 'MQTT',
+        type: 'mqtt',
+        enabled: true,
+        config: { topic: 'alerts' },
+      });
+      const webhook = await service.createChannel({
+        name: 'Webhook',
+        type: 'webhook',
+        enabled: true,
+        config: {
+          url: 'https://example.com/ok',
+          method: 'POST',
+          body: { mode: 'json', template: '{}' },
+          retryAttempts: 0,
+        },
+      });
+      const rule = await service.createRule({
+        name: 'Threshold',
+        type: 'alert-threshold',
+        enabled: true,
+        severity: 'warning',
+        channel_ids: [mqtt.id, webhook.id],
+        mark_read_on_delivery: true,
+        config: { window_minutes: 60, alert_threshold: 1 },
+      });
+      insertAlert(database, createAlert(1, '2026-03-28T11:55:00.000Z'));
+      return { database, service, state, publishMqtt, mqtt, rule };
+    }
+
+    test('is left out like a disabled destination, and tests say why', async () => {
+      const { database, service, state, publishMqtt, mqtt, rule } = await setUp({ isOff: true });
+      expect(service.listSettings().turned_off_types).toEqual(['mqtt']);
+      await service.evaluateRules(now);
+      expect(service.listNotifications().data).toEqual([
+        expect.objectContaining({
+          read_at: now.toISOString(),
+          deliveries: [expect.objectContaining({ channel_type: 'webhook', status: 'delivered' })],
+        }),
+      ]);
+      await expect(service.testChannel(mqtt.id)).rejects.toThrow(REASON);
+      const { deliveries } = await service.testRule(rule.id);
+      expect(deliveries).toHaveLength(2);
+      // Destinations created in the same millisecond have no fixed order.
+      expect(deliveries).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ channel_id: mqtt.id, status: 'skipped', error: REASON }),
+          expect.objectContaining({ channel_type: 'webhook', status: 'delivered' }),
+        ]),
+      );
+      expect(publishMqtt).not.toHaveBeenCalled();
+
+      state.isOff = false;
+      expect(service.listSettings().turned_off_types).toEqual([]);
+      await service.testChannel(mqtt.id);
+      expect(publishMqtt).toHaveBeenCalledOnce();
+      database.close();
+    });
+
+    test('gets nothing from the time it was off, although it is turned on while something else is sent', async () => {
+      const setup = await setUp({
+        isOff: true,
+        onWebhook: () => {
+          setup.state.isOff = false;
+        },
+      });
+      const { database, service, publishMqtt, mqtt } = setup;
+      // Destinations are ordered by when they were created, the newest first.
+      database.db
+        .prepare("UPDATE notification_channels SET created_at = '2020-01-01T00:00:00.000Z' WHERE id = ?")
+        .run(mqtt.id);
+      await service.evaluateRules(now);
+      expect(setup.state.isOff).toBe(false);
+      expect(publishMqtt).not.toHaveBeenCalled();
+      expect(service.listNotifications().data[0]?.deliveries.map(({ channel_type: type }) => type)).toEqual([
+        'webhook',
+      ]);
+      database.close();
+    });
+
+    test('does not count as failed when it is turned off while something is sent', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const { database, service, state, publishMqtt } = await setUp({
+        isOff: false,
+        publishMqtt: async () => {
+          state.isOff = true;
+          throw new Error('client disconnecting');
+        },
+      });
+      await service.evaluateRules(now);
+      expect(publishMqtt).toHaveBeenCalledOnce();
+      expect(service.listNotifications().data[0]?.deliveries.map(({ status }) => status)).toEqual(['delivered']);
+      expect(warn).not.toHaveBeenCalled();
+      warn.mockRestore();
+      database.close();
+    });
   });
 });

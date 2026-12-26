@@ -92,8 +92,19 @@ export function Sidebar({ isOpen, onClose, onToggle, replaceOnNavigate = false }
   const { refreshSignal } = useRefresh();
   const { unreadCount } = useNotificationUnreadCount();
   const { t } = useI18n();
-  const { appName } = useBranding();
+  const { appName, theme } = useBranding();
   const appNameSize = appName.length > LONG_APP_NAME_LENGTH ? 'text-sm' : 'text-[15px]';
+  const [darkTheme, setDarkTheme] = useState(() =>
+    document.documentElement.classList.contains('dark'),
+  );
+  useEffect(() => {
+    const root = document.documentElement;
+    const sync = () => setDarkTheme(root.classList.contains('dark'));
+    const observer = new MutationObserver(sync);
+    observer.observe(root, { attributes: true, attributeFilter: ['class'] });
+    return () => observer.disconnect();
+  }, []);
+  const brandedSidebar = theme[darkTheme ? 'dark' : 'light'].sidebar !== null;
   const [updateStatus, setUpdateStatus] = useState<UpdateCheckResponse | null>(null);
   const [showMetricsNav, setShowMetricsNav] = useState(false);
   const [showAllowlistsNav, setShowAllowlistsNav] = useState(true);
@@ -309,9 +320,11 @@ export function Sidebar({ isOpen, onClose, onToggle, replaceOnNavigate = false }
       {/* Full Sidebar */}
       <aside
         inert={!isOpen}
-        className={`acrylic fixed top-0 left-0 z-[9999] flex h-[100dvh] w-[360px] max-w-full flex-col overflow-y-auto border-r transition-transform duration-300 ease-in-out lg:max-2xl:w-[272px] ${isOpen ? 'translate-x-0' : '-translate-x-full'} `}
+        className={`${brandedSidebar ? 'border-sidebar-edge bg-sidebar text-sidebar-foreground' : 'acrylic'} fixed top-0 left-0 z-[9999] flex h-[100dvh] w-[360px] max-w-full flex-col overflow-y-auto border-r transition-transform duration-300 ease-in-out lg:max-2xl:w-[272px] ${isOpen ? 'translate-x-0' : '-translate-x-full'} `}
       >
-        <div className="flex min-h-[67px] shrink-0 items-center justify-between gap-1 border-b border-gray-200 px-4 py-3 dark:border-gray-700">
+        <div
+          className={`flex min-h-[67px] shrink-0 items-center justify-between gap-1 border-b px-4 py-3 ${brandedSidebar ? 'border-sidebar-border' : 'border-gray-200 dark:border-gray-700'}`}
+        >
           <div className="flex min-w-0 items-center gap-2">
             {isOpen ? logo : null}
             <h1
@@ -324,7 +337,7 @@ export function Sidebar({ isOpen, onClose, onToggle, replaceOnNavigate = false }
           {/* Close button on mobile */}
           <button
             onClick={onClose}
-            className="-mr-2 flex-shrink-0 rounded-md p-2 text-gray-500 hover:bg-gray-100 lg:hidden dark:text-gray-400 dark:hover:bg-gray-700"
+            className={`-mr-2 flex-shrink-0 rounded-md p-2 lg:hidden ${brandedSidebar ? 'text-sidebar-subtle hover:bg-sidebar-surface hover:text-sidebar-foreground' : 'text-gray-500 hover:bg-gray-100 dark:text-gray-400 dark:hover:bg-gray-700'}`}
             aria-label={t('components.sidebar.aria.closeMenu')}
           >
             <X size={20} />
@@ -347,7 +360,7 @@ export function Sidebar({ isOpen, onClose, onToggle, replaceOnNavigate = false }
                   label: t('components.sidebar.allInstances'),
                   icon: (
                     <Boxes
-                      className="h-4 w-4 shrink-0 text-gray-500 dark:text-gray-400"
+                      className={`h-4 w-4 shrink-0 ${brandedSidebar ? 'text-sidebar-subtle' : 'text-gray-500 dark:text-gray-400'}`}
                       aria-hidden="true"
                     />
                   ),
@@ -377,9 +390,13 @@ export function Sidebar({ isOpen, onClose, onToggle, replaceOnNavigate = false }
               }}
               className={({ isActive }) =>
                 `flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm transition-colors ${
-                  isActive
-                    ? 'bg-primary-50 text-primary-600 dark:bg-primary-900/20 dark:text-primary-400'
-                    : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-700/50 dark:hover:text-gray-200'
+                  brandedSidebar
+                    ? isActive
+                      ? 'bg-sidebar-highlight/15 text-sidebar-foreground [&_svg]:text-sidebar-accent'
+                      : 'text-sidebar-muted hover:bg-sidebar-surface hover:text-sidebar-foreground'
+                    : isActive
+                      ? 'bg-primary-50 text-primary-600 dark:bg-primary-900/20 dark:text-primary-400'
+                      : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-700/50 dark:hover:text-gray-200'
                 }`
               }
             >
@@ -391,7 +408,9 @@ export function Sidebar({ isOpen, onClose, onToggle, replaceOnNavigate = false }
             </NavLink>
           ))}
         </nav>
-        <div className="flex flex-col gap-4 border-t border-gray-200 p-4 dark:border-gray-700">
+        <div
+          className={`flex flex-col gap-4 border-t p-4 ${brandedSidebar ? 'border-sidebar-border' : 'border-gray-200 dark:border-gray-700'}`}
+        >
           {/* Update Notification */}
           {updateStatus?.update_available && (
             <div className="rounded-lg border border-blue-200 bg-blue-50 p-3 text-xs dark:border-blue-800 dark:bg-blue-900/20">
@@ -431,13 +450,25 @@ export function Sidebar({ isOpen, onClose, onToggle, replaceOnNavigate = false }
           )}
 
           {authEnabled && user && (
-            <div className="flex items-center justify-between gap-3 rounded-lg bg-gray-50 p-3 dark:bg-gray-900/50">
+            <div
+              className={`flex items-center justify-between gap-3 rounded-lg p-3 ${brandedSidebar ? 'bg-sidebar-surface' : 'bg-gray-50 dark:bg-gray-900/50'}`}
+            >
               <div className="min-w-0">
-                <p className="truncate text-sm font-semibold text-gray-700 dark:text-gray-200">
+                <p
+                  className={`truncate text-sm font-semibold ${brandedSidebar ? 'text-sidebar-foreground' : 'text-gray-700 dark:text-gray-200'}`}
+                >
                   {user.username}
                 </p>
                 <p
-                  className={`text-xs ${user.role === 'read-only' ? 'text-amber-600 dark:text-amber-400' : 'text-gray-500'}`}
+                  className={`text-xs ${
+                    user.role === 'read-only'
+                      ? brandedSidebar
+                        ? 'text-sidebar-warning'
+                        : 'text-amber-600 dark:text-amber-400'
+                      : brandedSidebar
+                        ? 'text-sidebar-subtle'
+                        : 'text-gray-500'
+                  }`}
                 >
                   {t(userRoleLabelKey(user.role))}
                 </p>
@@ -445,7 +476,7 @@ export function Sidebar({ isOpen, onClose, onToggle, replaceOnNavigate = false }
               <button
                 type="button"
                 onClick={() => void logout()}
-                className="shrink-0 rounded-md p-1.5 text-gray-500 transition-colors hover:bg-gray-200 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-700 dark:hover:text-white"
+                className={`shrink-0 rounded-md p-1.5 transition-colors ${brandedSidebar ? 'text-sidebar-subtle hover:bg-sidebar-surface-strong hover:text-sidebar-foreground' : 'text-gray-500 hover:bg-gray-200 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-700 dark:hover:text-white'}`}
                 aria-label={t('pages.passwordChange.signOut')}
                 title={t('pages.passwordChange.signOut')}
               >
@@ -455,7 +486,7 @@ export function Sidebar({ isOpen, onClose, onToggle, replaceOnNavigate = false }
           )}
 
           <p
-            className={`flex flex-wrap items-center gap-1 text-[11px] text-gray-400 dark:text-gray-500 ${!loadTestProfile && import.meta.env.VITE_VERSION ? 'justify-center' : 'justify-between'}`}
+            className={`flex flex-wrap items-center gap-1 text-[11px] ${brandedSidebar ? 'text-sidebar-subtle' : 'text-gray-400 dark:text-gray-500'} ${!loadTestProfile && import.meta.env.VITE_VERSION ? 'justify-center' : 'justify-between'}`}
           >
             {loadTestProfile ? (
               <span>
@@ -486,9 +517,11 @@ export function Sidebar({ isOpen, onClose, onToggle, replaceOnNavigate = false }
       {/* Collapsed sidebar desktop and tablet */}
       <aside
         inert={isOpen}
-        className={`acrylic fixed top-0 left-0 z-[9998] hidden h-[100dvh] w-16 flex-col overflow-y-auto border-r transition-transform duration-300 ease-in-out lg:flex ${isOpen ? '-translate-x-full' : 'translate-x-0'} `}
+        className={`${brandedSidebar ? 'border-sidebar-edge bg-sidebar text-sidebar-foreground' : 'acrylic'} fixed top-0 left-0 z-[9998] hidden h-[100dvh] w-16 flex-col overflow-y-auto border-r transition-transform duration-300 ease-in-out lg:flex ${isOpen ? '-translate-x-full' : 'translate-x-0'} `}
       >
-        <div className="mb-4 flex min-h-[67px] shrink-0 items-center justify-center border-b border-gray-200 dark:border-gray-700">
+        <div
+          className={`mb-4 flex min-h-[67px] shrink-0 items-center justify-center border-b ${brandedSidebar ? 'border-sidebar-border' : 'border-gray-200 dark:border-gray-700'}`}
+        >
           {!isOpen ? logo : null}
         </div>
         {/* Nav icons */}
@@ -499,9 +532,13 @@ export function Sidebar({ isOpen, onClose, onToggle, replaceOnNavigate = false }
               to={scopedLink(link.to)}
               className={({ isActive }) =>
                 `group relative flex items-center justify-center rounded-lg p-3 transition-all duration-200 ${
-                  isActive
-                    ? 'bg-primary-50 text-primary-600 dark:bg-primary-900/20 dark:text-primary-400'
-                    : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-700/50 dark:hover:text-gray-200'
+                  brandedSidebar
+                    ? isActive
+                      ? 'bg-sidebar-highlight/15 text-sidebar-foreground [&_svg]:text-sidebar-accent'
+                      : 'text-sidebar-muted hover:bg-sidebar-surface hover:text-sidebar-foreground'
+                    : isActive
+                      ? 'bg-primary-50 text-primary-600 dark:bg-primary-900/20 dark:text-primary-400'
+                      : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-700/50 dark:hover:text-gray-200'
                 }`
               }
               title={t(link.label)}

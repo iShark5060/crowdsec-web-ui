@@ -1,7 +1,17 @@
-import { describe, expect, test } from 'vitest';
+import path from 'path';
 
-import type { DecisionListItem, PaginatedResponse, SlimAlert } from '../../../shared/contracts';
-import { createController, destroyTempDir, sampleAlert, seedAlert } from './harness';
+import { describe, expect, test, vi } from 'vitest';
+
+import type {
+  AlertRecord,
+  DashboardStatsResponse,
+  DecisionListItem,
+  PaginatedResponse,
+  SlimAlert,
+} from '../../../shared/contracts';
+import { CrowdsecDatabase } from '../../database';
+import { DatabaseQueryWorker } from '../../query-worker-client';
+import { createController, destroyTempDir, sampleAlert, seedAlert, tempDir } from './harness';
 
 describe('createApp search API', () => {
   test('matches free-text alert searches against alert context values', async () => {
@@ -945,7 +955,7 @@ describe('createApp search API', () => {
     controller.stopBackgroundTasks();
     database.close();
     destroyTempDir();
-  }, 60_000);
+  }, 15_000);
 
   test('returns a 400 for invalid advanced search queries', async () => {
     const { controller, database } = createController();
@@ -1046,5 +1056,85 @@ describe('createApp search API', () => {
     controller.stopBackgroundTasks();
     database.close();
     destroyTempDir();
+  });
+
+  test.each([
+    ['many active decisions', 12, 'decisions NOT INDEXED'],
+    ['few active decisions', 1, 'decisions INDEXED BY idx_decisions_duplicate_filters'],
+  ])('finds the same decisions whichever way they are read, with %s', async (_name, active, source) => {
+    const now = Date.now();
+    const database = new CrowdsecDatabase({ cachePath: path.join(tempDir, 'test.db') });
+    const queryWorker = new DatabaseQueryWorker({ dbPath: database.cachePath });
+    const queries = [vi.spyOn(queryWorker, 'all'), vi.spyOn(queryWorker, 'get')];
+    const { controller } = createController({
+      database,
+      queryWorker,
+      env: { CROWDSEC_LOOKBACK_PERIOD: '1h' },
+      initialCacheState: { isInitialized: true, isComplete: true, lastUpdate: new Date(now).toISOString() },
+    });
+    try {
+      // Two decisions for each address; the longer one belongs to an SSH alert.
+      for (let id = 1; id <= 24; id += 1) {
+        const address = `1.1.2.${id >> 1}`;
+        const scenario = id % 2 ? 'crowdsecurity/ssh-bf' : 'crowdsecurity/nginx-probing';
+        seedAlert(
+          database,
+          sampleAlert({
+            id,
+            uuid: `read-order-${id}`,
+            created_at: new Date(now - id * 1_000).toISOString(),
+            scenario,
+            source: { ...sampleAlert().source, ip: address, value: address },
+            decisions: [
+              {
+                id: id * 10,
+                type: 'ban',
+                value: address,
+                duration: '1h',
+                origin: 'crowdsec',
+                scenario,
+                simulated: false,
+                created_at: new Date(now - id * 1_000).toISOString(),
+                stop_at: new Date(id <= active * 2 ? now + 600_000 + (id % 2) * 60_000 : now - 500).toISOString(),
+              },
+            ],
+          }),
+        );
+      }
+      const list = async (query: string) => {
+        const response = await controller.fetch(
+          new Request(`http://localhost/crowdsec/api/decisions?page=1&page_size=50&${query}`),
+        );
+        // oxlint-disable-next-line vitest/valid-expect -- the message is the query under test
+        expect(response.status, query).toBe(200);
+        return ((await response.json()) as PaginatedResponse<DecisionListItem>).data
+          .map(({ id }) => Number(id))
+          .sort((a, b) => a - b);
+      };
+      const ids = (matches: (id: number) => boolean) =>
+        Array.from({ length: 24 }, (_, index) => index + 1)
+          .filter(matches)
+          .map((id) => id * 10);
+
+      expect(await list('q=nginx')).toEqual(ids((id) => id % 2 === 0 && id <= active * 2));
+      expect(queries.flatMap(({ mock }) => mock.calls).some(([sql]) => sql.includes(`FROM ${source}`))).toBe(true);
+      expect(await list('q=nginx&instance=default')).toEqual(ids((id) => id % 2 === 0 && id <= active * 2));
+      expect(await list('q=nginx&include_expired=true')).toEqual(ids((id) => id % 2 === 0));
+      expect(await list('q=NOT%20nginx')).toEqual(ids((id) => id % 2 === 1 && id <= active * 2));
+      // The shorter decision for an address is hidden once both match.
+      const both = await list('q=crowdsecurity');
+      const all = await list('q=crowdsecurity&hide_duplicates=false');
+      expect(all).toEqual(ids((id) => id <= active * 2));
+      expect(both).toEqual(ids((id) => id <= active * 2 && (id % 2 === 1 || id === active * 2)));
+
+      const facet = (await (
+        await controller.fetch(new Request('http://localhost/crowdsec/api/decisions/facets?field=scenario&q=nginx'))
+      ).json()) as { values: Array<{ value: string; count: number }> };
+      expect(facet.values.map(({ value, count }) => [value, count])).toEqual([['crowdsecurity/nginx-probing', active]]);
+    } finally {
+      controller.stopBackgroundTasks();
+      database.close();
+      destroyTempDir();
+    }
   });
 });

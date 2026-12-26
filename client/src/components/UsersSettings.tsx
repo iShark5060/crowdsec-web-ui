@@ -3,6 +3,7 @@ import {
   KeyRound,
   LockKeyhole,
   MoreVertical,
+  Send,
   Server,
   ShieldCheck,
   ShieldHalf,
@@ -51,6 +52,8 @@ export interface ManagedUser {
   current: boolean;
   /** The CrowdSec instances the account may see; null for every instance. Administrators always see all. */
   instanceScope?: string[] | null;
+  /** The connected Telegram account; missing without one. */
+  telegram?: { name: string; username: string | null; linkedAt: string };
 }
 
 /** A configured CrowdSec instance that an account can be limited to. */
@@ -59,7 +62,7 @@ export interface ScopableInstance {
   name: string;
 }
 
-type ConfirmAction = 'delete' | 'reset-mfa' | 'disable' | 'remove-link';
+type ConfirmAction = 'delete' | 'reset-mfa' | 'disable' | 'remove-link' | 'disconnect-telegram';
 
 interface UserAction {
   key: string;
@@ -306,12 +309,19 @@ export function UsersSettings({
                 t('pages.settings.userOidcLinkRemoved'),
                 t('pages.settings.failedToUpdateUser'),
               )
-            : await runUserAction(
-                user,
-                { path: '', method: 'PATCH', body: { disabled: true } },
-                t('pages.settings.userDisabled', { username: user.username }),
-                t('pages.settings.failedToUpdateUser'),
-              );
+            : action === 'disconnect-telegram'
+              ? await runUserAction(
+                  user,
+                  { path: '/telegram-disconnect', method: 'POST' },
+                  t('pages.settings.telegramLink.disconnected'),
+                  t('pages.settings.failedToUpdateUser'),
+                )
+              : await runUserAction(
+                  user,
+                  { path: '', method: 'PATCH', body: { disabled: true } },
+                  t('pages.settings.userDisabled', { username: user.username }),
+                  t('pages.settings.failedToUpdateUser'),
+                );
     if (done) setConfirm(null);
   };
 
@@ -322,7 +332,9 @@ export function UsersSettings({
         ? t('pages.settings.resetUserMfaTitle')
         : confirm?.action === 'remove-link'
           ? t('pages.settings.removeUserOidcLinkTitle')
-          : t('pages.settings.disableUserTitle');
+          : confirm?.action === 'disconnect-telegram'
+            ? t('pages.settings.telegramLink.disconnect')
+            : t('pages.settings.disableUserTitle');
   const confirmDescription = !confirm
     ? ''
     : confirm.action === 'delete'
@@ -336,7 +348,12 @@ export function UsersSettings({
         ? t('pages.settings.resetUserMfaDescription', { username: confirm.user.username })
         : confirm.action === 'remove-link'
           ? t('pages.settings.removeUserOidcLinkDescription', { username: confirm.user.username })
-          : t('pages.settings.disableUserDescription', { username: confirm.user.username });
+          : confirm.action === 'disconnect-telegram'
+            ? t('pages.settings.telegramLink.disconnectUserDescription', {
+                username: confirm.user.username,
+                account: confirm.user.telegram?.name ?? '',
+              })
+            : t('pages.settings.disableUserDescription', { username: confirm.user.username });
 
   return (
     <Card className="overflow-visible">
@@ -428,6 +445,17 @@ export function UsersSettings({
                         },
                   ]
                 : []),
+              ...(user.telegram
+                ? [
+                    {
+                      key: 'disconnect-telegram',
+                      icon: Send,
+                      label: t('pages.settings.telegramLink.disconnect'),
+                      onSelect: () => setConfirm({ action: 'disconnect-telegram' as const, user }),
+                      disabled: busy,
+                    },
+                  ]
+                : []),
               {
                 key: 'delete',
                 icon: Trash2,
@@ -477,6 +505,7 @@ export function UsersSettings({
                       {user.totpEnabled && (
                         <Badge variant="secondary">{t('pages.settings.userTotp')}</Badge>
                       )}
+                      {user.telegram && <Badge variant="secondary">Telegram</Badge>}
                       {user.passkeyCount > 0 && (
                         <Badge variant="secondary">
                           {t('pages.settings.userPasskeyCount', { count: user.passkeyCount })}
@@ -851,6 +880,7 @@ export function UsersSettings({
               {confirm?.action === 'delete' && <Trash2 className="h-4 w-4" />}
               {confirm?.action === 'reset-mfa' && <ShieldOff className="h-4 w-4" />}
               {confirm?.action === 'remove-link' && <Unlink className="h-4 w-4" />}
+              {confirm?.action === 'disconnect-telegram' && <Send className="h-4 w-4" />}
               {confirm?.action === 'disable' && <UserX className="h-4 w-4" />}
               {confirm?.action === 'delete'
                 ? t('common.delete')
@@ -858,7 +888,9 @@ export function UsersSettings({
                   ? t('pages.settings.resetUserMfa')
                   : confirm?.action === 'remove-link'
                     ? t('pages.settings.removeUserOidcLink')
-                    : t('pages.settings.disableUser')}
+                    : confirm?.action === 'disconnect-telegram'
+                      ? t('pages.settings.telegramLink.disconnect')
+                      : t('pages.settings.disableUser')}
             </button>
           </div>
         </div>

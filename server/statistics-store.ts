@@ -7,6 +7,7 @@ import { normalizeMachineId } from '../shared/machine';
 import { UNSPECIFIED_SOURCE_ADDRESS_LIST, isUnspecifiedSourceAddress } from '../shared/source';
 import {
   BOT_DETECTION_SCENARIOS,
+  STATISTICS_ENDPOINT_LENGTH,
   STATISTICS_DETAIL_MAX,
   STATISTICS_DETAIL_PAGE,
   STATISTICS_HOURLY_DAYS,
@@ -44,6 +45,8 @@ interface Observation {
   alertIdentity?: unknown[];
   /** When an alert's copied source enrichment was observed, see server/source-enrichment.ts. */
   enrichedAt?: string;
+  /** Request paths of an alert as recorded, see `statisticsEndpoints`. */
+  paths?: unknown;
 }
 
 export function decodeStatisticsObservation(payload: string): Observation {
@@ -69,6 +72,7 @@ export function decodeStatisticsObservation(payload: string): Observation {
       events: value[12],
       target: value[13],
       enrichedAt: value[14] ?? undefined,
+      paths: value[15] ?? undefined,
     });
   else
     Object.assign(observation, {
@@ -127,6 +131,47 @@ export function canonicalStatisticsSource(value: unknown): string {
   const prefix = match ? Number(match[2]) : -1;
   return address && prefix <= (isIP(address) === 6 ? 128 : 32) ? `${address}/${prefix}` : '';
 }
+
+/** Endpoints archived per alert, so one crawl cannot fill the archive. */
+const ENDPOINTS_PER_ALERT = 50;
+/**
+ * The distinct endpoints among an alert's recorded request paths, sorted. Query
+ * strings are dropped: they rarely identify an endpoint and can hold secrets.
+ * A recorded value can be a path, a URL, or a JSON list of these.
+ */
+export function statisticsEndpoints(paths: unknown): string[] {
+  const result = new Set<string>();
+  for (const recorded of Array.isArray(paths) ? paths : []) {
+    let values: unknown[] = [recorded];
+    if (typeof recorded === 'string' && recorded.startsWith('[')) {
+      // A value that only looks like a list holds no path either.
+      try {
+        const list: unknown = JSON.parse(recorded);
+        values = Array.isArray(list) ? list : [];
+      } catch {
+        continue;
+      }
+    }
+    for (const value of values) {
+      if (typeof value !== 'string') continue;
+      const endpoint = value
+        .trim()
+        .replace(/^https?:\/\/[^/?#]*/i, '')
+        .split(/[?#]/, 1)[0]
+        .slice(0, STATISTICS_ENDPOINT_LENGTH)
+        .trimEnd();
+      if (endpoint.startsWith('/')) result.add(endpoint);
+      if (result.size >= ENDPOINTS_PER_ALERT) return [...result].sort();
+    }
+  }
+  return [...result].sort();
+}
+
+const NO_ENDPOINTS = Buffer.alloc(0);
+/** Identifies a set of endpoints; alerts are only counted together in one cell when theirs are the same. */
+const endpointSetId = (endpoints: string[]): Buffer =>
+  endpoints.length ? digest(JSON.stringify(endpoints)).subarray(0, 16) : NO_ENDPOINTS;
+
 /**
  * Remediation counts per owner and decision type, from rows ordered by owner.
  * Types are listed most frequent first.
@@ -224,6 +269,12 @@ export class StatisticsStore {
         epoch TEXT NOT NULL, instance TEXT NOT NULL, start TEXT NOT NULL, through TEXT,
         PRIMARY KEY(epoch, instance)
       ) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS endpoints (
+        set_id BLOB NOT NULL, path TEXT NOT NULL, last_day TEXT NOT NULL,
+        PRIMARY KEY (set_id, path)
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS idx_statistics_endpoints_path ON endpoints(path);
+      CREATE INDEX IF NOT EXISTS idx_statistics_endpoints_last_day ON endpoints(last_day);
     `);
     const seenColumns = (
       this.db.prepare('PRAGMA table_info(seen)').all() as Array<{ name: string }>
@@ -270,6 +321,9 @@ export class StatisticsStore {
       this.db.exec("ALTER TABLE cells ADD COLUMN target TEXT NOT NULL DEFAULT ''");
     if (!cellColumns.includes('observed_at'))
       this.db.exec("ALTER TABLE cells ADD COLUMN observed_at TEXT NOT NULL DEFAULT ''");
+    // Endpoints were not captured by older versions either.
+    if (!cellColumns.includes('endpoint_set'))
+      this.db.exec("ALTER TABLE cells ADD COLUMN endpoint_set BLOB NOT NULL DEFAULT X''");
     const hourColumns = (
       this.db.prepare('PRAGMA table_info(hours)').all() as Array<{ name: string }>
     ).map((column) => column.name);
@@ -283,6 +337,13 @@ export class StatisticsStore {
       this.db
         .prepare('INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)')
         .run('hourlyBreakdownsSince', new Date().toISOString());
+    if (!hourColumns.includes('endpoint_set')) {
+      this.db.exec("ALTER TABLE hours ADD COLUMN endpoint_set BLOB NOT NULL DEFAULT X''");
+      if (!fresh)
+        this.db
+          .prepare('INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)')
+          .run('hourlyEndpointsSince', new Date().toISOString());
+    }
     if (!this.metadata('allRemediations'))
       this.db.transaction(() => {
         // Older versions linked only ban decisions to their alerts. Their other
@@ -323,6 +384,8 @@ export class StatisticsStore {
    * Kinds: 'alert' by alert day, 'issued' for every decision by its own
    * creation day, and 'ban' for alert-linked decisions of any type (ban,
    * captcha, ...) by their alert's day. The name predates the other types.
+   * `endpoint_set` refers to the endpoints of the cell's alerts. It is part of
+   * the key, so filters on one endpoint count exactly the alerts that hit it.
    */
   private createCells(): void {
     this.db.exec(`CREATE TABLE cells (
@@ -332,7 +395,7 @@ export class StatisticsStore {
       scenario TEXT NOT NULL, country TEXT NOT NULL, asn TEXT NOT NULL, network TEXT NOT NULL,
       type TEXT NOT NULL, origin TEXT NOT NULL,
       count INTEGER NOT NULL, events INTEGER NOT NULL, first_at TEXT NOT NULL, last_at TEXT NOT NULL,
-      target TEXT NOT NULL DEFAULT '', observed_at TEXT NOT NULL DEFAULT '',
+      target TEXT NOT NULL DEFAULT '', observed_at TEXT NOT NULL DEFAULT '', endpoint_set BLOB NOT NULL DEFAULT X'',
       PRIMARY KEY (kind, day, key)
     ) WITHOUT ROWID`);
   }
@@ -358,7 +421,7 @@ export class StatisticsStore {
       this.createCells();
       this.db.exec(`
         INSERT INTO cells SELECT kind, day, key, instance, simulated, alert_simulated, ip, machine, machine_id, machine_name,
-          scenario, country, asn, network, type, origin, count, events, first_at, last_at, '', '' FROM cells_unclustered;
+          scenario, country, asn, network, type, origin, count, events, first_at, last_at, '', '', X'' FROM cells_unclustered;
         UPDATE seen SET cell_day = (SELECT day FROM cells_unclustered c WHERE c.key = seen.cell_key) WHERE cell_key IS NOT NULL AND cell_day IS NULL;
         DROP TABLE cells_unclustered;
       `);
@@ -373,7 +436,9 @@ export class StatisticsStore {
     return Boolean(
       this.db
         .prepare("SELECT 1 FROM cells WHERE kind IN ('alert', 'ban', 'issued') AND day < ? LIMIT 1")
-        .get(cutoff) || this.db.prepare('SELECT 1 FROM seen WHERE day < ? LIMIT 1').get(cutoff),
+        .get(cutoff) ||
+      this.db.prepare('SELECT 1 FROM seen WHERE day < ? LIMIT 1').get(cutoff) ||
+      this.db.prepare('SELECT 1 FROM endpoints WHERE last_day < ? LIMIT 1').get(cutoff),
     );
   }
 
@@ -425,14 +490,21 @@ export class StatisticsStore {
     );
     const upsert = this.db
       .prepare(`INSERT INTO cells (kind, day, key, instance, simulated, alert_simulated, ip, machine, machine_id, machine_name,
-        scenario, country, asn, network, type, origin, target, count, events, first_at, last_at, observed_at) VALUES (${Array(22).fill('?').join(',')})
+        scenario, country, asn, network, type, origin, target, count, events, first_at, last_at, observed_at, endpoint_set) VALUES (${Array(23).fill('?').join(',')})
       ON CONFLICT(kind, day, key) DO UPDATE SET count = count + excluded.count, events = events + excluded.events,
         first_at = min(first_at, excluded.first_at), last_at = max(last_at, excluded.last_at),
         observed_at = max(${OBSERVED_AT}, excluded.observed_at)`);
     const putMeta = this.db.prepare('INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)');
     const upsertHour = this.db
-      .prepare(`INSERT INTO hours (kind, hour, key, instance, simulated, ip, machine, scenario, country, network, target, count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+      .prepare(`INSERT INTO hours (kind, hour, key, instance, simulated, ip, machine, scenario, country, network, target, endpoint_set, count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
       ON CONFLICT(kind, hour, key) DO UPDATE SET count = count + 1`);
+    // Endpoint sets are kept as long as the latest day of a cell that uses them.
+    const putEndpoint = this.db
+      .prepare(`INSERT INTO endpoints(set_id, path, last_day) VALUES (?, ?, ?)
+      ON CONFLICT(set_id, path) DO UPDATE SET last_day = excluded.last_day WHERE excluded.last_day > last_day`);
+    const keepEndpoints = this.db.prepare(
+      'UPDATE endpoints SET last_day = ? WHERE set_id = ? AND last_day < ?',
+    );
     const pruneHours = this.db.prepare('DELETE FROM hours WHERE kind = ? AND hour < ?');
     const firstHour = this.hourlyFloor(Date.parse(context.now));
     const day = (at: string) => this.day(at);
@@ -463,9 +535,12 @@ export class StatisticsStore {
         const seenDay = day(o.at);
         if (!insertSeen.run(digest(row.identity), seenDay > today ? today : seenDay).changes)
           continue;
+        const endpoints = o.kind === 'alert' ? statisticsEndpoints(o.paths) : [];
+        let endpointSet = endpointSetId(endpoints);
         if (o.kind === 'decision' && o.alertIdentity) {
           const parent = getParent.get(digest(JSON.stringify(o.alertIdentity)));
-          if (parent)
+          if (parent) {
+            endpointSet = parent.endpoint_set;
             Object.assign(o, {
               ip: parent.ip,
               machineId: parent.machine_id,
@@ -478,6 +553,7 @@ export class StatisticsStore {
               alertAt: this.dayStart(parent.day),
               alertSimulated: parent.simulated,
             });
+          }
         }
         // Blocklist alerts carry a placeholder source (0.0.0.0), which is no
         // attacker; their cells are kept without an IP.
@@ -506,8 +582,13 @@ export class StatisticsStore {
             kind === 'alert' ? '' : text(o.origin),
           ];
           const target = text(o.target);
-          // Keep legacy keys for observations without a target.
-          const key = digest(JSON.stringify(target ? [...dims, target] : dims));
+          // Keep legacy keys for observations without endpoints or a target.
+          const endpointDims = endpointSet.length ? [endpointSet.toString('hex')] : [];
+          const key = digest(
+            JSON.stringify(
+              target || endpointDims.length ? [...dims, target, ...endpointDims] : dims,
+            ),
+          );
           const events =
             kind === 'alert' && Number.isSafeInteger(o.events) && Number(o.events) >= 0
               ? Number(o.events)
@@ -517,7 +598,22 @@ export class StatisticsStore {
             kind === 'alert' && Number.isFinite(Date.parse(text(o.enrichedAt)))
               ? text(o.enrichedAt)
               : at;
-          upsert.run(cellKind, cellDay, key, ...rest, target, 1, events, at, at, observedAt);
+          upsert.run(
+            cellKind,
+            cellDay,
+            key,
+            ...rest,
+            target,
+            1,
+            events,
+            at,
+            at,
+            observedAt,
+            endpointSet,
+          );
+          for (const endpoint of endpoints) putEndpoint.run(endpointSet, endpoint, cellDay);
+          if (!endpoints.length && endpointSet.length)
+            keepEndpoints.run(cellDay, endpointSet, cellDay);
           // Only the chart uses hours, so they keep just the series dimensions.
           if (kind !== 'ban' && at.slice(0, 13) >= firstHour) {
             const hourDims = [
@@ -535,8 +631,9 @@ export class StatisticsStore {
             upsertHour.run(
               kind,
               hourDims[1],
-              digest(JSON.stringify(hourDims)),
+              digest(JSON.stringify([...hourDims, ...endpointDims])),
               ...hourDims.slice(2),
+              endpointSet,
             );
           }
           return { day: cellDay as string, key };
@@ -579,7 +676,7 @@ export class StatisticsStore {
     const revision = Number(this.metadata('revision') || 0) + 1;
     this.db.transaction(() => {
       this.db.exec(
-        'DELETE FROM cells; DELETE FROM seen; DELETE FROM coverage; DELETE FROM hours; DELETE FROM metadata;',
+        'DELETE FROM cells; DELETE FROM seen; DELETE FROM coverage; DELETE FROM hours; DELETE FROM endpoints; DELETE FROM metadata;',
       );
       this.db
         .prepare('INSERT INTO metadata(key, value) VALUES (?, ?)')
@@ -606,6 +703,11 @@ export class StatisticsStore {
       this.db
         .prepare(
           'DELETE FROM seen WHERE identity IN (SELECT identity FROM seen WHERE day < ? LIMIT 500)',
+        )
+        .run(cutoff);
+      this.db
+        .prepare(
+          'DELETE FROM endpoints WHERE (set_id, path) IN (SELECT set_id, path FROM endpoints WHERE last_day < ? LIMIT 500)',
         )
         .run(cutoff);
       const start = this.dayStart(cutoff);
@@ -901,6 +1003,10 @@ export class StatisticsStore {
       scope.push('target = ?');
       scopeParams.push(f.target);
     }
+    if (f.endpoint) {
+      scope.push('endpoint_set IN (SELECT set_id FROM endpoints WHERE path = ?)');
+      scopeParams.push(f.endpoint);
+    }
     // Remediations belong to the mode of the alert that caused them.
     const remediationFilter =
       f.simulation === 'all'
@@ -1176,6 +1282,7 @@ export class StatisticsStore {
     const hourlySince = this.metadata('hourlySince');
     const hourlyBreakdownsSince =
       (f.country || f.network || f.target) && this.metadata('hourlyBreakdownsSince');
+    const hourlyEndpointsSince = f.endpoint && this.metadata('hourlyEndpointsSince');
     const rangeStart = this.dayStart(f.from);
     const granularity =
       dates.length <= STATISTICS_HOURLY_DAYS &&
@@ -1183,6 +1290,7 @@ export class StatisticsStore {
       f.from <= day(now) &&
       (!hourlySince || hourlySince <= rangeStart) &&
       (!hourlyBreakdownsSince || hourlyBreakdownsSince <= rangeStart) &&
+      (!hourlyEndpointsSince || hourlyEndpointsSince <= rangeStart) &&
       this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hours'").get()
         ? 'hour'
         : 'day';
@@ -1301,7 +1409,7 @@ export class StatisticsStore {
     // acquisition. With an IP or scenario filter, silence is expected.
     const active = new Set(currentMachines.map((r) => r.value as string));
     const quietMachines =
-      f.ip || f.scenario || f.country || f.network || f.target
+      f.ip || f.scenario || f.country || f.network || f.target || f.endpoint
         ? []
         : [...previousMachines]
             .filter(([value]) => value && !active.has(value))
@@ -1440,6 +1548,13 @@ export class StatisticsStore {
       botDetection.bans.remediations +
       (botDetection.bans.previous || 0);
 
+    // An alert counts once for each endpoint it hit. Counting by set first keeps
+    // the join small, as many cells share a set.
+    const endpoints =
+      all(`SELECT path AS label, SUM(hits) AS count, COUNT(DISTINCT CASE WHEN ${SINGLE_IP} THEN ip END) AS uniqueIPs
+      FROM (SELECT endpoint_set, ip, SUM(count) AS hits FROM cells WHERE kind = 'alert' AND endpoint_set != X'' AND ${where} GROUP BY endpoint_set, ip)
+      JOIN endpoints ON set_id = endpoint_set GROUP BY path ORDER BY count DESC, label LIMIT ${f.limit}`);
+
     const relevant = spans.filter((span) => scopes.includes(span.instance));
     return {
       lastSuccess: this.metadata('lastSuccess'),
@@ -1482,6 +1597,7 @@ export class StatisticsStore {
       // Like the dashboard cards, top lists skip alerts without a known value.
       countries: list('country', 'alert', "country != '' AND upper(country) != 'UNKNOWN' AND "),
       targets: list('target', 'alert', "target NOT IN ('', 'Unknown', 'N/A') AND "),
+      endpoints,
       networks: list('network', 'alert', "network NOT IN ('', 'Unknown') AND "),
       decisionTypes: list('type', 'issued'),
       decisionOrigins: list('origin', 'issued'),

@@ -3,6 +3,7 @@ import { serve } from '@hono/node-server';
 import { createApp } from './app';
 import { attachCacheUpdateWebSocket } from './cache-update-websocket';
 import { HEALTHCHECK_PORT_FILE_ENV, writeHealthPortFile } from './container-health';
+import { startHeapTrimmer } from './heap-trimmer';
 import { installTimestampedConsole } from './logging';
 import { formatStartupError } from './startup-error';
 
@@ -14,6 +15,7 @@ let cacheUpdateWebSocket: ReturnType<typeof attachCacheUpdateWebSocket>;
 
 try {
   controller = createApp({ startBackgroundTasks: true });
+  startHeapTrimmer();
   server = serve(
     {
       fetch: controller.fetch,

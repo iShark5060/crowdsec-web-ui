@@ -8,14 +8,12 @@ import {
   fetchConfig,
   updateAllowlistsSidebarPreference,
   updateStatisticsSidebarPreference,
-  updateFontPreference,
   updateLanguagePreference,
   updateManualRefreshSetting,
   updateMetricsSidebarPreference,
   updateThemePreference,
 } from '../../../lib/api';
 import { DateTimeContext, createDateTimeContextValue } from '../../../lib/dateTime';
-import { FontContext } from '../../../lib/font';
 import { ThemeContext } from '../../../lib/theme';
 import { Provide } from '../../../test/Provide';
 import { Settings } from '../../Settings';
@@ -206,6 +204,8 @@ describe('Settings general and password', () => {
     expect(screen.queryByLabelText('Language')).not.toBeInTheDocument();
 
     await user.keyboard('{ArrowRight}');
+    expect(screen.getByRole('tab', { name: 'pages.settings.integrations' })).toHaveFocus();
+    await user.keyboard('{ArrowRight}');
     expect(screen.getByRole('tab', { name: 'pages.settings.branding' })).toHaveFocus();
   });
 
@@ -249,11 +249,12 @@ describe('Settings general and password', () => {
       const user = userEvent.setup();
       const setTheme = vi.fn();
       render(
-        <Provide context={ThemeContext} value={['system', setTheme]}>
+        // oxlint-disable-next-line react/jsx-no-constructed-context-values -- test double, not a rendered component
+        <ThemeContext.Provider value={['system', setTheme]}>
           <SettingsRouter>
             <Settings />
           </SettingsRouter>
-        </Provide>,
+        </ThemeContext.Provider>,
       );
 
       const theme = await screen.findByLabelText('Theme');
@@ -268,29 +269,6 @@ describe('Settings general and password', () => {
       else expect(updateThemePreference).not.toHaveBeenCalled();
     },
   );
-
-  test('only applies font changes when saved', async () => {
-    const user = userEvent.setup();
-    const setFontPreference = vi.fn();
-    render(
-      <Provide context={FontContext} value={{ preference: 'system', setFontPreference }}>
-        <SettingsRouter>
-          <Settings />
-        </SettingsRouter>
-      </Provide>,
-    );
-
-    const fontSelect = await screen.findByLabelText('Font');
-    expect(fontSelect).toBeEnabled();
-    expect(screen.getByRole('option', { name: 'Match language (IBM Plex Sans)' })).toBeInTheDocument();
-
-    await user.selectOptions(fontSelect, 'ibm-plex-sans-kr');
-    expect(setFontPreference).not.toHaveBeenCalled();
-
-    await user.click(screen.getByRole('button', { name: 'Save' }));
-    await waitFor(() => expect(setFontPreference).toHaveBeenCalledWith('ibm-plex-sans-kr', { sync: false }));
-    expect(updateFontPreference).toHaveBeenCalledWith('ibm-plex-sans-kr');
-  });
 
   test('saves metrics sidebar visibility from the general settings form', async () => {
     const user = userEvent.setup();

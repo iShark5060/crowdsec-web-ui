@@ -74,6 +74,7 @@ describe('CrowdsecDatabase notifications and runtime', () => {
       $enabled: 1,
       $severity: 'warning',
       $channel_ids_json: JSON.stringify(['channel-1']),
+      $mark_read_on_delivery: 0,
       $config_json: JSON.stringify({ window_minutes: 60, alert_threshold: 10 }),
     });
 
@@ -184,6 +185,7 @@ describe('CrowdsecDatabase notifications and runtime', () => {
       $enabled: 1,
       $severity: 'warning',
       $channel_ids_json: '[]',
+      $mark_read_on_delivery: 0,
       $config_json: '{}',
     });
     db.insertNotification({

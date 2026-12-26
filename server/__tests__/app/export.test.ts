@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test, vi, type MockInstance } from 'vitest';
 
-import { EXPORT_BATCH_SIZE, acceptsGzip } from '../../app/export-routes';
+import { EXPORT_BATCH_SIZE } from '../../app/export-routes';
+import { acceptsGzip } from '../../app/export-stream';
 import { buildExportBatchQuery, type ExportBatchPart } from '../../database';
 import { ALERT_RECORD_COLUMNS, DECISION_RECORD_COLUMNS } from '../../normalized-record';
 import {
@@ -17,7 +18,11 @@ type Controller = ReturnType<typeof createController>;
 const controllers: Controller[] = [];
 const start = (options: Parameters<typeof createController>[0] = {}) => {
   const result = createController({
-    initialCacheState: { isInitialized: true, isComplete: true, lastUpdate: new Date().toISOString() },
+    initialCacheState: {
+      isInitialized: true,
+      isComplete: true,
+      lastUpdate: new Date().toISOString(),
+    },
     ...options,
   });
   controllers.push(result);
@@ -58,7 +63,15 @@ describe('data export', () => {
           // Pairs of alerts share a timestamp, so the internal ID has to break ties.
           created_at: new Date(base + Math.floor(index / 2) * 1_000).toISOString(),
           meta: [{ key: 'target_uri', value: `/login?try=${index}` }],
-          decisions: [{ id: 10_000 + index, type: 'ban', value: '1.2.3.4', duration: '4h', origin: 'crowdsec' }],
+          decisions: [
+            {
+              id: 10_000 + index,
+              type: 'ban',
+              value: '1.2.3.4',
+              duration: '4h',
+              origin: 'crowdsec',
+            },
+          ],
         }),
       );
     }
@@ -310,7 +323,9 @@ describe('data export', () => {
               part,
             );
             const plan = (
-              database.db.prepare(`EXPLAIN QUERY PLAN ${query.sql}`).all(...query.params) as Array<{ detail: string }>
+              database.db.prepare(`EXPLAIN QUERY PLAN ${query.sql}`).all(...query.params) as Array<{
+                detail: string;
+              }>
             )
               .map((row) => row.detail)
               .join(' | ');
@@ -332,7 +347,9 @@ describe('data export', () => {
     seedAlert(database, sampleAlert());
 
     const response = await controller.fetch(
-      exportRequest('?alerts=true&decisions=true', { headers: { 'Accept-Encoding': 'gzip, deflate, br' } }),
+      exportRequest('?alerts=true&decisions=true', {
+        headers: { 'Accept-Encoding': 'gzip, deflate, br' },
+      }),
     );
     expect(response.headers.get('Content-Encoding')).toBe('gzip');
     expect(response.headers.get('Cache-Control')).toContain('no-transform');
@@ -350,7 +367,12 @@ describe('data export', () => {
     const text = await new Response(new Blob(compressed).stream().pipeThrough(new DecompressionStream('gzip'))).text();
     expect(JSON.parse(text)).toMatchObject({ counts: { alerts: 1, decisions: 1 } });
     expect(auditEntries(logSpy)).toEqual([
-      expect.objectContaining({ action: 'data.export', alerts: 1, decisions: 1, outcome: 'success' }),
+      expect.objectContaining({
+        action: 'data.export',
+        alerts: 1,
+        decisions: 1,
+        outcome: 'success',
+      }),
     ]);
   });
 

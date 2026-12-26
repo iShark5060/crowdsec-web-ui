@@ -6,6 +6,7 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import type { DashboardStatsResponse } from '../../../shared/contracts';
 import { createApp } from '../../app';
+import { FILTERED_EXPORT_BATCH_SIZE } from '../../app/filtered-export-routes';
 import { createRuntimeConfig } from '../../config';
 import { CrowdsecDatabase } from '../../database';
 import { createDisabledIpGeolocator } from '../../ip-geolocation';
@@ -50,7 +51,7 @@ function fakeClient(name: string) {
  * Two instances, "Customer A" (alpha) and "Customer B" (beta), each with one alert and one
  * decision, and one account per role. The operator and the read-only account see alpha only.
  */
-function start(env: Record<string, string> = {}) {
+function start(env: Record<string, string> = {}, extraInstanceIds: string[] = []) {
   const dir = mkdtempSync(path.join(tmpdir(), 'crowdsec-web-ui-scope-test-'));
   const config = createRuntimeConfig(
     {
@@ -68,6 +69,7 @@ function start(env: Record<string, string> = {}) {
   config.instances = [
     { ...base, id: 'alpha', name: 'Customer A', lapiUrl: 'http://alpha:8080' },
     { ...base, id: 'beta', name: 'Customer B', lapiUrl: 'http://beta:8080' },
+    ...extraInstanceIds.map((id) => ({ ...base, id, name: `Customer ${id}`, lapiUrl: `http://${id}:8080` })),
   ];
   const database = new CrowdsecDatabase({ dataDir: dir });
   const clients = { alpha: fakeClient('alpha'), beta: fakeClient('beta') };
@@ -75,7 +77,11 @@ function start(env: Record<string, string> = {}) {
     config,
     ipGeolocator: createDisabledIpGeolocator(),
     database,
-    lapiClients: new Map(Object.entries(clients).map(([id, client]) => [id, client as never])),
+    lapiClients: new Map(
+      [...Object.entries(clients), ...extraInstanceIds.map((id) => [id, fakeClient(id)] as const)].map(
+        ([id, client]) => [id, client as never],
+      ),
+    ),
     startBackgroundTasks: false,
     initialCacheState: { isInitialized: true, isComplete: true, lastUpdate: new Date().toISOString() },
     updateChecker: async () => ({
@@ -134,6 +140,11 @@ function request(urlPath: string, cookie: string, method = 'GET', body?: unknown
   });
 }
 
+/** Makes the next alert take the freed internal ID, which the database prevents: exports must not depend on that. */
+function allowAlertIdReuse(database: CrowdsecDatabase) {
+  database.db.prepare("DELETE FROM meta WHERE key = 'alert_id_floor'").run();
+}
+
 function insertNotification(database: CrowdsecDatabase, id: string, metadata: Record<string, unknown>) {
   const now = new Date().toISOString();
   database.insertNotification({
@@ -190,6 +201,151 @@ describe('instance scope', () => {
     expect(restricted).toEqual(alpha);
   });
 
+  test('exports only the instances a limited user may see', async () => {
+    const { controller, cookies } = start();
+    for (const page of ['alerts', 'decisions']) {
+      const exported = async (role: Role) =>
+        (
+          (await (await controller.fetch(request(`/${page}/export?format=json`, cookies[role]))).json()) as Record<
+            string,
+            Array<{ instance: string }>
+          >
+        )[page]
+          .map((row) => row.instance)
+          .sort();
+      expect(await exported('admin')).toEqual(['Customer A', 'Customer B']);
+      expect(await exported('operator')).toEqual(['Customer A']);
+      expect(await exported('read-only')).toEqual(['Customer A']);
+      expect((await controller.fetch(request(`/${page}/export?instance=beta`, cookies['read-only']))).status).toBe(404);
+    }
+  });
+
+  test('never exports the alert of another instance that took over a freed internal ID', async () => {
+    const { controller, database } = start({}, ['gamma']);
+    const userId = database.createAuthUser({
+      username: 'beta-viewer',
+      passwordHash: 'hash',
+      role: 'read-only',
+      authProvider: 'password',
+      instanceScope: ['beta'],
+    });
+    const cookie = createAuthSessionCookie(database, {
+      userId,
+      username: 'beta-viewer',
+      role: 'read-only',
+      authMethod: 'password',
+    });
+    const betaAlert = (id: number, minutesAgo: number) =>
+      seedAlert(
+        database,
+        sampleAlert({
+          id,
+          uuid: `beta-${id}`,
+          scenario: 'beta/scan',
+          created_at: new Date(Date.now() - minutesAgo * 60_000).toISOString(),
+          decisions: [],
+        }),
+        'beta',
+      );
+    for (let index = 0; index < FILTERED_EXPORT_BATCH_SIZE; index += 1) betaAlert(1_000 + index, 1);
+    // Alerts of secondary instances get the next lower ID, so the last one inserted holds the ID a
+    // reuse would take. They are also the oldest, which puts them into the second batch.
+    betaAlert(5_000, 11);
+    betaAlert(5_001, 10);
+    const freedId = database.getAlertInternalId('beta', 5_001);
+
+    const response = await controller.fetch(request('/alerts/export?format=csv&fields=id,instance,scenario', cookie));
+    const reader = response.body!.getReader();
+    const decoder = new TextDecoder();
+    let text = decoder.decode((await reader.read()).value);
+    text += decoder.decode((await reader.read()).value);
+    expect(text).not.toContain('5000');
+
+    database.deleteAlertByInstanceId('beta', 5_001);
+    allowAlertIdReuse(database);
+    seedAlert(database, sampleAlert({ id: 77, uuid: 'gamma-77', scenario: 'gamma/private', decisions: [] }), 'gamma');
+    expect(database.getAlertInternalId('gamma', 77)).toBe(freedId);
+    for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) text += decoder.decode(chunk.value);
+
+    expect(text).toContain('5000,Customer B,beta/scan');
+    expect(text).not.toContain('5001');
+    expect(text).not.toContain('gamma');
+  });
+
+  test('never exports decision totals of another instance when an ID changes hands within a batch', async () => {
+    const { controller, database } = start({}, ['gamma']);
+    const userId = database.createAuthUser({
+      username: 'beta-viewer',
+      passwordHash: 'hash',
+      role: 'read-only',
+      authProvider: 'password',
+      instanceScope: ['beta'],
+    });
+    const cookie = createAuthSessionCookie(database, {
+      userId,
+      username: 'beta-viewer',
+      role: 'read-only',
+      authMethod: 'password',
+    });
+    const freedId = database.getAlertInternalId('beta', 2);
+    const readAll = DatabaseQueryWorker.prototype.all;
+    let swapped = false;
+    vi.spyOn(DatabaseQueryWorker.prototype, 'all').mockImplementation(async function (
+      this: DatabaseQueryWorker,
+      ...args: Parameters<typeof readAll>
+    ) {
+      const rows = await readAll.apply(this, args);
+      if (args[2]?.label === 'alert export rows' && !swapped) {
+        swapped = true;
+        database.deleteAlertByInstanceId('beta', 2);
+        allowAlertIdReuse(database);
+        seedAlert(
+          database,
+          sampleAlert({
+            id: 77,
+            uuid: 'gamma-77',
+            decisions: [70, 71].map((id) => ({ id, type: 'ban', value: '9.9.9.9', origin: 'gamma-private' })),
+          }),
+          'gamma',
+        );
+      }
+      return rows;
+    } as typeof readAll);
+
+    const data = await (
+      await controller.fetch(request('/alerts/export?format=json&fields=id,instance,origins,active_decisions', cookie))
+    ).json();
+    expect(swapped).toBe(true);
+    expect(database.getAlertInternalId('gamma', 77)).toBe(freedId);
+    expect(data.alerts).toEqual([{ id: 2, instance: 'Customer B', origins: [], active_decisions: 0 }]);
+  });
+
+  test.each(['/alerts?page=1&page_size=10', '/alerts/sessions?page=1&page_size=10'])(
+    'keeps a cached list of %s free of alerts another instance adds after a deletion',
+    async (url) => {
+      const { controller, database } = start({}, ['gamma']);
+      const userId = database.createAuthUser({
+        username: 'beta-viewer',
+        passwordHash: 'hash',
+        role: 'read-only',
+        authProvider: 'password',
+        instanceScope: ['beta'],
+      });
+      const cookie = createAuthSessionCookie(database, {
+        userId,
+        username: 'beta-viewer',
+        role: 'read-only',
+        authMethod: 'password',
+      });
+      const read = async () => (await controller.fetch(request(url, cookie))).text();
+      expect(await read()).toContain('beta/scan');
+      // A history sync writes like this: the lists keep their cached IDs until it is done.
+      database.deleteAlertByInstanceId('beta', 2);
+      seedAlert(database, sampleAlert({ id: 77, uuid: 'gamma-77', scenario: 'gamma/private' }), 'gamma');
+      expect(await read()).not.toContain('gamma');
+    },
+  );
+
   test('lists only the instances a limited user may see, and never the names of the others', async () => {
     const { controller, cookies } = start();
 
@@ -244,8 +400,10 @@ describe('instance scope', () => {
     expect(JSON.stringify(decisionFacet)).toContain('1.2.3.4');
     for (const facetPath of ['/alerts/facets?field=instance', '/decisions/facets?field=instance']) {
       const instanceFacet = JSON.stringify(await json(facetPath));
-      expect(instanceFacet).not.toContain('beta');
-      expect(instanceFacet).not.toContain('Customer B');
+      // oxlint-disable-next-line vitest/valid-expect -- upstream assertion message or pending rejection
+      expect(instanceFacet, facetPath).not.toContain('beta');
+      // oxlint-disable-next-line vitest/valid-expect -- upstream assertion message or pending rejection
+      expect(instanceFacet, facetPath).not.toContain('Customer B');
     }
 
     expect(await json('/stats/alerts')).toHaveLength(1);
@@ -262,6 +420,26 @@ describe('instance scope', () => {
       expect(dashboard.pending).not.toBe(true);
       expect(dashboard.totals.alerts).toBe(2);
     });
+  });
+
+  test('hides dismissed findings about instances the user may not see', async () => {
+    const { controller, database, users, cookies } = start();
+    const path = '/statistics/dismissed-findings';
+    const dismiss = (body: unknown) => controller.fetch(request(path, cookies.operator, 'PUT', body));
+    const inBand = { type: 'in-band-scenario', subject: '*' };
+    expect((await dismiss({ ...inBand, instance: 'alpha' })).status).toBe(200);
+    const hidden = await dismiss({ ...inBand, instance: 'beta' });
+    expect(hidden.status).toBe(400);
+    expect(await hidden.json()).toEqual(await (await dismiss({ ...inBand, instance: 'gamma' })).json());
+    expect((await dismiss({ type: 'machine-spike', subject: '["beta","m-1"]' })).status).toBe(400);
+
+    // Left over from when the account could still see it.
+    const insert = database.db.prepare('INSERT INTO dismissed_findings VALUES (?, ?, ?, ?, 1, NULL)');
+    insert.run(users.operator, 'beta', 'network', 'Example');
+    insert.run(users.operator, 'all', 'machine-spike', '["beta","m-1"]');
+    expect((await (await controller.fetch(request(path, cookies.operator))).json()).dismissed).toMatchObject([
+      { instance: 'alpha', ...inBand },
+    ]);
   });
 
   test('answers a hidden instance exactly like an unknown one', async () => {
@@ -282,14 +460,19 @@ describe('instance scope', () => {
       '/allowlists/check?value=1.2.3.4&instance=beta',
     ];
     for (const urlPath of hiddenPaths) {
-      expect((await fetchAs(urlPath, 'admin')).status).toBe(200);
+      // oxlint-disable-next-line vitest/valid-expect -- upstream assertion message or pending rejection
+      expect((await fetchAs(urlPath, 'admin')).status, urlPath).toBe(200);
       const hidden = await fetchAs(urlPath, 'read-only');
       const unknown = await fetchAs(urlPath.replace(/beta/g, 'gamma'), 'read-only');
-      expect(hidden.status).toBe(404);
-      expect(unknown.status).toBe(404);
+      // oxlint-disable-next-line vitest/valid-expect -- upstream assertion message or pending rejection
+      expect(hidden.status, urlPath).toBe(404);
+      // oxlint-disable-next-line vitest/valid-expect -- upstream assertion message or pending rejection
+      expect(unknown.status, urlPath).toBe(404);
       const body = JSON.stringify(await hidden.json());
-      expect(body).not.toContain('Customer B');
-      expect(body.replace(/beta/g, 'gamma')).toBe(JSON.stringify(await unknown.json()));
+      // oxlint-disable-next-line vitest/valid-expect -- upstream assertion message or pending rejection
+      expect(body, urlPath).not.toContain('Customer B');
+      // oxlint-disable-next-line vitest/valid-expect -- upstream assertion message or pending rejection
+      expect(body.replace(/beta/g, 'gamma'), urlPath).toBe(JSON.stringify(await unknown.json()));
     }
     expect(clients.beta.getAlertById).toHaveBeenCalledTimes(1);
 
@@ -417,7 +600,7 @@ describe('instance scope', () => {
     insertNotification(database, 'n-global', {});
 
     const settings = await (await controller.fetch(request('/notifications/settings', cookies['read-only']))).json();
-    expect(settings).toEqual({ channels: [], rules: [] });
+    expect(settings).toEqual({ channels: [], turned_off_types: [], rules: [] });
     const list = (await (
       await controller.fetch(request('/notifications?page=1&page_size=50', cookies['read-only']))
     ).json()) as { data: unknown[] };
@@ -434,8 +617,10 @@ describe('instance scope', () => {
     for (const stored of ['not json', '{"alpha":true}', '"alpha"', '[1]', '']) {
       database.db.prepare('UPDATE auth_users SET instance_scope_json = ? WHERE id = ?').run(stored, users['read-only']);
       const response = await controller.fetch(request('/config', cookies['read-only']));
-      expect(response.status).toBe(403);
-      expect(((await response.json()) as { code: string }).code).toBe('NO_INSTANCE_ACCESS');
+      // oxlint-disable-next-line vitest/valid-expect -- upstream assertion message or pending rejection
+      expect(response.status, stored).toBe(403);
+      // oxlint-disable-next-line vitest/valid-expect -- upstream assertion message or pending rejection
+      expect(((await response.json()) as { code: string }).code, stored).toBe('NO_INSTANCE_ACCESS');
     }
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('User "read-only" has an invalid stored instance scope'));
 
@@ -499,7 +684,7 @@ describe('instance scope', () => {
     expect(unread.unread_count).toBe(4);
 
     const settings = await (await controller.fetch(request('/notifications/settings', cookies['read-only']))).json();
-    expect(settings).toEqual({ channels: [], rules: [] });
+    expect(settings).toEqual({ channels: [], turned_off_types: [], rules: [] });
   });
 
   test('refuses accounts left without any configured instance', async () => {
@@ -556,6 +741,7 @@ describe('instance scope', () => {
     expect(config.instances.map((instance) => instance.id)).toEqual(['alpha', 'beta']);
     expect(await (await controller.fetch(request('/notifications/settings', cookies['read-only']))).json()).toEqual({
       channels: [],
+      turned_off_types: [],
       rules: [],
     });
 

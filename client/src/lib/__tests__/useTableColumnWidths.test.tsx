@@ -54,7 +54,17 @@ function TestTable({
 }
 
 function rect(left: number, top: number, width: number, height: number): DOMRect {
-  return { x: left, y: top, left, top, width, height, right: left + width, bottom: top + height, toJSON: () => ({}) };
+  return {
+    x: left,
+    y: top,
+    left,
+    top,
+    width,
+    height,
+    right: left + width,
+    bottom: top + height,
+    toJSON: () => ({}),
+  };
 }
 
 function getHandle(columnId: string): HTMLElement {
@@ -97,6 +107,8 @@ describe('useTableColumnWidths', () => {
     vi.stubGlobal('cancelAnimationFrame', () => {
       frames = [];
     });
+    // jsdom only accepts the id of its own mouse pointer, which these events do not have.
+    vi.spyOn(HTMLElement.prototype, 'setPointerCapture').mockImplementation(() => {});
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function mockRect(this: HTMLElement) {
       const columnId = this.dataset.columnId;
       if (columnId) return rect(0, 0, HEADER_WIDTHS[columnId] ?? 100, 40);
@@ -261,7 +273,11 @@ describe('useTableColumnWidths', () => {
     const handle = getHandle('scenario');
     for (const timeStamp of [1000, 1200]) {
       fireEvent.pointerDown(handle, { button: 0, clientX: 500, pointerType: 'touch' });
-      const up = new PointerEvent('pointerup', { bubbles: true, clientX: 500, pointerType: 'touch' });
+      const up = new PointerEvent('pointerup', {
+        bubbles: true,
+        clientX: 500,
+        pointerType: 'touch',
+      });
       Object.defineProperty(up, 'timeStamp', { value: timeStamp });
       fireEvent(handle, up);
     }
@@ -276,7 +292,11 @@ describe('useTableColumnWidths', () => {
     const handle = getHandle('scenario');
     for (const timeStamp of [1000, 2000]) {
       fireEvent.pointerDown(handle, { button: 0, clientX: 500, pointerType: 'touch' });
-      const up = new PointerEvent('pointerup', { bubbles: true, clientX: 500, pointerType: 'touch' });
+      const up = new PointerEvent('pointerup', {
+        bubbles: true,
+        clientX: 500,
+        pointerType: 'touch',
+      });
       Object.defineProperty(up, 'timeStamp', { value: timeStamp });
       fireEvent(handle, up);
     }

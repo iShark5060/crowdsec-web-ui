@@ -45,10 +45,11 @@ import {
   type NormalizedDecisionRow,
 } from './normalized-record';
 import { lapiAvailabilityIncidentPrefix } from './notifications/incident-keys';
-import type { MqttPublishConfig } from './notifications/mqtt-client';
 import type { NotificationOutboundGuard } from './notifications/outbound-guard';
 import {
+  UNMIGRATED_MQTT_DESTINATION,
   getNotificationProvider,
+  type NotificationProviderContext,
   type NotificationProviderPayload,
 } from './notifications/providers';
 import type { NotificationSecretStore } from './notifications/secret-store';
@@ -58,6 +59,8 @@ import type { UpdateChecker } from './update-check';
 import { formatDateTime } from './utils/date-time';
 
 const NOTIFICATION_WRITE_BATCH_SIZE = 100;
+/** Destinations that send through an integration, which can be turned off in Settings. */
+const INTEGRATION_CHANNEL_TYPES: NotificationChannelType[] = ['mqtt', 'telegram'];
 
 type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 type RuleConfigInput = NotificationRuleConfig | Record<string, AlertMetaValue>;
@@ -67,7 +70,12 @@ export interface NotificationServiceOptions {
   queryWorker?: Pick<DatabaseQueryWorker, 'all' | 'get'>;
   writeDatabase?: DatabaseWrite;
   fetchImpl?: FetchLike;
-  mqttPublishImpl?: (config: MqttPublishConfig, payload: string) => Promise<void>;
+  publishMqtt?: NotificationProviderContext['publishMqtt'];
+  /** Why an MQTT topic cannot be used by a destination, or null if it can. */
+  checkMqttTopic?: (topic: string) => string | null;
+  sendTelegram?: NotificationProviderContext['sendTelegram'];
+  /** Why nothing is sent to destinations of a type, because their integration is turned off, or null if it is on. */
+  describeTurnedOff?: (type: NotificationChannelType) => string | null;
   updateChecker?: UpdateChecker;
   crowdsecUpdateChecker?: CrowdsecUpdateChecker;
   getLapiStatus?: () => LapiStatus;
@@ -155,7 +163,6 @@ export function createNotificationService(
       database.db.prepare(sql).get(...params) as T,
   };
   const fetchImpl = options.fetchImpl || fetch;
-  const mqttPublishImpl = options.mqttPublishImpl;
   const updateChecker = options.updateChecker;
   const crowdsecUpdateChecker = options.crowdsecUpdateChecker;
   const getLapiStatus = options.getLapiStatus;
@@ -194,7 +201,13 @@ export function createNotificationService(
   };
 
   function listSettings(): NotificationSettingsResponse {
-    return { channels: loadChannels(true), rules: loadRules() };
+    return {
+      channels: loadChannels(true),
+      turned_off_types: INTEGRATION_CHANNEL_TYPES.filter((type) =>
+        options.describeTurnedOff?.(type),
+      ),
+      rules: loadRules(),
+    };
   }
 
   function visibleNotificationIds(ids: string[], instanceIds: string[]): string[] {
@@ -590,7 +603,10 @@ export function createNotificationService(
       return;
     }
 
-    const activeChannels = loadChannels(false).filter((channel) => channel.enabled);
+    // What is found now is not sent through an integration that is off now, even if it is turned on again before its turn comes.
+    const activeChannels = loadChannels(false).filter(
+      (channel) => channel.enabled && !options.describeTurnedOff?.(channel.type),
+    );
     const timestamp = now.toISOString();
     const t = getServerTranslator(database);
     for (const rule of rules) {
@@ -643,9 +659,16 @@ export function createNotificationService(
         const deliveries: NotificationDeliveryResult[] = [];
         const candidateSeverity = candidate.severity || rule.severity;
         for (const channel of activeChannels.filter((item) => rule.channel_ids.includes(item.id))) {
-          deliveries.push(await sendToChannel(channel, candidate, candidateSeverity, rule));
+          const delivery = await sendToChannel(channel, candidate, candidateSeverity, rule);
+          // Like a destination that is disabled itself, one whose integration is turned off does not count.
+          if (delivery.status !== 'skipped') deliveries.push(delivery);
         }
 
+        // Later evaluations do not resend, so a failed or missing delivery has to stay unread in the app.
+        const markRead =
+          rule.mark_read_on_delivery &&
+          deliveries.length > 0 &&
+          deliveries.every((delivery) => delivery.status === 'delivered');
         const incidentStartedAt = candidate.incidentStartedAt || timestamp;
         writes.push(() => {
           database.insertNotification({
@@ -658,7 +681,7 @@ export function createNotificationService(
             $severity: candidateSeverity,
             $title: candidate.title,
             $message: candidate.message,
-            $read_at: null,
+            $read_at: markRead ? timestamp : null,
             $metadata_json: JSON.stringify(candidate.metadata),
             $deliveries_json: JSON.stringify(deliveries),
             $dedupe_key: candidate.dedupeKey,
@@ -782,6 +805,7 @@ export function createNotificationService(
     enabled?: number;
     severity?: string;
     channel_ids_json?: string;
+    mark_read_on_delivery?: number;
     config_json?: string;
   }): NotificationRule {
     const type = normalizeRuleType(row.type);
@@ -794,6 +818,7 @@ export function createNotificationService(
       channel_ids: parseJsonArray<string>(row.channel_ids_json).filter(
         (value): value is string => typeof value === 'string',
       ),
+      mark_read_on_delivery: row.mark_read_on_delivery === 1,
       config: normalizeRuleConfig(type, parseJsonRecord(row.config_json)),
       created_at: String(row.created_at),
       updated_at: String(row.updated_at),
@@ -826,6 +851,7 @@ export function createNotificationService(
       $enabled: rule.enabled ? 1 : 0,
       $severity: rule.severity,
       $channel_ids_json: JSON.stringify(rule.channel_ids),
+      $mark_read_on_delivery: rule.mark_read_on_delivery ? 1 : 0,
       $config_json: JSON.stringify(rule.config),
     });
   }
@@ -848,8 +874,17 @@ export function createNotificationService(
       throw new Error('Channel name is required');
     }
 
+    if (type === 'mqtt' && input.config && 'brokerUrl' in input.config) {
+      // Ignoring it would send the notifications to another broker than the one asked for.
+      throw new Error(
+        'The MQTT broker is set up under Settings → Integrations and not in a destination',
+      );
+    }
+    if (type === 'mqtt' && existing?.config.brokerUrl) throw new Error(UNMIGRATED_MQTT_DESTINATION);
     const config = provider.normalizeConfig(input.config, existing?.config);
-    const validationError = provider.validateConfig(config);
+    const validationError =
+      provider.validateConfig(config) ??
+      (type === 'mqtt' ? options.checkMqttTopic?.(String(config.topic)) : null);
     if (validationError) {
       throw new Error(validationError);
     }
@@ -898,6 +933,10 @@ export function createNotificationService(
       enabled: input.enabled !== false,
       severity: normalizeSeverity(input.severity),
       channel_ids: channelIds,
+      mark_read_on_delivery:
+        typeof input.mark_read_on_delivery === 'boolean'
+          ? input.mark_read_on_delivery
+          : existing?.mark_read_on_delivery === true,
       config: normalizeRuleConfig(type, input.config),
       created_at: createdAt,
       updated_at: new Date().toISOString(),
@@ -1641,6 +1680,21 @@ export function createNotificationService(
     rule?: NotificationDeliveryRuleContext,
   ): Promise<NotificationDeliveryResult> {
     const attemptedAt = new Date().toISOString();
+    const skipIfTurnedOff = (): NotificationDeliveryResult | null => {
+      const error = options.describeTurnedOff?.(channel.type);
+      return error
+        ? {
+            channel_id: channel.id,
+            channel_name: channel.name,
+            channel_type: channel.type,
+            status: 'skipped',
+            attempted_at: attemptedAt,
+            error,
+          }
+        : null;
+    };
+    const skipped = skipIfTurnedOff();
+    if (skipped) return skipped;
     try {
       const provider = getNotificationProvider(channel.type);
       const payload: NotificationProviderPayload = {
@@ -1659,7 +1713,8 @@ export function createNotificationService(
       };
       await provider.send(channel, payload, {
         fetchImpl: options.fetchImpl || outboundGuard.fetch,
-        mqttPublishImpl,
+        publishMqtt: options.publishMqtt,
+        sendTelegram: options.sendTelegram,
         assertHostAllowed: outboundGuard.assertHostAllowed,
         assertUrlAllowed: outboundGuard.assertUrlAllowed,
         lookup: outboundGuard.lookup,
@@ -1674,6 +1729,9 @@ export function createNotificationService(
         attempted_at: attemptedAt,
       };
     } catch (error) {
+      // It may have been turned off while this was sent.
+      const stopped = skipIfTurnedOff();
+      if (stopped) return stopped;
       logNotificationDeliveryFailure(channel, rule, error);
       return {
         channel_id: channel.id,
@@ -1981,6 +2039,7 @@ function normalizeChannelType(value: unknown): NotificationChannelType {
     value === 'gotify' ||
     value === 'email' ||
     value === 'mqtt' ||
+    value === 'telegram' ||
     value === 'webhook'
   )
     return value;

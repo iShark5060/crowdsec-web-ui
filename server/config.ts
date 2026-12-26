@@ -6,6 +6,11 @@ import type { ManagedSettingSource } from '../shared/contracts';
 import { isValidDateFormat, type DateFormat } from '../shared/date-format';
 import { parseDurationMs } from '../shared/duration';
 import { DEFAULT_STATISTICS_SETTINGS, type StatisticsSettings } from '../shared/statistics';
+import {
+  TELEGRAM_BOT_TOKEN_PATTERN,
+  TELEGRAM_DEFAULT_SERVER_URL,
+  type TelegramConfig,
+} from '../shared/telegram';
 export type { DateFormat } from '../shared/date-format';
 import { createCrowdsecAuthConfig, type CrowdsecAuthConfig } from './auth';
 import {
@@ -187,6 +192,7 @@ export interface RuntimeConfig {
   notificationSecretKey?: string;
   notificationAllowPrivateAddresses: boolean;
   notificationDebugPayloads: boolean;
+  telegram: TelegramConfig;
   timeZone: string | null;
   timeFormat: TimeFormat;
   dateFormat: DateFormat;
@@ -649,6 +655,7 @@ function createRuntimeConfigFromEnvironment(env: NodeJS.ProcessEnv): RuntimeConf
       true,
     ),
     notificationDebugPayloads: parseBooleanEnv(env.NOTIFICATION_DEBUG_PAYLOADS, false),
+    telegram: { serverUrl: TELEGRAM_DEFAULT_SERVER_URL, actions: {} },
     timeZone: parseTimeZone(env.TZ),
     timeFormat: parseTimeFormat(resolveRenamedEnv(env, 'TIME_FORMAT', 'CROWDSEC_TIME_FORMAT')),
     dateFormat: parseDateFormat(env.DATE_FORMAT),
@@ -732,6 +739,16 @@ function createRuntimeConfigFromParsedConfig(parsed: ParsedConfigFile): RuntimeC
   runtimeConfig.sqliteJournalSizeLimitBytes = parsed.sqliteJournalSizeLimitBytes;
   runtimeConfig.manualDecisionScenarios = parsed.manualDecisionScenarios;
   runtimeConfig.manualDecisionDefaultDuration = parsed.manualDecisionDefaultDuration;
+  const telegramBotToken = resolveSecretEnv('TELEGRAM_BOT_TOKEN', parsed.environment)?.trim();
+  if (telegramBotToken && !TELEGRAM_BOT_TOKEN_PATTERN.test(telegramBotToken)) {
+    throw new Error(
+      'Configuration error: telegram.botToken is not a valid bot token. Copy it from @BotFather; it looks like 123456789:ABC...',
+    );
+  }
+  runtimeConfig.telegram = {
+    ...parsed.telegram,
+    ...(telegramBotToken ? { botToken: telegramBotToken } : {}),
+  };
   const primaryInstance = parsed.instances[0];
   runtimeConfig.crowdsecUrl = primaryInstance.lapiUrl;
   runtimeConfig.crowdsecAuth =
@@ -770,6 +787,7 @@ function persistConfigEnvironmentOverrides(env: NodeJS.ProcessEnv): boolean {
 }
 
 const SECRET_CONFIG_KEYS = new Set([
+  'botToken',
   'clientSecret',
   'password',
   'secretKey',

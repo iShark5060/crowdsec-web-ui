@@ -1,6 +1,7 @@
 import { expect, test } from 'vitest';
 
 import { SESSION_ROLE_HEADER } from '../../../shared/session-role';
+import { getServerTranslator } from '../../i18n';
 import { createAuthSessionCookie, createController } from './harness';
 
 type Controller = ReturnType<typeof createController>['controller'];
@@ -169,12 +170,16 @@ test('administrators change roles, disable accounts and reset passwords', async 
     jsonRequest(`/users/${operatorId}/password`, 'POST', { password: 'Temporary123' }, adminCookie),
   );
   expect(reset.status).toBe(200);
-  expect(((await reset.json()) as { user: unknown }).user).toMatchObject({ passwordChangeRequired: true });
+  expect(((await reset.json()) as { user: unknown }).user).toMatchObject({
+    passwordChangeRequired: true,
+  });
   expect((await login(controller, 'operator', 'Initial123')).status).toBe(401);
   const resetLogin = await login(controller, 'operator', 'Temporary123');
   expect(resetLogin.status).toBe(200);
   const resetStatus = await controller.fetch(
-    new Request(`${BASE}/status`, { headers: { cookie: resetLogin.headers.get('set-cookie') || '' } }),
+    new Request(`${BASE}/status`, {
+      headers: { cookie: resetLogin.headers.get('set-cookie') || '' },
+    }),
   );
   expect(await resetStatus.json()).toMatchObject({ passwordChangeRequired: true });
 });
@@ -202,7 +207,10 @@ test('administrators reset second factors but cannot change their own account', 
 
   const resetMfa = await controller.fetch(jsonRequest(`/users/${second.id}/reset-mfa`, 'POST', {}, adminCookie));
   expect(resetMfa.status).toBe(200);
-  expect(((await resetMfa.json()) as { user: unknown }).user).toMatchObject({ totpEnabled: false, passkeyCount: 0 });
+  expect(((await resetMfa.json()) as { user: unknown }).user).toMatchObject({
+    totpEnabled: false,
+    passkeyCount: 0,
+  });
   expect(database.listWebAuthnCredentialsByUser(second.id)).toEqual([]);
 
   const selfDelete = await controller.fetch(
@@ -264,6 +272,9 @@ test('OIDC users are listed read-only and can be deleted', async () => {
     .prepare(`INSERT INTO saved_search_filters (id, owner_id, name, query, created_at, updated_at)
     VALUES ('filter-1', ?, 'Mine', 'ip:1.2.3.4', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`)
     .run(oidcUser.id);
+  database.db
+    .prepare("INSERT INTO dismissed_findings VALUES (?, 'all', 'network', 'Example', 1, NULL)")
+    .run(oidcUser.id);
   const oidcCookie = createAuthSessionCookie(database, {
     userId: oidcUser.id,
     username: 'sso-user',
@@ -278,19 +289,27 @@ test('OIDC users are listed read-only and can be deleted', async () => {
     jsonRequest(`/users/${oidcUser.id}`, 'PATCH', { role: 'admin' }, adminCookie),
   );
   expect(roleChange.status).toBe(400);
-  expect(await roleChange.json()).toEqual({ error: 'OIDC users are managed by the identity provider' });
+  expect(await roleChange.json()).toEqual({
+    error: 'OIDC users are managed by the identity provider',
+  });
   const passwordReset = await controller.fetch(
     jsonRequest(`/users/${oidcUser.id}/password`, 'POST', { password: 'Secret123' }, adminCookie),
   );
   expect(passwordReset.status).toBe(400);
 
   const deleted = await controller.fetch(
-    new Request(`${BASE}/users/${oidcUser.id}`, { method: 'DELETE', headers: { cookie: adminCookie } }),
+    new Request(`${BASE}/users/${oidcUser.id}`, {
+      method: 'DELETE',
+      headers: { cookie: adminCookie },
+    }),
   );
   expect(deleted.status).toBe(200);
   expect(database.getAuthUserById(oidcUser.id)).toBeNull();
   expect(
     database.db.prepare('SELECT COUNT(*) AS count FROM saved_search_filters WHERE owner_id = ?').get(oidcUser.id),
+  ).toEqual({ count: 0 });
+  expect(
+    database.db.prepare('SELECT COUNT(*) AS count FROM dismissed_findings WHERE owner_id = ?').get(oidcUser.id),
   ).toEqual({ count: 0 });
 
   const afterDelete = await controller.fetch(
@@ -300,7 +319,9 @@ test('OIDC users are listed read-only and can be deleted', async () => {
 });
 
 test('user management mutations are rejected on read-only instances', async () => {
-  const { controller } = createController({ env: { AUTH_ENABLED: 'true', PERMISSION_READ_ONLY: 'true' } });
+  const { controller } = createController({
+    env: { AUTH_ENABLED: 'true', PERMISSION_READ_ONLY: 'true' },
+  });
   const adminCookie = await setupAdmin(controller);
   expect((await listUsers(controller, adminCookie)).length).toBe(1);
   const created = await controller.fetch(
@@ -324,7 +345,9 @@ test('the new password must differ from the current one', async () => {
     ),
   );
   expect(response.status).toBe(400);
-  expect(await response.json()).toEqual({ error: 'New password must be different from the current password' });
+  expect(await response.json()).toEqual({
+    error: 'New password must be different from the current password',
+  });
 });
 
 test('display preferences are saved per user', async () => {
@@ -362,10 +385,8 @@ test('display preferences are saved per user', async () => {
   expect((await put('metrics-sidebar', { visible: false }, viewerCookie)).status).toBe(200);
   expect((await put('statistics-sidebar', { visible: false }, viewerCookie)).status).toBe(200);
   expect((await put('language', { language: 'de' }, viewerCookie)).status).toBe(200);
-  expect((await put('font', { font: 'inter' }, viewerCookie)).status).toBe(200);
   expect((await put('theme', { theme: 'dark' }, viewerCookie)).status).toBe(200);
   expect((await put('theme', { theme: 'invalid' }, viewerCookie)).status).toBe(400);
-  expect((await put('font', { font: '../evil' }, viewerCookie)).status).toBe(400);
 
   expect(await readConfig(viewerCookie)).toMatchObject({
     allowlists_sidebar_visible: false,
@@ -378,7 +399,7 @@ test('display preferences are saved per user', async () => {
     statistics_sidebar_visible: true,
   });
   expect(await readStatus(viewerCookie)).toMatchObject({
-    preferences: { language: 'de', font: 'inter', theme: 'dark' },
+    preferences: { language: 'de', theme: 'dark' },
   });
   expect(await readStatus(adminCookie)).toMatchObject({ preferences: {} });
   // A read-only user's language does not change the instance-wide notification language.
@@ -386,6 +407,12 @@ test('display preferences are saved per user', async () => {
 
   expect((await put('language', { language: 'fr' }, adminCookie)).status).toBe(200);
   expect(database.getMeta('language')?.value).toBe('fr');
+
+  expect((await put('language', { language: 'pt-PT' }, adminCookie)).status).toBe(200);
+  expect(await readStatus(adminCookie)).toMatchObject({ preferences: { language: 'pt-PT' } });
+  expect(getServerTranslator(database)('server.notifications.ipBan.title', { ruleName: 'SSH' })).toBe(
+    'SSH: IP bloqueado',
+  );
 });
 
 test('sign-in configuration is only returned to administrators', async () => {
@@ -476,7 +503,10 @@ test('passkey-only sign-in keeps an administrator with a passkey', async () => {
     jsonRequest(`/users/${keeperId}`, 'PATCH', { disabled: true }, adminCookie),
     jsonRequest(`/users/${keeperId}`, 'PATCH', { role: 'read-only' }, adminCookie),
     jsonRequest(`/users/${keeperId}/reset-mfa`, 'POST', {}, adminCookie),
-    new Request(`${BASE}/users/${keeperId}`, { method: 'DELETE', headers: { cookie: adminCookie } }),
+    new Request(`${BASE}/users/${keeperId}`, {
+      method: 'DELETE',
+      headers: { cookie: adminCookie },
+    }),
   ];
   for (const request of blocked) {
     const response = await controller.fetch(request);
@@ -498,7 +528,10 @@ test('passkey-only sign-in keeps an administrator with a passkey', async () => {
   });
   const keeperKey = database.listWebAuthnCredentialsByUser(keeperId)[0]!;
   const deleteKey = await controller.fetch(
-    new Request(`${BASE}/passkeys/${keeperKey.id}`, { method: 'DELETE', headers: { cookie: keeperCookie } }),
+    new Request(`${BASE}/passkeys/${keeperKey.id}`, {
+      method: 'DELETE',
+      headers: { cookie: keeperCookie },
+    }),
   );
   expect(deleteKey.status).toBe(400);
 
@@ -568,7 +601,10 @@ test('the user list shows the last completed sign-in and its method', async () =
   const updatedAt = database.getAuthUserByUsername('operator')!.updated_at;
   expect((await login(controller, 'operator', 'Initial123')).status).toBe(200);
   const operator = database.getAuthUserByUsername('operator')!;
-  expect(operator).toMatchObject({ last_login_method: 'password', last_login_at: expect.any(String) });
+  expect(operator).toMatchObject({
+    last_login_method: 'password',
+    last_login_at: expect.any(String),
+  });
   // Signing in does not change the account.
   expect(operator.updated_at).toBe(updatedAt);
 

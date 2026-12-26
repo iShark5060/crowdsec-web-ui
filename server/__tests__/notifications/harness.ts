@@ -93,6 +93,8 @@ export function insertDecision(database: CrowdsecDatabase, decision: AlertDecisi
 
 export function createService(
   options: {
+    describeTurnedOff?: Parameters<typeof createNotificationService>[0]['describeTurnedOff'];
+    publishMqtt?: Parameters<typeof createNotificationService>[0]['publishMqtt'];
     fetchImpl?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
     updateChecker?: () => Promise<UpdateCheckResponse>;
     crowdsecUpdateChecker?: CrowdsecUpdateChecker;
@@ -108,13 +110,20 @@ export function createService(
   const database = options.database ?? createTestDatabase();
   const service = createNotificationService({
     database,
+    describeTurnedOff: options.describeTurnedOff,
+    publishMqtt: options.publishMqtt,
     fetchImpl: options.fetchImpl,
     updateChecker: options.updateChecker,
     crowdsecUpdateChecker: options.crowdsecUpdateChecker,
     getLapiStatus: options.getLapiStatus,
     getLapiStatuses: options.getLapiStatuses,
     lapiInstance: options.lapiInstance,
-    outboundGuard: { assertHostAllowed: async () => {}, assertUrlAllowed: async () => {}, lookup: dns.lookup, fetch },
+    outboundGuard: {
+      assertHostAllowed: async () => {},
+      assertUrlAllowed: async () => {},
+      lookup: dns.lookup,
+      fetch,
+    },
     secretStore: createNotificationSecretStore(),
     debugPayloads: options.debugPayloads,
     instanceAware: options.instanceAware,

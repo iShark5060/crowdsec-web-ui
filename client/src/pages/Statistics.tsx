@@ -12,6 +12,7 @@ import {
   RefreshCw,
   Repeat,
   RotateCcw,
+  Route,
   Server,
   ShieldAlert,
   ShieldCheck,
@@ -38,7 +39,7 @@ import {
   MANUAL_DECISION_LOOKUP_MAX,
 } from '../../../shared/contracts';
 import { formatCustomDate } from '../../../shared/date-format';
-import type { SearchDateRange } from '../../../shared/search';
+import { formatSearchValue, type SearchDateRange } from '../../../shared/search';
 import {
   BOT_DETECTION_SCENARIOS,
   addStatisticsDays,
@@ -80,6 +81,7 @@ import {
   useDateTime,
 } from '../lib/dateTime';
 import { atLeastDecisionDuration } from '../lib/decisionDuration';
+import { useDismissedFindings } from '../lib/dismissedFindings';
 import { useI18n } from '../lib/i18n';
 import { isInBandScenario } from '../lib/inBandScenario';
 import { pendingBanValues } from '../lib/pendingBans';
@@ -535,6 +537,7 @@ export function Statistics() {
   const country = params.get('country');
   const network = params.get('network');
   const target = params.get('target');
+  const endpoint = params.get('endpoint');
   const query = new URLSearchParams({ from, to, instance, simulation, limit });
   if (ip) query.set('ip', ip);
   if (machine) query.set('machine', machine);
@@ -542,6 +545,7 @@ export function Statistics() {
   if (country) query.set('country', country);
   if (network) query.set('network', network);
   if (target) query.set('target', target);
+  if (endpoint) query.set('endpoint', endpoint);
   const queryString = query.toString();
   const requestKey = `${queryString}:${reload}:${archiveChange}`;
   const current = result?.key === requestKey;
@@ -684,6 +688,10 @@ export function Statistics() {
 
   const configuration = config?.statistics ?? data?.configuration;
   const instances = config?.instances || [];
+  // With one visible instance, its own view and the combined one are the same: new dismissals apply to
+  // both, and ones made for that instance while others were visible still hide their findings.
+  const dismissals = useDismissedFindings(instances.length > 1 ? instance : 'all');
+  const dismissalInstance = instances.length === 1 ? instances[0].id : instance;
   // Bans start with the default from Settings; IPs that came back after a remediation and network ranges
   // get a longer one, but never shorter than the default.
   const defaultDuration =
@@ -744,9 +752,11 @@ export function Statistics() {
     simulation: simulationsEnabled ? (simulation as QuickFilterSimulationValue) : 'all',
   };
   const relatedHref = (page: 'alerts' | 'decisions') => {
+    // Endpoints are no search field; alerts are found by the path in their metadata.
+    const text = page === 'alerts' && endpoint ? formatSearchValue(endpoint, true) : '';
     const params = new URLSearchParams({
       instance: relatedInstance,
-      q: mergeStoredQuickFiltersIntoQuery(page, '', relatedQuickFilters),
+      q: mergeStoredQuickFiltersIntoQuery(page, text, relatedQuickFilters),
     });
     if (page === 'decisions') params.set('include_expired', 'true');
     return `/${page}?${params}`;
@@ -967,7 +977,7 @@ export function Statistics() {
     icon: LucideIcon,
     entries: Array<{ label: string; count: number; uniqueIPs?: number }>,
     total: number,
-    kind: 'country' | 'network' | 'target',
+    kind: 'country' | 'network' | 'target' | 'endpoint',
   ) => (
     <StatCard
       key={title}
@@ -1006,6 +1016,9 @@ export function Statistics() {
       }
     />
   );
+
+  // Installations without HTTP services have no endpoints to rank.
+  const showEndpoints = !!data && (data.endpoints.length > 0 || !!endpoint);
 
   // Machines with unchanged alert counts, or none in either period, are not listed.
   const machineChanges = data
@@ -1173,7 +1186,8 @@ export function Statistics() {
     // A machine without alerts may have a stopped agent or broken acquisition.
     data.quietMachines.forEach((row) =>
       findings.push({
-        key: `quiet-${row.value}`,
+        type: 'quiet-machine',
+        subject: row.value,
         severity: 'warning',
         text: t('pages.statistics.findingQuietMachine', {
           machine: machineName(row.value, row.label),
@@ -1194,7 +1208,8 @@ export function Statistics() {
       )
       .forEach((row) =>
         findings.push({
-          key: `unremediated-${row.label}`,
+          type: 'unremediated-scenario',
+          subject: row.label,
           severity: 'warning',
           text: t('pages.statistics.findingUnremediatedScenario', {
             scenario: row.label,
@@ -1216,7 +1231,8 @@ export function Statistics() {
       );
     if (data.totals.returnedAfterRemediation > 0) {
       findings.push({
-        key: 'returned',
+        type: 'returned-ips',
+        subject: '',
         severity: 'warning',
         text: t('pages.statistics.findingReturnedAfterRemediation', {
           count: formatNumber(data.totals.returnedAfterRemediation),
@@ -1241,7 +1257,8 @@ export function Statistics() {
         )
         .forEach((row) =>
           findings.push({
-            key: `spike-${row.value}`,
+            type: 'machine-spike',
+            subject: row.value,
             severity: 'warning',
             text: t('pages.statistics.findingMachineSpike', {
               machine: machineName(row.value, row.label),
@@ -1268,7 +1285,8 @@ export function Statistics() {
       )
       .forEach((row) =>
         findings.push({
-          key: `inband-${row.label}`,
+          type: 'in-band-scenario',
+          subject: row.label,
           severity: 'info',
           text: t(
             row.remediatedIPsAnyScenario > 0
@@ -1296,7 +1314,7 @@ export function Statistics() {
       );
     // Rejected challenge submissions block in-band; their IPs are a gap only while no scenario
     // remediated them, and a warning when the too-many scenarios banned nobody at all.
-    // Filters on an alert's IP, machine, scenario, country, network or target also drop bans of the
+    // Filters on an alert's IP, machine, scenario, country, network, target or endpoint also drop bans of the
     // too-many scenarios raised elsewhere, so a count of zero proves nothing under them.
     const rejected = data.botDetection?.rejected;
     if (
@@ -1305,12 +1323,13 @@ export function Statistics() {
       rejected.alerts >= FINDINGS.inBandAlerts &&
       rejected.remediatedIPsAnyScenario < rejected.uniqueIPs
     ) {
-      const { ip, machine, scenario, country, network, target } = data.filters;
+      const { ip, machine, scenario, country, network, target, endpoint } = data.filters;
       const noBans =
-        !(ip || machine || scenario || country || network || target) &&
+        !(ip || machine || scenario || country || network || target || endpoint) &&
         data.botDetection.bans.remediations === 0;
       findings.push({
-        key: 'bot-detection-rejected',
+        type: noBans ? 'bot-bans-missing' : 'bot-rejected',
+        subject: '',
         severity: noBans ? 'warning' : 'info',
         text: t(
           noBans
@@ -1342,7 +1361,8 @@ export function Statistics() {
         .filter((row) => row.previous === 0)
         .forEach((row) =>
           findings.push({
-            key: `new-${row.label}`,
+            type: 'new-scenario',
+            subject: row.label,
             severity: 'info',
             text: t('pages.statistics.findingNewScenario', {
               scenario: row.label,
@@ -1370,7 +1390,8 @@ export function Statistics() {
       network.uniqueIPs >= FINDINGS.networkIPs
     ) {
       findings.push({
-        key: 'network',
+        type: 'network',
+        subject: network.label,
         severity: 'info',
         text: t('pages.statistics.findingNetwork', {
           network: network.label,
@@ -1392,7 +1413,8 @@ export function Statistics() {
     const scanners = data.attackers.filter((row) => row.machines >= FINDINGS.wideScannerMachines);
     if (scanners.length)
       findings.push({
-        key: 'scanners',
+        type: 'wide-scanners',
+        subject: '',
         severity: 'info',
         text: t('pages.statistics.findingWideScanners', {
           count: scanners.length,
@@ -1665,7 +1687,7 @@ export function Statistics() {
             <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             {t('pages.statistics.rangeHint', { timeZone })}
           </p>
-          {(ip || machine || scenario || country || network || target) && (
+          {(ip || machine || scenario || country || network || target || endpoint) && (
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-gray-100 pt-4 text-sm dark:border-gray-700/50">
               <div className="flex flex-wrap gap-2">
                 {ip && (
@@ -1719,6 +1741,15 @@ export function Statistics() {
                     onClear={() => update({ target: null })}
                   />
                 )}
+                {endpoint && (
+                  <FilterChip
+                    label={endpoint}
+                    clearLabel={t('components.quickFilters.clearSection', {
+                      field: t('pages.statistics.endpoint'),
+                    })}
+                    onClear={() => update({ endpoint: null })}
+                  />
+                )}
               </div>
               <div className="flex flex-wrap gap-2">
                 <Link
@@ -1729,14 +1760,17 @@ export function Statistics() {
                   <ShieldAlert className="h-4 w-4" aria-hidden="true" />
                   {t('pages.dashboard.viewAlerts')}
                 </Link>
-                <Link
-                  className={actionButtonClass}
-                  to={relatedHref('decisions')}
-                  onClick={applyRelatedQuickFilters}
-                >
-                  <Gavel className="h-4 w-4" aria-hidden="true" />
-                  {t('pages.dashboard.viewDecisions')}
-                </Link>
+                {/* Decisions do not record paths, so they cannot be narrowed to an endpoint. */}
+                {!endpoint && (
+                  <Link
+                    className={actionButtonClass}
+                    to={relatedHref('decisions')}
+                    onClick={applyRelatedQuickFilters}
+                  >
+                    <Gavel className="h-4 w-4" aria-hidden="true" />
+                    {t('pages.dashboard.viewDecisions')}
+                  </Link>
+                )}
               </div>
               <span className="text-xs text-gray-500 dark:text-gray-400">
                 {t('pages.statistics.detailsRetention', { days: config?.lookback_days || 7 })}
@@ -1886,6 +1920,9 @@ export function Statistics() {
 
           <StatisticsFindings
             findings={findings}
+            dismissals={dismissals}
+            instance={dismissalInstance}
+            now={now}
             context={{
               ...findingContext,
               archiveKey: `${data.revision}:${data.configuration.settings.retentionDays}`,
@@ -1972,7 +2009,9 @@ export function Statistics() {
           {hasMultipleMachines && rankings('machines')}
 
           <div className="space-y-4">
-            <div className="grid min-w-0 items-start gap-4 md:grid-cols-2 xl:grid-cols-3">
+            <div
+              className={`grid min-w-0 items-start gap-4 md:grid-cols-2 ${showEndpoints ? '' : 'xl:grid-cols-3'}`}
+            >
               {breakdown(
                 t('pages.dashboard.topTargets'),
                 Target,
@@ -1980,6 +2019,14 @@ export function Statistics() {
                 data.totals.alerts,
                 'target',
               )}
+              {showEndpoints &&
+                breakdown(
+                  t('pages.statistics.topEndpoints'),
+                  Route,
+                  data.endpoints,
+                  data.totals.alerts,
+                  'endpoint',
+                )}
               {breakdown(
                 t('pages.dashboard.topCountries'),
                 Globe,

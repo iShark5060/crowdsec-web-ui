@@ -27,7 +27,11 @@ describe('createApp dashboard API', () => {
       database,
       analyticsQueryWorker,
       env: { CROWDSEC_LOOKBACK_PERIOD: '1h' },
-      initialCacheState: { isInitialized: true, isComplete: true, lastUpdate: new Date(now).toISOString() },
+      initialCacheState: {
+        isInitialized: true,
+        isComplete: true,
+        lastUpdate: new Date(now).toISOString(),
+      },
     });
     const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
     try {
@@ -76,7 +80,11 @@ describe('createApp dashboard API', () => {
     vi.setSystemTime(now);
     const { controller, database } = createController({
       env: { CROWDSEC_LOOKBACK_PERIOD: '1h' },
-      initialCacheState: { isInitialized: true, isComplete: true, lastUpdate: new Date(now).toISOString() },
+      initialCacheState: {
+        isInitialized: true,
+        isComplete: true,
+        lastUpdate: new Date(now).toISOString(),
+      },
     });
     try {
       for (const id of [1, 2, 3]) {
@@ -124,7 +132,11 @@ describe('createApp dashboard API', () => {
 
   test('filters cached dashboard alerts by first-class kind', async () => {
     const { controller, database } = createController({
-      initialCacheState: { isInitialized: true, isComplete: true, lastUpdate: new Date().toISOString() },
+      initialCacheState: {
+        isInitialized: true,
+        isComplete: true,
+        lastUpdate: new Date().toISOString(),
+      },
     });
     seedAlert(database, sampleAlert({ id: 1, uuid: 'dashboard-kind-waf', kind: 'waf' }));
     seedAlert(
@@ -311,10 +323,24 @@ describe('createApp dashboard API', () => {
         uuid: 'dashboard-alert-101',
         created_at: createdAt,
         scenario: 'crowdsecurity/ssh-bf',
-        source: { ip: '1.2.3.4', value: '1.2.3.4', cn: 'DE', as_name: 'Hetzner', latitude: 52.52, longitude: 13.405 },
+        source: {
+          ip: '1.2.3.4',
+          value: '1.2.3.4',
+          cn: 'DE',
+          as_name: 'Hetzner',
+          latitude: 52.52,
+          longitude: 13.405,
+        },
         target: 'ssh',
         decisions: [
-          { id: 1010, value: '1.2.3.4', stop_at: stopAt, type: 'ban', origin: 'manual', simulated: false },
+          {
+            id: 1010,
+            value: '1.2.3.4',
+            stop_at: stopAt,
+            type: 'ban',
+            origin: 'manual',
+            simulated: false,
+          },
           {
             id: 1099,
             value: '1.2.3.4',
@@ -331,9 +357,25 @@ describe('createApp dashboard API', () => {
         uuid: 'dashboard-alert-102',
         created_at: createdAt,
         scenario: 'crowdsecurity/http-probing',
-        source: { ip: '9.9.9.9', value: '9.9.9.9', cn: 'DE', as_name: 'OVH', latitude: 52.51, longitude: 13.41 },
+        source: {
+          ip: '9.9.9.9',
+          value: '9.9.9.9',
+          cn: 'DE',
+          as_name: 'OVH',
+          latitude: 52.51,
+          longitude: 13.41,
+        },
         target: 'http',
-        decisions: [{ id: 1020, value: '9.9.9.9', stop_at: stopAt, type: 'ban', origin: 'manual', simulated: false }],
+        decisions: [
+          {
+            id: 1020,
+            value: '9.9.9.9',
+            stop_at: stopAt,
+            type: 'ban',
+            origin: 'manual',
+            simulated: false,
+          },
+        ],
         simulated: false,
       }),
       sampleAlert({
@@ -341,9 +383,25 @@ describe('createApp dashboard API', () => {
         uuid: 'dashboard-alert-103',
         created_at: createdAt,
         scenario: 'crowdsecurity/nginx-bf',
-        source: { ip: '5.6.7.8', value: '5.6.7.8', cn: 'US', as_name: 'AWS', latitude: 37.7749, longitude: -122.4194 },
+        source: {
+          ip: '5.6.7.8',
+          value: '5.6.7.8',
+          cn: 'US',
+          as_name: 'AWS',
+          latitude: 37.7749,
+          longitude: -122.4194,
+        },
         target: 'nginx',
-        decisions: [{ id: 1030, value: '5.6.7.8', stop_at: stopAt, type: 'ban', origin: 'crowdsec', simulated: true }],
+        decisions: [
+          {
+            id: 1030,
+            value: '5.6.7.8',
+            stop_at: stopAt,
+            type: 'ban',
+            origin: 'crowdsec',
+            simulated: true,
+          },
+        ],
         simulated: true,
       }),
     ];
@@ -367,18 +425,34 @@ describe('createApp dashboard API', () => {
     expect(countryResponse.status).toBe(200);
     expect(
       (await countryResponse.json()) as {
-        filteredTotals: { alerts: number; decisions: number; simulatedAlerts: number; simulatedDecisions: number };
+        filteredTotals: {
+          alerts: number;
+          decisions: number;
+          simulatedAlerts: number;
+          simulatedDecisions: number;
+        };
         topCountries: Array<{ countryCode?: string; count: number }>;
-        allCountries: Array<{ countryCode: string; liveDecisionCount?: number; activeLiveDecisionCount?: number }>;
+        allCountries: Array<{
+          countryCode: string;
+          liveDecisionCount?: number;
+          activeLiveDecisionCount?: number;
+        }>;
         attackLocations: Array<{ latitude: number; longitude: number; count: number }>;
-        series: { decisionsHistory: Array<{ count: number }>; activeDecisionsHistory: Array<{ count: number }> };
+        series: {
+          decisionsHistory: Array<{ count: number }>;
+          activeDecisionsHistory: Array<{ count: number }>;
+        };
       },
     ).toEqual(
       expect.objectContaining({
         filteredTotals: { alerts: 2, decisions: 2, simulatedAlerts: 0, simulatedDecisions: 0 },
         topCountries: [expect.objectContaining({ countryCode: 'DE', count: 2 })],
         allCountries: [
-          expect.objectContaining({ countryCode: 'DE', liveDecisionCount: 3, activeLiveDecisionCount: 2 }),
+          expect.objectContaining({
+            countryCode: 'DE',
+            liveDecisionCount: 3,
+            activeLiveDecisionCount: 2,
+          }),
         ],
         attackLocations: [expect.objectContaining({ latitude: 52.515, longitude: 13.4075, count: 2 })],
         series: expect.objectContaining({
@@ -413,7 +487,12 @@ describe('createApp dashboard API', () => {
     );
     expect(
       (await sharedFilterResponse.json()) as {
-        filteredTotals: { alerts: number; decisions: number; simulatedAlerts: number; simulatedDecisions: number };
+        filteredTotals: {
+          alerts: number;
+          decisions: number;
+          simulatedAlerts: number;
+          simulatedDecisions: number;
+        };
         topScenarios: Array<{ label: string; count: number }>;
       },
     ).toEqual(
@@ -431,7 +510,12 @@ describe('createApp dashboard API', () => {
     );
     expect(
       (await simulatedResponse.json()) as {
-        filteredTotals: { alerts: number; decisions: number; simulatedAlerts: number; simulatedDecisions: number };
+        filteredTotals: {
+          alerts: number;
+          decisions: number;
+          simulatedAlerts: number;
+          simulatedDecisions: number;
+        };
       },
     ).toEqual(
       expect.objectContaining({
@@ -473,10 +557,18 @@ describe('createApp dashboard API', () => {
         uuid: `dashboard-machine-${id}`,
         ...machine,
         source: { ip, value: ip, cn: 'DE' },
-        decisions: (sampleAlert().decisions || []).map((decision) => ({ ...decision, id: id * 10, value: ip })),
+        decisions: (sampleAlert().decisions || []).map((decision) => ({
+          ...decision,
+          id: id * 10,
+          value: ip,
+        })),
       });
     const { controller, database } = createController({
-      initialCacheState: { isInitialized: true, isComplete: true, lastUpdate: new Date().toISOString() },
+      initialCacheState: {
+        isInitialized: true,
+        isComplete: true,
+        lastUpdate: new Date().toISOString(),
+      },
     });
     seedAlert(database, machineAlert(801, '192.0.2.1', { machine_id: 'web-01-id', machine_alias: 'web-01' }));
     seedAlert(database, machineAlert(802, '192.0.2.2', { machine_id: 'web-01-id', machine_alias: 'web-01' }));
@@ -504,7 +596,10 @@ describe('createApp dashboard API', () => {
       expect(facetValues).toEqual(expect.arrayContaining(payload.topMachines.map((item) => item.value)));
 
       for (const machine of ['web-01-id', 'web-01']) {
-        const params = new URLSearchParams({ q: `machine=${machine}`, decision_q: `machine=${machine}` });
+        const params = new URLSearchParams({
+          q: `machine=${machine}`,
+          decision_q: `machine=${machine}`,
+        });
         const filteredResponse = await controller.fetch(
           new Request(`http://localhost/crowdsec/api/dashboard/stats?${params.toString()}`),
         );
@@ -539,7 +634,11 @@ describe('createApp dashboard API', () => {
       }),
     ];
     const { controller, database } = createController({
-      initialCacheState: { isInitialized: true, isComplete: true, lastUpdate: new Date().toISOString() },
+      initialCacheState: {
+        isInitialized: true,
+        isComplete: true,
+        lastUpdate: new Date().toISOString(),
+      },
     });
     alerts.forEach((alert) => seedAlert(database, alert));
 
@@ -564,7 +663,11 @@ describe('createApp dashboard API', () => {
       expect(exactAlerts.pagination.total).toBe(1);
       expect(exactAlerts.data.map((alert) => alert.target)).toEqual(['tausend.me']);
 
-      const broadParams = new URLSearchParams({ q: 'target:tausend.me', page: '1', page_size: '10' });
+      const broadParams = new URLSearchParams({
+        q: 'target:tausend.me',
+        page: '1',
+        page_size: '10',
+      });
       const broadAlertsResponse = await controller.fetch(
         new Request(`http://localhost/crowdsec/api/alerts?${broadParams.toString()}`),
       );
@@ -578,7 +681,11 @@ describe('createApp dashboard API', () => {
 
   test('keeps blocklist placeholder sources out of top IPs and IP facets', async () => {
     const { controller, database } = createController({
-      initialCacheState: { isInitialized: true, isComplete: true, lastUpdate: new Date().toISOString() },
+      initialCacheState: {
+        isInitialized: true,
+        isComplete: true,
+        lastUpdate: new Date().toISOString(),
+      },
     });
     seedAlert(database, sampleAlert({ id: 901, uuid: 'dashboard-attacker' }));
     for (const [index, value] of ['192.0.2.10', '192.0.2.11'].entries()) {
@@ -681,7 +788,11 @@ describe('createApp dashboard API', () => {
       ],
     });
     const { controller, database } = createController({
-      initialCacheState: { isInitialized: true, isComplete: true, lastUpdate: new Date().toISOString() },
+      initialCacheState: {
+        isInitialized: true,
+        isComplete: true,
+        lastUpdate: new Date().toISOString(),
+      },
     });
     seedAlert(database, matchingAlert);
     seedAlert(database, globallyPreferredAlert);
@@ -727,7 +838,11 @@ describe('createApp dashboard API', () => {
     vi.setSystemTime(new Date('2026-03-29T05:00:00Z'));
     const { controller, database } = createController({
       env: { TZ: 'Europe/Berlin', CROWDSEC_LOOKBACK_PERIOD: '1d' },
-      initialCacheState: { isInitialized: true, isComplete: true, lastUpdate: new Date().toISOString() },
+      initialCacheState: {
+        isInitialized: true,
+        isComplete: true,
+        lastUpdate: new Date().toISOString(),
+      },
     });
     try {
       // The first two live decisions tie on expiry. ID 10 wins the chart,
@@ -785,7 +900,16 @@ describe('createApp dashboard API', () => {
       id: 104,
       uuid: 'dashboard-expiring-alert',
       created_at: new Date().toISOString(),
-      decisions: [{ id: 1040, value: '1.2.3.4', stop_at: stopAt, type: 'ban', origin: 'crowdsec', simulated: false }],
+      decisions: [
+        {
+          id: 1040,
+          value: '1.2.3.4',
+          stop_at: stopAt,
+          type: 'ban',
+          origin: 'crowdsec',
+          simulated: false,
+        },
+      ],
     });
     const database = new CrowdsecDatabase({ cachePath: path.join(tempDir, 'test.db') });
     const queryWorker = new DatabaseQueryWorker({ dbPath: database.cachePath });
@@ -795,7 +919,11 @@ describe('createApp dashboard API', () => {
       database,
       queryWorker,
       env: { CROWDSEC_REFRESH_INTERVAL: '0', CROWDSEC_LOOKBACK_PERIOD: '1h' },
-      initialCacheState: { isInitialized: true, isComplete: true, lastUpdate: new Date().toISOString() },
+      initialCacheState: {
+        isInitialized: true,
+        isComplete: true,
+        lastUpdate: new Date().toISOString(),
+      },
       fetchResolver: (url) => {
         if (!url.includes('/v1/alerts?')) return undefined;
         return Response.json([alert]);
@@ -1059,7 +1187,11 @@ describe('createApp dashboard API', () => {
     const { controller } = createController({
       database,
       analyticsQueryWorker,
-      initialCacheState: { isInitialized: true, isComplete: true, lastUpdate: new Date().toISOString() },
+      initialCacheState: {
+        isInitialized: true,
+        isComplete: true,
+        lastUpdate: new Date().toISOString(),
+      },
       alertDetailPayload: alertAt(401, '1.1.1.1', 'crowdsecurity/ssh-bf'),
     });
     seedAlert(database, alertAt(401, '1.1.1.1', 'crowdsecurity/ssh-bf'));
@@ -1107,6 +1239,147 @@ describe('createApp dashboard API', () => {
       destroyTempDir();
     }
   });
+
+  test('shared dashboard tables return the same statistics as tables of their own', async () => {
+    const now = Date.now();
+    const hour = 60 * 60 * 1_000;
+    // Several decisions for each address: active ones (all but one a duplicate) and expired ones.
+    const alertAt = (id: number) =>
+      sampleAlert({
+        id,
+        uuid: `dashboard-shared-${id}`,
+        created_at: new Date(now - id * 1_000).toISOString(),
+        scenario: id % 2 ? 'crowdsecurity/ssh-bf' : 'crowdsecurity/nginx-probing',
+        source: {
+          ...sampleAlert().source,
+          ip: `1.1.1.${id % 4}`,
+          value: `1.1.1.${id % 4}`,
+          cn: ['DE', 'US', 'FR', 'NL'][id % 4],
+        },
+        decisions: [1, 2].map((part) => ({
+          id: id * 10 + part,
+          type: 'ban',
+          value: `1.1.1.${id % 4}`,
+          duration: '1h',
+          created_at: new Date(now - id * 1_000).toISOString(),
+          stop_at: new Date(now + (part === 1 ? hour + id * 1_000 : -500)).toISOString(),
+          origin: 'crowdsec',
+          scenario: id % 2 ? 'crowdsecurity/ssh-bf' : 'crowdsecurity/nginx-probing',
+          simulated: id % 5 === 0,
+        })),
+      });
+    const database = new CrowdsecDatabase({ cachePath: path.join(tempDir, 'test.db') });
+    // Several controllers use this database, but the change journal is kept for only one.
+    vi.spyOn(database, 'pruneDashboardRecordChanges').mockImplementation(() => undefined);
+    vi.spyOn(database, 'resetDashboardRecordChanges').mockImplementation(() => undefined);
+    const controllers: Array<ReturnType<typeof createController>['controller']> = [];
+    const open = () => {
+      const analyticsQueryWorker = new DatabaseQueryWorker({ dbPath: database.cachePath });
+      const queries = vi.spyOn(analyticsQueryWorker, 'all');
+      const { controller } = createController({
+        database,
+        analyticsQueryWorker,
+        env: { CROWDSEC_LOOKBACK_PERIOD: '1h' },
+        initialCacheState: {
+          isInitialized: true,
+          isComplete: true,
+          lastUpdate: new Date(now).toISOString(),
+        },
+        alertDetailPayload: alertAt(23),
+      });
+      controllers.push(controller);
+      const remove = async (id: number) => {
+        const response = await controller.fetch(
+          new Request(`http://localhost/crowdsec/api/alerts/${id}`, { method: 'DELETE' }),
+        );
+        expect(response.status).toBe(200);
+      };
+      const stats = async (query: string) => {
+        const response = await controller.fetch(new Request(`http://localhost/crowdsec/api/dashboard/stats${query}`));
+        // oxlint-disable-next-line vitest/valid-expect -- upstream assertion message or pending rejection
+        expect(response.status, query).toBe(200);
+        const body = (await response.json()) as DashboardStatsResponse;
+        // The client looks countries up by code, so their order carries no meaning.
+        body.allCountries.sort((left, right) => (left.countryCode ?? '').localeCompare(right.countryCode ?? ''));
+        return body;
+      };
+      return { stats, remove, queries };
+    };
+    const labels = (queries: ReturnType<typeof open>['queries']) =>
+      queries.mock.calls.map(([, , options]) => options?.label);
+    const requests = [
+      '',
+      '?scenario=crowdsecurity%2Fssh-bf',
+      '?q=nginx',
+      '?decision_q=ssh',
+      '?country=DE',
+      '?simulation=simulated',
+      '?ip=1.1.1.1',
+    ];
+
+    try {
+      for (let id = 1; id <= 24; id += 1) seedAlert(database, alertAt(id));
+      // As of a second ago, so that duplicates which have expired since keep their flag.
+      const refreshedAt = new Date(now - 1_000).toISOString();
+      database.refreshDecisionDuplicateFlags(refreshedAt, true);
+      const duplicates = database.db
+        .prepare(`
+        SELECT stop_at > ? AS active, COUNT(*) AS count FROM decisions WHERE is_duplicate = 1 GROUP BY active ORDER BY active
+      `)
+        .all(new Date(now).toISOString()) as Array<{ active: number; count: number }>;
+      expect(duplicates.map(({ active }) => active)).toEqual([0, 1]);
+
+      // One starts with the unfiltered dashboard and adds the duplicates later;
+      // the other loads everything first and serves the unfiltered one from it.
+      const primariesFirst = open();
+      const completeFirst = open();
+      const expectSame = async () => {
+        const fromPrimaries: DashboardStatsResponse[] = [];
+        for (const query of requests) fromPrimaries.push(await primariesFirst.stats(query));
+        const fromComplete: DashboardStatsResponse[] = [];
+        for (const query of [...requests].reverse()) fromComplete.unshift(await completeFirst.stats(query));
+        const separate: DashboardStatsResponse[] = [];
+        // A controller for each request, so that nothing can be shared.
+        for (const query of requests) separate.push(await open().stats(query));
+        requests.forEach((query, index) => {
+          expect(fromPrimaries[index], `primaries first: ${query}`).toEqual(separate[index]);
+          expect(fromComplete[index], `complete first: ${query}`).toEqual(separate[index]);
+        });
+        return separate;
+      };
+
+      const [before] = await expectSame();
+      expect(before.totals.alerts).toBe(24);
+      expect(labels(completeFirst.queries).filter((label) => label === 'dashboard decision index')).toHaveLength(1);
+      expect(labels(completeFirst.queries).filter((label) => label === 'dashboard alert index')).toHaveLength(1);
+      expect(labels(primariesFirst.queries).filter((label) => label === 'dashboard alert index')).toHaveLength(1);
+
+      // Changes reach shared tables as well: new alerts, a promoted duplicate and an expired primary.
+      primariesFirst.queries.mockClear();
+      completeFirst.queries.mockClear();
+      for (let id = 25; id <= 30; id += 1) seedAlert(database, alertAt(id));
+      database.db.prepare('DELETE FROM decisions WHERE is_duplicate = 0 AND value = ?').run('1.1.1.1');
+      database.db
+        .prepare('UPDATE decisions SET stop_at = ? WHERE is_duplicate = 0 AND value = ?')
+        .run(new Date(now - 1).toISOString(), '1.1.1.2');
+      // Deleting an alert also tells each controller that its data has changed.
+      await primariesFirst.remove(23);
+      await completeFirst.remove(24);
+      database.refreshDecisionDuplicateFlags(refreshedAt, true);
+      const [after] = await expectSame();
+      expect(after.totals.alerts).toBe(28);
+      expect(after.totals.decisions).not.toBe(before.totals.decisions);
+      for (const { queries } of [primariesFirst, completeFirst]) {
+        expect(labels(queries).filter((label) => label === 'dashboard decision delta')).toHaveLength(1);
+        expect(labels(queries).filter((label) => label === 'dashboard alert delta')).toHaveLength(1);
+        expect(labels(queries)).not.toContain('dashboard decision index');
+      }
+    } finally {
+      for (const controller of controllers) controller.stopBackgroundTasks();
+      database.close();
+      destroyTempDir();
+    }
+  }, 30_000);
 
   test('dashboard scenario filters only include exact scenario matches', async () => {
     const envAccessAlert = sampleAlert({
@@ -1369,5 +1642,65 @@ describe('createApp dashboard API', () => {
         expect.objectContaining({ id: 1020, machine: 'machine-2' }),
       ]),
     );
+  });
+
+  test('counts every row when the dashboard tables end exactly on a batch boundary', async () => {
+    const { controller, database } = createController({
+      env: { CROWDSEC_LOOKBACK_PERIOD: '1h' },
+      initialCacheState: {
+        isInitialized: true,
+        isComplete: true,
+        lastUpdate: new Date().toISOString(),
+      },
+    });
+    // Two full batches of 2,000 alerts, and a third, partial batch of decisions.
+    const createdAt = new Date(Date.now() - 60_000).toISOString();
+    const stopAt = new Date(Date.now() + 60 * 60_000).toISOString();
+    database.db.transaction(() => {
+      for (let id = 1; id <= 4_000; id += 1) {
+        database.insertAlert({
+          $id: id,
+          $uuid: `batch-${id}`,
+          $created_at: createdAt,
+          $scenario: 'ssh',
+          $source_ip: '192.0.2.1',
+          $message: '',
+          $raw_data: JSON.stringify({
+            id,
+            created_at: createdAt,
+            scenario: 'ssh',
+            source: { ip: '192.0.2.1', cn: 'DE' },
+          }),
+        });
+      }
+      for (let id = 1; id <= 4_001; id += 1) {
+        const value = `198.51.${id >> 8}.${id & 255}`;
+        database.insertDecision({
+          $id: String(id),
+          $uuid: `batch-${id}`,
+          $alert_id: 1,
+          $created_at: createdAt,
+          $stop_at: stopAt,
+          $value: value,
+          $type: 'ban',
+          $origin: 'crowdsec',
+          $scenario: 'ssh',
+          $raw_data: JSON.stringify({ id, value, country: 'DE' }),
+        });
+      }
+    })();
+
+    try {
+      // The country filter reads every decision candidate and counts them from the table.
+      const response = await controller.fetch(new Request('http://localhost/crowdsec/api/dashboard/stats?country=DE'));
+      expect(response.status).toBe(200);
+      const stats = (await response.json()) as DashboardStatsResponse;
+      expect(stats.totals).toMatchObject({ alerts: 4_000, decisions: 4_001 });
+      expect(stats.topCountries[0]?.count).toBe(4_000);
+    } finally {
+      controller.stopBackgroundTasks();
+      database.close();
+      destroyTempDir();
+    }
   });
 });

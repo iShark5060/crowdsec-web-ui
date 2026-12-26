@@ -597,7 +597,14 @@ export interface UpdateCheckResponse {
   error?: string;
 }
 
-export type NotificationChannelType = 'apprise' | 'ntfy' | 'gotify' | 'email' | 'mqtt' | 'webhook';
+export type NotificationChannelType =
+  | 'apprise'
+  | 'ntfy'
+  | 'gotify'
+  | 'telegram'
+  | 'email'
+  | 'mqtt'
+  | 'webhook';
 export type NotificationRuleType =
   | 'alert-spike'
   | 'alert-threshold'
@@ -688,6 +695,8 @@ export interface NotificationRule {
   enabled: boolean;
   severity: NotificationSeverity;
   channel_ids: string[];
+  /** Saves notifications as already read when every attempted delivery succeeded. */
+  mark_read_on_delivery: boolean;
   config: NotificationRuleConfig;
   created_at: string;
   updated_at: string;
@@ -736,6 +745,8 @@ export interface NotificationListResponse extends PaginatedResponse<Notification
 
 export interface NotificationSettingsResponse {
   channels: NotificationChannel[];
+  /** Destination types whose integration is turned off in Settings, so that nothing is sent to them. */
+  turned_off_types: NotificationChannelType[];
   rules: NotificationRule[];
 }
 
@@ -752,6 +763,8 @@ export interface UpsertNotificationRuleRequest {
   enabled: boolean;
   severity: NotificationSeverity;
   channel_ids: string[];
+  /** Omitted: an update keeps the saved value, a new rule starts with false. */
+  mark_read_on_delivery?: boolean;
   config: NotificationRuleConfig;
 }
 

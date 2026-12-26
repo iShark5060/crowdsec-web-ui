@@ -17,6 +17,7 @@ import type {
   LapiHealthSync,
   LapiStatus,
   SyncStatus,
+  UpdateCheckResponse,
 } from '../shared/contracts';
 import { resolveMachineName } from '../shared/machine';
 import { collectDistinctOrigins, normalizeOrigin } from '../shared/origin';
@@ -26,6 +27,8 @@ import {
   getSearchFacetSelection,
   removeSearchField,
   serializeSearchNode,
+  type SearchNode,
+  type SearchParseError,
 } from '../shared/search';
 import { isUnspecifiedAddress } from '../shared/source';
 import { createDashboardAuth } from './app-auth';
@@ -57,8 +60,10 @@ import {
   topDashboardEntries,
 } from './app/dashboard-stats';
 import { createDeletionService } from './app/deletion-service';
+import { registerDismissedFindingRoutes } from './app/dismissed-findings';
 import { registerExportRoutes } from './app/export-routes';
 import { registerExternalLinkRoutes } from './app/external-links';
+import { registerFilteredExportRoutes } from './app/filtered-export-routes';
 import { lapiConnectionStatus, registerHealthRoutes } from './app/health-routes';
 import { createInstanceAccess } from './app/instance-access';
 import { createMapLayerService, registerMapLayerRoutes } from './app/map-layers';
@@ -175,25 +180,36 @@ import {
   fetchCrowdsecMetricsSamples,
   summarizeCrowdsecMetrics,
 } from './metrics';
+import type { MqttOpen } from './mqtt/client';
+import { registerMqttRoutes } from './mqtt/routes';
+import { createMqttService } from './mqtt/service';
 import {
   ALERT_RECORD_COLUMNS,
   DECISION_RECORD_COLUMNS,
   alertFromRow,
   alertMetadataFingerprint,
   decisionFromRow,
+  type NormalizedAlertRow,
+  type NormalizedDecisionRow,
 } from './normalized-record';
 import { createNotificationService } from './notifications';
 import {
   LEGACY_LAPI_OUTAGE_INCIDENT_KEY,
   lapiOutageIncidentKey,
 } from './notifications/incident-keys';
-import type { MqttPublishConfig } from './notifications/mqtt-client';
 import { createNotificationOutboundGuard } from './notifications/outbound-guard';
 import { createNotificationSecretStore } from './notifications/secret-store';
 import { PublishedRevisionLock } from './published-revision-lock';
 import { DatabaseQueryWorker, QueryWorkerTimeoutError } from './query-worker-client';
 import { StatisticsService } from './statistics-service';
-import { DatabaseSyncWorker } from './sync-worker-client';
+import {
+  DatabaseSyncWorker,
+  type AlertDecisionComparison,
+  type AlertDecisionComparisonResult,
+  type SyncAlertMutation,
+} from './sync-worker-client';
+import { registerTelegramRoutes } from './telegram/routes';
+import { createTelegramService } from './telegram/service';
 import { createUpdateChecker, type UpdateCheckOverrides, type UpdateChecker } from './update-check';
 import {
   getAlertSourceValue,
@@ -211,6 +227,13 @@ import { parseGoDuration, toDuration } from './utils/duration';
 type HonoContext = any;
 type HonoNext = any;
 type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+type AnyError = Error & {
+  code?: string;
+  response?: { data?: unknown; status: number };
+  request?: unknown;
+  helpLink?: string;
+  helpText?: string;
+};
 
 const COMMON_FACET_FIELDS = [
   'id',
@@ -233,7 +256,9 @@ const DECISION_FACET_FIELDS = [
   'action',
   'status',
 ] as const;
+const FACET_DEFAULT_LIMIT = 10;
 const FACET_MAX_LIMIT = 50;
+const FACET_MAX_OFFSET = 500;
 const FACET_CACHE_MAX_ENTRIES = 256;
 
 export interface CreateAppOptions {
@@ -247,7 +272,7 @@ export interface CreateAppOptions {
   crowdsecUpdateChecker?: CrowdsecUpdateChecker;
   notificationFetchImpl?: FetchLike;
   metricsFetchImpl?: FetchLike;
-  mqttPublishImpl?: (config: MqttPublishConfig, payload: string) => Promise<void>;
+  mqttOpen?: MqttOpen;
   initialCacheState?: Partial<CacheState>;
   rootRedirectPath?: string;
   queryWorker?: DatabaseQueryWorker;
@@ -308,6 +333,11 @@ interface CacheState {
   isInitialized: boolean;
   isComplete: boolean;
   lastUpdate: string | null;
+}
+
+interface UpdateCache {
+  lastCheck: number;
+  data: UpdateCheckResponse | null;
 }
 
 interface SyncHistorySummary {
@@ -616,11 +646,17 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     locationResolver: attackLocationResolver,
   });
   const notificationService = createNotificationService({
+    sendTelegram: (notification) => telegramService.sendNotification(notification),
+    publishMqtt: (message) => mqttService.publish(message),
+    checkMqttTopic: (topic) => mqttService.checkNotificationTopic(topic),
+    describeTurnedOff: (type) => {
+      if (type === 'telegram') return telegramService.describeTurnedOff();
+      return type === 'mqtt' ? mqttService.describeTurnedOff() : null;
+    },
     database,
     queryWorker,
     writeDatabase: (operation) => syncWorker.runExclusive(operation),
     fetchImpl: options.notificationFetchImpl,
-    mqttPublishImpl: options.mqttPublishImpl,
     updateChecker: checkForUpdates,
     crowdsecUpdateChecker: checkCrowdsecUpdates,
     getLapiStatus: () => lapiClient.getStatus(),
@@ -663,6 +699,32 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     enabled: config.auditEnabled,
     logFile: config.auditLogFile,
     getActor: (context) => dashboardAuth.getSession(context),
+  });
+  const telegramService = createTelegramService({
+    config,
+    database,
+    secretStore: notificationSecretStore,
+    fetchImpl: options.notificationFetchImpl || notificationOutboundGuard.fetch,
+    auth: dashboardAuth,
+    auditLog,
+    writeDatabase: (operation) => syncWorker.runExclusive(operation),
+    handleRequest: (request, env) => app.fetch(request, env),
+    isValidIpOrRange: (value) => isValidIpOrRange(value),
+  });
+  const mqttService = createMqttService({
+    config,
+    database,
+    secretStore: notificationSecretStore,
+    outboundGuard: notificationOutboundGuard,
+    queryWorker: analyticsQueryWorker,
+    writeDatabase: (operation) => syncWorker.runExclusive(operation),
+    isComplete: (instanceIds) =>
+      cache.isInitialized &&
+      instanceIds.every(
+        (id) => !historicalInstanceSyncPending.has(id) && syncService.isHistoryComplete(id),
+      ),
+    acquireRead: () => acquirePublishedRevisionRead(),
+    open: options.mqttOpen,
   });
 
   const app = new Hono();
@@ -1258,6 +1320,10 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     queryPaginatedAlerts,
     queryAlertSessions,
     queryPaginatedDecisions,
+    queryAlertExportKeys,
+    queryAlertExportBatch,
+    queryDecisionExportIds,
+    queryDecisionExportBatch,
     queryAlertFacet,
     queryDecisionFacet,
     enrichAlertLocations,
@@ -1377,7 +1443,6 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     FACET_MAX_LIMIT,
   });
 
-  // Assigned once after the closures below capture the binding.
   // oxlint-disable-next-line prefer-const
   let syncService: any;
   // Created after the sync service, whose refreshes also refresh cached allowlists.
@@ -1728,6 +1793,26 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     writeDatabase: (operation) => syncWorker.runExclusive(operation),
   });
 
+  registerTelegramRoutes({
+    app,
+    basePath: config.basePath,
+    service: telegramService,
+    database,
+    auth: dashboardAuth,
+    auditLog,
+    ensureCanManageSettings,
+    writeDatabase: (operation) => syncWorker.runExclusive(operation),
+  });
+
+  registerMqttRoutes({
+    app,
+    basePath: config.basePath,
+    service: mqttService,
+    auth: dashboardAuth,
+    auditLog,
+    ensureCanManageSettings,
+  });
+
   registerExternalLinkRoutes({
     app,
     basePath: config.basePath,
@@ -1875,6 +1960,30 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     ensureCanManageSettings,
     acquirePublishedRevisionRead,
   });
+  // Registered before the API routes: `/api/alerts/:id` would match the alert export too.
+  registerFilteredExportRoutes({
+    app,
+    config,
+    auditLog,
+    instanceAccess,
+    ensureAuth,
+    ensurePublishedRevisionRead,
+    acquirePublishedRevisionRead,
+    prepareOnDemandRefresh,
+    prepareReadCache,
+    queryAlertExportKeys,
+    queryAlertExportBatch,
+    queryDecisionExportIds,
+    queryDecisionExportBatch,
+  });
+  registerDismissedFindingRoutes({
+    app,
+    basePath: config.basePath,
+    database,
+    auth: dashboardAuth,
+    instanceAccess,
+    writeDatabase: (operation) => syncWorker.runExclusive(operation),
+  });
   registerStatisticsRoutes({
     app,
     config,
@@ -2017,6 +2126,7 @@ export function createApp(options: CreateAppOptions = {}): AppController {
     `${config.basePath}/assets/*`,
     serveStatic({
       root: distRoot,
+      precompressed: true,
       rewriteRequestPath: (requestPath) =>
         config.basePath ? requestPath.replace(config.basePath, '') : requestPath,
     }),
@@ -2038,6 +2148,7 @@ export function createApp(options: CreateAppOptions = {}): AppController {
       `${config.basePath}${file}`,
       serveStatic({
         root: distRoot,
+        precompressed: true,
         rewriteRequestPath: (requestPath) =>
           config.basePath ? requestPath.replace(config.basePath, '') : requestPath,
       }),
@@ -2386,6 +2497,8 @@ export function createApp(options: CreateAppOptions = {}): AppController {
       pendingAlertDeletionStopped = true;
       stopRefreshScheduler();
       stopHeartbeatScheduler();
+      telegramService.stop();
+      void mqttService.stop();
       clearPendingAlertDeletionTimeout();
       for (const timer of instanceRefreshTimers.values()) clearTimeout(timer);
       instanceRefreshTimers.clear();
@@ -2409,6 +2522,9 @@ export function createApp(options: CreateAppOptions = {}): AppController {
   function startBackgroundTasks(): void {
     if (stopped) return;
     statistics.start();
+    telegramService.start();
+    cacheUpdateListeners.add(mqttService.refresh);
+    mqttService.start();
     if (!lapiClient.hasAuthConfig()) {
       console.warn('Cache initialization skipped - CrowdSec LAPI authentication not configured');
       return;

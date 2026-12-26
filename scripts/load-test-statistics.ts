@@ -26,12 +26,13 @@ type BotDetectionOutcome = 'rejected' | 'flagged';
  * Scenario mix with relative weights. `bans: false` scenarios never receive a
  * decision: AppSec virtual patches block in-band, bot detection alerts on
  * challenge submissions, and the custom scenario is deliberately not covered
- * by a profile (a remediation gap).
+ * by a profile (a remediation gap). HTTP scenarios request some of their `paths`.
  */
 const SCENARIOS: Array<{
   name: string;
   reason: string;
   target: string;
+  paths?: string[];
   weight: number;
   bans: boolean;
   newWithinDays?: number;
@@ -48,6 +49,15 @@ const SCENARIOS: Array<{
     name: 'crowdsecurity/http-probing',
     reason: 'HTTP probing',
     target: 'reverse-proxy',
+    paths: [
+      '/admin',
+      '/login',
+      '/.env',
+      '/phpmyadmin/',
+      '/server-status',
+      '/backup.zip',
+      '/api/v1/users',
+    ],
     weight: 16,
     bans: true,
   },
@@ -62,6 +72,7 @@ const SCENARIOS: Array<{
     name: 'crowdsecurity/http-crawl-non_statics',
     reason: 'Aggressive crawl',
     target: 'reverse-proxy',
+    paths: ['/', '/products', '/search', '/sitemap.xml', '/blog/archive'],
     weight: 7,
     bans: true,
   },
@@ -69,6 +80,7 @@ const SCENARIOS: Array<{
     name: 'crowdsecurity/vpatch-env-access',
     reason: 'AppSec: .env access',
     target: 'appsec',
+    paths: ['/.env', '/.env.production', '/api/.env'],
     weight: 8,
     bans: false,
   },
@@ -76,6 +88,7 @@ const SCENARIOS: Array<{
     name: 'crowdsecurity/vpatch-git-config',
     reason: 'AppSec: .git/config access',
     target: 'appsec',
+    paths: ['/.git/config'],
     weight: 4,
     bans: false,
   },
@@ -83,6 +96,7 @@ const SCENARIOS: Array<{
     name: 'custom/http-admin-probing',
     reason: 'Admin panel probing (no profile)',
     target: 'reverse-proxy',
+    paths: ['/admin', '/wp-admin/', '/administrator/index.php'],
     weight: 5,
     bans: false,
   },
@@ -90,6 +104,11 @@ const SCENARIOS: Array<{
     name: 'crowdsecurity/http-cve-probing',
     reason: 'HTTP CVE probing',
     target: 'app',
+    paths: [
+      '/cgi-bin/luci',
+      '/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php',
+      '/solr/admin/info/system',
+    ],
     weight: 6,
     bans: true,
   },
@@ -97,6 +116,7 @@ const SCENARIOS: Array<{
     name: 'crowdsecurity/http-bad-user-agent',
     reason: 'Bad user agent',
     target: 'reverse-proxy',
+    paths: ['/', '/robots.txt', '/login'],
     weight: 6,
     bans: true,
   },
@@ -104,6 +124,7 @@ const SCENARIOS: Array<{
     name: 'crowdsecurity/nginx-req-limit-exceeded',
     reason: 'HTTP rate limit exceeded',
     target: 'reverse-proxy',
+    paths: ['/api/v1/search', '/login'],
     weight: 6,
     bans: true,
   },
@@ -126,6 +147,7 @@ const SCENARIOS: Array<{
     name: 'crowdsecurity/http-generic-bf',
     reason: 'HTTP login brute force',
     target: 'app',
+    paths: ['/login', '/wp-login.php'],
     weight: 10,
     bans: true,
     newWithinDays: 5,
@@ -134,6 +156,7 @@ const SCENARIOS: Array<{
     name: 'crowdsecurity/vpatch-CVE-2025-29927',
     reason: 'AppSec: Next.js middleware bypass',
     target: 'appsec',
+    paths: ['/dashboard', '/admin'],
     weight: 6,
     bans: false,
     newWithinDays: 5,
@@ -144,6 +167,7 @@ const SCENARIOS: Array<{
     name: 'crowdsecurity/rejected-browser-submission',
     reason: 'AppSec bot detection: rejected challenge',
     target: 'appsec',
+    paths: ['/crowdsec-internal/challenge/submit'],
     weight: 5,
     bans: false,
     newWithinDays: 14,
@@ -153,6 +177,7 @@ const SCENARIOS: Array<{
     name: 'crowdsecurity/suspicious-browser-submission',
     reason: 'AppSec bot detection: flagged challenge',
     target: 'appsec',
+    paths: ['/crowdsec-internal/challenge/submit'],
     weight: 2,
     bans: false,
     newWithinDays: 14,
@@ -248,6 +273,8 @@ export interface StatisticsAlertShape {
   scenario: string;
   reason: string;
   target: string;
+  /** Requested paths of an HTTP alert. */
+  paths?: string[];
   machine: string;
   ip: string;
   country: string;
@@ -281,6 +308,12 @@ function weighted<T extends { weight: number }>(items: T[], value: number): T {
     if (remaining < 0) return item;
   }
   return items[items.length - 1];
+}
+
+/** One to three neighbouring paths, the first ones most often. */
+function requestedPaths(paths: string[], index: number, seed: number): string[] {
+  const first = Math.floor(fraction(index, seed, 151) ** 2 * paths.length);
+  return paths.slice(first, first + 1 + Math.floor(fraction(index, seed, 157) * 3));
 }
 
 function ipv4(value: number): string {
@@ -362,6 +395,7 @@ export function statisticsAlertShape(
     scenario: scenario.name,
     reason: scenario.reason,
     target: scenario.target,
+    ...(scenario.paths ? { paths: requestedPaths(scenario.paths, index, seed) } : {}),
     machine,
     ...source(index, sourceSeed),
     simulated: fraction(index, seed, 113) < 0.05,
@@ -619,6 +653,8 @@ export function seedStatisticsArchive(options: {
             shape.simulated ? 1 : 0,
             shape.eventsCount,
             shape.target,
+            null,
+            shape.paths ?? [],
           ]),
         });
         alerts += 1;

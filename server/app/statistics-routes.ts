@@ -3,6 +3,7 @@ import type { Hono } from 'hono';
 import {
   STATISTICS_DETAIL_MAX,
   STATISTICS_DETAIL_PAGE,
+  STATISTICS_ENDPOINT_LENGTH,
   addStatisticsDays,
   statisticsDay,
   type StatisticsDetailRequest,
@@ -12,6 +13,21 @@ import type { RuntimeConfig } from '../config';
 import type { StatisticsService } from '../statistics-service';
 import { canonicalStatisticsSource } from '../statistics-store';
 import type { InstanceAccess } from './instance-access';
+
+/** Whether `value` is a machine key, `[instance ID, machine ID]`, of a visible instance. */
+export function isMachineKey(value: unknown, visible: string[]): boolean {
+  try {
+    const key = typeof value === 'string' ? JSON.parse(value) : value;
+    return (
+      Array.isArray(key) &&
+      key.length === 2 &&
+      key.every((v) => typeof v === 'string') &&
+      visible.includes(key[0])
+    );
+  } catch {
+    return false;
+  }
+}
 
 export function registerStatisticsRoutes(options: {
   app: Hono;
@@ -60,6 +76,7 @@ export function registerStatisticsRoutes(options: {
       ...(q.country ? { country: q.country.toUpperCase() } : {}),
       ...(q.network ? { network: q.network } : {}),
       ...(q.target ? { target: q.target } : {}),
+      ...(q.endpoint ? { endpoint: q.endpoint } : {}),
     };
     if (
       !date(filters.from) ||
@@ -89,23 +106,12 @@ export function registerStatisticsRoutes(options: {
       if (q[field] !== undefined && (!q[field].trim() || q[field].length > 256))
         return `Invalid ${field}`;
     }
+    if (
+      q.endpoint !== undefined &&
+      (!q.endpoint.startsWith('/') || q.endpoint.length > STATISTICS_ENDPOINT_LENGTH)
+    )
+      return 'Invalid endpoint';
     return filters;
-  };
-  const isMachineKey = (
-    value: unknown,
-    visible: string[] = config.instances.map((i) => i.id),
-  ): boolean => {
-    try {
-      const key = typeof value === 'string' ? JSON.parse(value) : value;
-      return (
-        Array.isArray(key) &&
-        key.length === 2 &&
-        key.every((v) => typeof v === 'string') &&
-        visible.includes(key[0])
-      );
-    } catch {
-      return false;
-    }
   };
   const unavailable = (context: any, error: unknown) => {
     console.warn(

@@ -235,12 +235,21 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
   }
 
   /**
+   * Whether the cache has the whole history of an instance. A later refresh that fails does not change
+   * that. An instance whose history never ran here (a preloaded cache) follows the cache's completeness.
+   */
+  function isHistoryComplete(instanceId: string): boolean {
+    return historyStartedInstances.has(instanceId)
+      ? syncWatermarkEligible.has(instanceId)
+      : cache.isComplete;
+  }
+
+  /**
    * Settles an instance's sync status after a refresh, so health checks and the
    * sync warning see it. A refresh that failed is failed; one that committed its
    * delta but could not reconcile an older window is partial. A clean refresh
    * restores the state of the instance's own history: complete only while that
-   * history is complete. An instance whose history never ran here (a preloaded
-   * cache) follows the cache's completeness.
+   * history is complete.
    */
   function settleRefreshStatus(
     instanceId: string,
@@ -260,10 +269,7 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
       });
       return;
     }
-    const complete = historyStartedInstances.has(instanceId)
-      ? syncWatermarkEligible.has(instanceId)
-      : cache.isComplete;
-    const historyState: SyncState = complete ? 'complete' : 'partial';
+    const historyState: SyncState = isHistoryComplete(instanceId) ? 'complete' : 'partial';
     // An unchanged state keeps the history's own errors, such as its failed windows.
     if (status.state !== historyState)
       Object.assign(status, { state: historyState, errors: [], completedAt });
@@ -1942,7 +1948,8 @@ export function createSyncService(dependencies: SyncServiceDependencies) {
       if (result.errors.length === 0) committedThrough = currentEnd;
 
       currentStart = currentEnd;
-      await delay(100);
+      // Let requests through; the next window is usually already being fetched.
+      await delay(0);
     }
 
     // The chunks above only cover the lookback. Every sync also imports alerts
@@ -3355,6 +3362,7 @@ ${errorSummary}  Status: ${syncSummary.state}
     planDueReconcileWindows,
     recordReconcileWindowSuccess,
     runPlannedReconcileWindows,
+    isHistoryComplete,
     settleRefreshStatus,
     finishReconcilePlan,
     syncHistory,
