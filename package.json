@@ -42,7 +42,7 @@
     "geoip:data": "node scripts/download-ipgeo-data.mjs"
   },
   "dependencies": {
-    "@hono/node-server": "2.1.13",
+    "@hono/node-server": "2.2.0",
     "@simplewebauthn/server": "^14.2.1",
     "@types/sortablejs": "^1.15.9",
     "better-sqlite3": "13.2.0",
