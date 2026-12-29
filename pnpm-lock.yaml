@@ -245,14 +245,14 @@ importers:
         version: 2.9.1
     devDependencies:
       '@fontsource-variable/inter':
-        specifier: ^6.0.0
-        version: 6.0.0
+        specifier: ^6.0.1
+        version: 6.0.1
       '@fontsource-variable/noto-sans-sc':
         specifier: ^6.0.0
         version: 6.0.0
       '@fontsource/ibm-plex-sans':
-        specifier: ^6.0.0
-        version: 6.0.0
+        specifier: ^6.0.1
+        version: 6.0.1
       '@fontsource/ibm-plex-sans-arabic':
         specifier: ^6.0.0
         version: 6.0.0
@@ -570,8 +570,8 @@ packages:
       '@noble/hashes':
         optional: true
 
-  '@fontsource-variable/inter@6.0.0':
-    resolution: {integrity: sha512-sMmOXLk3u91uicB3uoUosbHxmCsVDkUmoLLWerjtW84E7GM7+l7UWnL88QpLGBu+Q+LSVGRUAke1POLzaTCFng==}
+  '@fontsource-variable/inter@6.0.1':
+    resolution: {integrity: sha512-VFakf7imBMTVCdtuReS2pq/Bg7oD+aN6iEl50LgA9Xtw8+IiI94JDRfTNhzbtSrOB5a30GddSB0xLOxqvaa8Hw==}
 
   '@fontsource-variable/noto-sans-sc@6.0.0':
     resolution: {integrity: sha512-7ukq47X81+lp2uwxGYx6dETci1sVB0NifOSPudREu93I00wl4BWDehfxy9s3PKLniLbu/xQefFqWTbbMC8mZrg==}
@@ -588,8 +588,8 @@ packages:
   '@fontsource/ibm-plex-sans-kr@6.0.0':
     resolution: {integrity: sha512-99CiECmFZNjwkyPTil2POasDMgUIKNhWyKi2zH2CtBK4RUAAt320lTI9i0W625cS+Ke/3JJHwh/Onka+macHNw==}
 
-  '@fontsource/ibm-plex-sans@6.0.0':
-    resolution: {integrity: sha512-L8r1xxGj/CtzvHP8wpyJlubDdzG34PE1cK9gjxedSpHmm1GEqUduYEDMSNCjClqUNqIq3sZil40djT9ZItIB3w==}
+  '@fontsource/ibm-plex-sans@6.0.1':
+    resolution: {integrity: sha512-wTPzf1m8ZlElMjLSAC3MC7pG/uc08PmPVh7GOzvPD7JnzCbquYXCs+UBBN5eFHd603awNg5doO+W9ketYUh6pQ==}
 
   '@hexagon/base64@1.1.28':
     resolution: {integrity: sha512-lhqDEAvWixy3bZ+UOYbPwUbBkwBq5C1LAJ/xPC8Oi+lL54oyakv/npbA0aU2hgCsx/1NUd4IBvV03+aUBWxerw==}
@@ -3395,7 +3395,7 @@ snapshots:
     optionalDependencies:
       '@noble/hashes': 2.5.1
 
-  '@fontsource-variable/inter@6.0.0': {}
+  '@fontsource-variable/inter@6.0.1': {}
 
   '@fontsource-variable/noto-sans-sc@6.0.0': {}
 
@@ -3407,7 +3407,7 @@ snapshots:
 
   '@fontsource/ibm-plex-sans-kr@6.0.0': {}
 
-  '@fontsource/ibm-plex-sans@6.0.0': {}
+  '@fontsource/ibm-plex-sans@6.0.1': {}
 
   '@hexagon/base64@1.1.28': {}
 
