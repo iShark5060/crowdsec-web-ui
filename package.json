@@ -62,9 +62,9 @@
     "yaml": "^2.9.1"
   },
   "devDependencies": {
-    "@fontsource-variable/inter": "^6.0.0",
+    "@fontsource-variable/inter": "^6.0.1",
     "@fontsource-variable/noto-sans-sc": "^6.0.0",
-    "@fontsource/ibm-plex-sans": "^6.0.0",
+    "@fontsource/ibm-plex-sans": "^6.0.1",
     "@fontsource/ibm-plex-sans-arabic": "^6.0.0",
     "@fontsource/ibm-plex-sans-devanagari": "^6.0.0",
     "@fontsource/ibm-plex-sans-jp": "^6.0.0",
