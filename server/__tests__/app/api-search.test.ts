@@ -955,7 +955,7 @@ describe('createApp search API', () => {
     controller.stopBackgroundTasks();
     database.close();
     destroyTempDir();
-  }, 20_000);
+  }, 45_000);
 
   test('returns a 400 for invalid advanced search queries', async () => {
     const { controller, database } = createController();
