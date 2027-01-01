@@ -245,20 +245,20 @@ importers:
         version: 2.9.1
     devDependencies:
       '@fontsource-variable/inter':
-        specifier: ^6.0.1
-        version: 6.0.1
+        specifier: ^6.0.2
+        version: 6.0.2
       '@fontsource-variable/noto-sans-sc':
         specifier: ^6.0.1
         version: 6.0.1
       '@fontsource/ibm-plex-sans':
+        specifier: ^6.0.2
+        version: 6.0.2
+      '@fontsource/ibm-plex-sans-arabic':
         specifier: ^6.0.1
         version: 6.0.1
-      '@fontsource/ibm-plex-sans-arabic':
-        specifier: ^6.0.0
-        version: 6.0.0
       '@fontsource/ibm-plex-sans-devanagari':
-        specifier: ^6.0.0
-        version: 6.0.0
+        specifier: ^6.0.1
+        version: 6.0.1
       '@fontsource/ibm-plex-sans-jp':
         specifier: ^6.0.1
         version: 6.0.1
@@ -323,8 +323,8 @@ importers:
         specifier: ^31.3.0
         version: 31.3.0(@noble/hashes@2.5.1)
       lucide-react:
-        specifier: ^1.96.0
-        version: 1.96.0(@types/react@19.3.4)(react@19.3.1)
+        specifier: ^1.97.0
+        version: 1.97.0(@types/react@19.3.4)(react@19.3.1)
       oxfmt:
         specifier: 0.85.0
         version: 0.85.0
@@ -570,17 +570,17 @@ packages:
       '@noble/hashes':
         optional: true
 
-  '@fontsource-variable/inter@6.0.1':
-    resolution: {integrity: sha512-VFakf7imBMTVCdtuReS2pq/Bg7oD+aN6iEl50LgA9Xtw8+IiI94JDRfTNhzbtSrOB5a30GddSB0xLOxqvaa8Hw==}
+  '@fontsource-variable/inter@6.0.2':
+    resolution: {integrity: sha512-uAlj+iKhhJb1UCISBoaEvsUrZXHK/ku2MP63EB9jTkODXic6Huob0PSAkXhWLuGEN7Ug5lpjDtGF/T56ku3tNA==}
 
   '@fontsource-variable/noto-sans-sc@6.0.1':
     resolution: {integrity: sha512-r0MRzKz3oF4+Owc1/Pc5mI6H/gMBL/TW8qWmdqhiSPuXmS1F+t4lAz5VpuXD9y/F7BOvqAglnDIK8JY+KOrJlA==}
 
-  '@fontsource/ibm-plex-sans-arabic@6.0.0':
-    resolution: {integrity: sha512-Zo9h8g2axdcdQevHzuIL+cjzl7sZAjUyY/SoYJ/5RhZkvqhA5E1GLGIQyxm+fz3cKG1XizamTOJNUI+rR4GE/w==}
+  '@fontsource/ibm-plex-sans-arabic@6.0.1':
+    resolution: {integrity: sha512-kIe83ObTaSlSRWreIuRfvoOZ9HBltALKYBkKazYFjDkY/fwbtNEleiZ19aHZJwbasw1wL2dEf2yJ5IIPkAImUQ==}
 
-  '@fontsource/ibm-plex-sans-devanagari@6.0.0':
-    resolution: {integrity: sha512-2efdVczRWs2IBUYx3XVBiKWBhM1T3uQVxSi9IWB9QInJBE6qqWIJcjAOZTGVl55B4gQTdLObj4kFDKZiJyAhOA==}
+  '@fontsource/ibm-plex-sans-devanagari@6.0.1':
+    resolution: {integrity: sha512-Sir2Dd6EkdNWdIrS335ekAhg3ecGNU/qO4QLojHnLrX2MYMNaICYU6zorUt2lhqlgyIFGQIeiCOsEJ3vqx7uvw==}
 
   '@fontsource/ibm-plex-sans-jp@6.0.1':
     resolution: {integrity: sha512-NhTnH7kf806/sksMkRudgVdRkuOT927oEoLAgUJNiZ94RIlHZd3sK2jzBmopHBV6yI3mU8dOjI7XM9CwIBj13Q==}
@@ -588,8 +588,8 @@ packages:
   '@fontsource/ibm-plex-sans-kr@6.0.1':
     resolution: {integrity: sha512-i8EP00MtPqJQGi6bUCu4zI02ikwaLwi8F8P84Rja+GAMRAuCM0b8no7rnx2ZFAxzyWEyDb12kS90X0W1xg60lQ==}
 
-  '@fontsource/ibm-plex-sans@6.0.1':
-    resolution: {integrity: sha512-wTPzf1m8ZlElMjLSAC3MC7pG/uc08PmPVh7GOzvPD7JnzCbquYXCs+UBBN5eFHd603awNg5doO+W9ketYUh6pQ==}
+  '@fontsource/ibm-plex-sans@6.0.2':
+    resolution: {integrity: sha512-7s9OscetDjRxhxnKYTVwxU0tWCOy0vIY+NJITU1eKiPfGSNL/LXChlNDi4woQwtAVj8JH7Rl8B1ZAAWP96csNA==}
 
   '@hexagon/base64@1.1.28':
     resolution: {integrity: sha512-lhqDEAvWixy3bZ+UOYbPwUbBkwBq5C1LAJ/xPC8Oi+lL54oyakv/npbA0aU2hgCsx/1NUd4IBvV03+aUBWxerw==}
@@ -2428,8 +2428,8 @@ packages:
     resolution: {integrity: sha512-Heyr7jU6mBSH7OHibrSrq9YqnGbWmIoYpJgGwhht+5bKBRHK1yPNf/OFk+1MnWTewID1IoALBqctcte5zvu/Kw==}
     engines: {node: 20 || >=22}
 
-  lucide-react@1.96.0:
-    resolution: {integrity: sha512-ctA7nWIg+xWPGZZDZbvoQuwelmaE0jFLu4NDujKRCLvIH49gV7K/IC0ed+B45YeKo3Gxkd7cEnbups/9k07hhw==}
+  lucide-react@1.97.0:
+    resolution: {integrity: sha512-2rQUrjTLA4C1kz0u7cG1TqnO01Ys80NhLFv0USPCGLTRc3O4gUkkYuePkyoxC1dxNpx05OiWggv76Wzm1GG5Pw==}
     peerDependencies:
       '@types/react': '*'
       react: ^16.5.1 || ^17.0.0 || ^18.0.0 || ^19.0.0
@@ -3395,19 +3395,19 @@ snapshots:
     optionalDependencies:
       '@noble/hashes': 2.5.1
 
-  '@fontsource-variable/inter@6.0.1': {}
+  '@fontsource-variable/inter@6.0.2': {}
 
   '@fontsource-variable/noto-sans-sc@6.0.1': {}
 
-  '@fontsource/ibm-plex-sans-arabic@6.0.0': {}
+  '@fontsource/ibm-plex-sans-arabic@6.0.1': {}
 
-  '@fontsource/ibm-plex-sans-devanagari@6.0.0': {}
+  '@fontsource/ibm-plex-sans-devanagari@6.0.1': {}
 
   '@fontsource/ibm-plex-sans-jp@6.0.1': {}
 
   '@fontsource/ibm-plex-sans-kr@6.0.1': {}
 
-  '@fontsource/ibm-plex-sans@6.0.1': {}
+  '@fontsource/ibm-plex-sans@6.0.2': {}
 
   '@hexagon/base64@1.1.28': {}
 
@@ -5070,7 +5070,7 @@ snapshots:
 
   lru-cache@11.6.6: {}
 
-  lucide-react@1.96.0(@types/react@19.3.4)(react@19.3.1):
+  lucide-react@1.97.0(@types/react@19.3.4)(react@19.3.1):
     dependencies:
       react: 19.3.1
     optionalDependencies:
