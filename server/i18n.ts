@@ -4,11 +4,13 @@ import en from '../client/src/locales/en.json';
 import es from '../client/src/locales/es.json';
 import fr from '../client/src/locales/fr.json';
 import hi from '../client/src/locales/hi.json';
+import it from '../client/src/locales/it.json';
 import ja from '../client/src/locales/ja.json';
 import ko from '../client/src/locales/ko.json';
 import ptPT from '../client/src/locales/pt-PT.json';
 import pt from '../client/src/locales/pt.json';
 import ru from '../client/src/locales/ru.json';
+import zhTW from '../client/src/locales/zh-TW.json';
 import zh from '../client/src/locales/zh.json';
 import {
   BROWSER_LANGUAGE_SETTING,
@@ -38,12 +40,14 @@ const resources: Record<SupportedServerLanguage, Record<string, string>> = {
   es,
   fr,
   hi,
+  it,
   ja,
   ko,
   pt,
   'pt-PT': ptPT,
   ru,
   zh,
+  'zh-TW': zhTW,
 };
 
 export function getServerLanguage(database: CrowdsecDatabase): SupportedServerLanguage {

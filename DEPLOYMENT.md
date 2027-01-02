@@ -166,12 +166,12 @@ location / {
 
 ## Rootless Image
 
-The regular image starts as root, gives `/app/data` to the `node` user (`1000:1000`) and then drops privileges, so a new bind mount works without preparation. Each release is also published as a rootless image that starts as `1000:1000`, does not contain `gosu`, never changes file ownership, and needs no added capabilities. It meets the Kubernetes Pod Security Standards **restricted** profile.
+The regular image starts as root, gives `/app/data` to the `node` user (`1000:1000`) and then drops privileges, so a new bind mount works without preparation. The Dockerfile also has a `rootless` stage that starts as `1000:1000`, does not contain `gosu`, never changes file ownership, and needs no added capabilities. It meets the Kubernetes Pod Security Standards **restricted** profile. The release workflow does not push that stage. Build it with `docker build --target rootless`.
 
-| Image    | Tags                                                    |
-| -------- | ------------------------------------------------------- |
-| Regular  | `latest`, `<version>`, `dev`                            |
-| Rootless | `latest-rootless`, `<version>-rootless`, `dev-rootless` |
+| Image    | Tags                                             |
+| -------- | ------------------------------------------------ |
+| Regular  | `latest`, `<version>`, `dev`                     |
+| Rootless | `docker build --target rootless` (not published) |
 
 Both run the same application, and the regular image's process runs as `node` as well. The difference is only who prepares the data directory: with the rootless image, a bind-mounted directory must be writable by `1000:1000` before the first start. Otherwise Docker creates it as root and the container exits with `/app/data is not writable`. Named volumes need no preparation.
 
@@ -197,7 +197,7 @@ spec:
       type: RuntimeDefault
   containers:
     - name: crowdsec-web-ui
-      image: ghcr.io/theduffman85/crowdsec-web-ui:latest-rootless
+      image: crowdsec-web-ui:rootless
       securityContext:
         allowPrivilegeEscalation: false
         capabilities:

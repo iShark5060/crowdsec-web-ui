@@ -39,8 +39,16 @@ import {
   addDashboardDecisionFields,
   createDashboardBucketSeries,
   createDashboardDecisionPrimaries,
+  DASHBOARD_TOP_LIST_LIMIT,
   getDashboardBucketKeyFromTimestamp,
 } from './dashboard-stats';
+import { resolveDateRange } from './date-range';
+import {
+  createLookbackCondition,
+  getInstanceLookback,
+  getLongestLookback,
+  getLookbackCutoffs,
+} from './lookback';
 import {
   decisionSearchReadsTableRow,
   isAlertSearchCoveredByFilterIndex,
@@ -122,7 +130,6 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     freeTextSearchCondition,
     getAlertCountIndexHint,
     getDecisionPageIndexHint,
-    getDateFilterBoundary,
     getSearchFacetSelection,
     jsonStringArraySql,
     instanceName,
@@ -137,7 +144,6 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     normalizeDecisionSimulated,
     normalizeOrigin,
     parseRecordExtras,
-    parseSqlSearchDateValue,
     primaryInstance,
     publishCacheUpdate,
     queryWorker,
@@ -205,6 +211,9 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
   const DECISION_LIST_PAGE_WINDOW_CACHE_MAX_ENTRIES = 100;
   const DECISION_LIST_PAGE_WINDOW_PAGES = 20;
   const DASHBOARD_CHANGE_JOURNAL_MAX_ENTRIES = 250_000;
+  // Open dashboards ask again at least with every refresh, so older entries belong to closed ones.
+  const DASHBOARD_CLIENT_TTL_MS = 10 * 60_000;
+  const DASHBOARD_CLIENT_MAX_ENTRIES = 500;
   let activeAlertListQueries = 0;
   let activeDecisionListQueries = 0;
   const activeDashboardStatsResponses = new Map<string, Set<Promise<DashboardStatsResponse>>>();
@@ -215,8 +224,13 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       controller: AbortController;
     }>
   >();
-  const requestedDashboardStatsResponseKeys = new Map<string, string>();
-  const queuedDashboardStatsWarmFilters = new Map<string, DashboardStatsFilters>();
+  /** The statistics each open dashboard asked for last, least recently active first. */
+  const dashboardClientRequests = new Map<
+    string,
+    { responseScopeKey: string; requestKey: string; at: number }
+  >();
+  /** Filters waiting to be built per response scope, keyed by request. */
+  const queuedDashboardStatsWarmFilters = new Map<string, Map<string, DashboardStatsFilters>>();
   const dashboardStatsWarmRunners = new Map<string, Promise<void>>();
 
   /** IDs of the configured instances a query may read: all of them, or those of a limited user. */
@@ -242,6 +256,28 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     const ids = scopedInstanceIds(scopeInstanceIds);
     if (ids.length === 0) where.add('0 = 1');
     else where.add(`${column} IN (${ids.map(() => '?').join(',')})`, ...ids);
+  }
+
+  /** The instances a query reads: the requested one, or every one the user may see. */
+  function queriedInstanceIds(filters: {
+    instanceId: string;
+    scopeInstanceIds?: string[];
+  }): string[] {
+    return filters.instanceId === 'all'
+      ? scopedInstanceIds(filters.scopeInstanceIds)
+      : [filters.instanceId];
+  }
+
+  /** Leaves out rows older than the lookback of their instance. */
+  function addLookback(where: SqlWhere, instanceIds: string[], now = Date.now()): void {
+    const { sql, params } = createLookbackCondition(config, instanceIds, now);
+    where.add(sql, ...params);
+  }
+
+  /** The same, but keeps decisions that are still active. */
+  function addDecisionLookback(where: SqlWhere, instanceIds: string[], now: string): void {
+    const { sql, params } = createLookbackCondition(config, instanceIds, Date.now());
+    where.add(`(${sql}) OR stop_at > ?`, ...params, now);
   }
 
   /**
@@ -393,10 +429,10 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
   function buildAlertListWhere(
     filters: AlertListFilters,
     searchAst: SearchNode | null,
-  ): { baseWhere: SqlWhere; filteredWhere: SqlWhere; listCacheKey: string } {
-    const since = new Date(Date.now() - config.lookbackMs).toISOString();
+  ): { baseWhere: SqlWhere; filteredWhere: SqlWhere; listCacheKey: string; instanceIds: string[] } {
+    const instanceIds = queriedInstanceIds(filters);
     const baseWhere = createSqlWhere();
-    baseWhere.add('created_at >= ?', since);
+    addLookback(baseWhere, instanceIds);
     addInstanceScope(baseWhere, filters.instanceId, filters.scopeInstanceIds);
     if (!config.simulationsEnabled) {
       baseWhere.add('simulated = 0');
@@ -412,6 +448,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     return {
       baseWhere,
       filteredWhere,
+      instanceIds,
       listCacheKey: JSON.stringify({
         filters,
         search: searchAst ? serializeSearchNode(searchAst) : '',
@@ -428,7 +465,10 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
   ): Promise<PaginatedResponse<SlimAlert>> {
     activeAlertListQueries += 1;
     try {
-      const { baseWhere, filteredWhere, listCacheKey } = buildAlertListWhere(filters, searchAst);
+      const { baseWhere, filteredWhere, listCacheKey, instanceIds } = buildAlertListWhere(
+        filters,
+        searchAst,
+      );
       const windowNumber = Math.floor((pageRequest.page - 1) / ALERT_LIST_PAGE_WINDOW_PAGES);
       const windowOffset = windowNumber * ALERT_LIST_PAGE_WINDOW_PAGES * pageRequest.pageSize;
       const windowLimit = ALERT_LIST_PAGE_WINDOW_PAGES * pageRequest.pageSize;
@@ -436,6 +476,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
         listCacheKey,
         baseWhere,
         filteredWhere,
+        instanceIds,
         getAlertCountIndexHint(filters, searchAst, readsWholeCache(filters)),
       );
       const windowPromise = queryAlertPageWindow(
@@ -491,19 +532,26 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     cacheKey: string,
     baseWhere: SqlWhere,
     filteredWhere: SqlWhere,
+    instanceIds: string[],
     filteredIndexHint: AlertCountIndexHint,
   ): Promise<AlertListCounts> {
-    // The first parameter is the moving lookback boundary; oldest_created_at governs its expiry.
-    const baseKey = JSON.stringify([baseWhere.toSql(), ...baseWhere.params.slice(1)]);
+    // Without the parameters: the lookback boundaries among them move, which validUntil accounts for.
+    const baseKey = JSON.stringify([baseWhere.toSql(), instanceIds]);
     const sameQuery =
       baseWhere.toSql() === filteredWhere.toSql() &&
       JSON.stringify(baseWhere.params) === JSON.stringify(filteredWhere.params);
-    const basePromise = cachedAlertCount(baseKey, baseWhere);
+    const basePromise = cachedAlertCount(baseKey, baseWhere, instanceIds);
     const [base, filtered] = await Promise.all([
       basePromise,
       sameQuery
         ? basePromise
-        : cachedAlertCount(cacheKey, filteredWhere, filteredIndexHint, 'filtered alert count'),
+        : cachedAlertCount(
+            cacheKey,
+            filteredWhere,
+            instanceIds,
+            filteredIndexHint,
+            'filtered alert count',
+          ),
     ]);
     return {
       unfilteredTotal: base.count,
@@ -515,6 +563,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
   function cachedAlertCount(
     cacheKey: string,
     where: SqlWhere,
+    instanceIds: string[],
     indexHint: AlertCountIndexHint = '',
     label?: string,
   ) {
@@ -523,11 +572,10 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     if (cached && cached.validUntil > now) return cached.promise;
     if (cached) alertListCountCache.delete(cacheKey);
 
-    const promise = queryAlertCountAndOldest(where, indexHint, label)
-      .then(({ count, oldestCreatedAt }) => {
-        const oldest = Date.parse(oldestCreatedAt ?? '');
-        const validUntil = Number.isFinite(oldest)
-          ? Math.max(Date.now() + 1, oldest + config.lookbackMs)
+    const promise = queryAlertCountAndExpiry(where, instanceIds, indexHint, label)
+      .then(({ count, expiresAt }) => {
+        const validUntil = Number.isFinite(expiresAt)
+          ? Math.max(Date.now() + 1, expiresAt)
           : Number.POSITIVE_INFINITY;
         const entry = alertListCountCache.get(cacheKey);
         if (entry?.promise === promise) entry.validUntil = validUntil;
@@ -544,19 +592,34 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     return promise;
   }
 
-  async function queryAlertCountAndOldest(
+  /** Counts alerts, and tells when the first of them leaves the lookback of its instance. */
+  async function queryAlertCountAndExpiry(
     where: SqlWhere,
+    instanceIds: string[],
     indexHint: AlertCountIndexHint = '',
     label = 'baseline alert count',
-  ): Promise<{ count: number; oldestCreatedAt: string | null }> {
-    const row = await queryWorker.get<{ count: number; oldest_created_at: string | null }>(
-      `SELECT COUNT(*) AS count, MIN(created_at) AS oldest_created_at FROM alerts ${indexHint} ${where.toSql()}`,
-      where.params,
-      { label },
-    );
+  ): Promise<{ count: number; expiresAt: number }> {
+    type CountRow = { instance_id?: string; count: number; oldest_created_at: string | null };
+    const columns = 'COUNT(*) AS count, MIN(created_at) AS oldest_created_at';
+    const from = `FROM alerts ${indexHint} ${where.toSql()}`;
+    const rows = getLookbackCutoffs(config, instanceIds, Date.now()).isMixed
+      ? await queryWorker.all<CountRow>(
+          `SELECT instance_id, ${columns} ${from} GROUP BY instance_id`,
+          where.params,
+          { label },
+        )
+      : [await queryWorker.get<CountRow>(`SELECT ${columns} ${from}`, where.params, { label })];
     return {
-      count: Number(row.count) || 0,
-      oldestCreatedAt: row.oldest_created_at || null,
+      count: rows.reduce((total, row) => total + (Number(row.count) || 0), 0),
+      expiresAt: Math.min(
+        ...rows
+          .map(
+            (row) =>
+              Date.parse(row.oldest_created_at ?? '') +
+              getInstanceLookback(config, row.instance_id ?? instanceIds[0]).ms,
+          )
+          .filter(Number.isFinite),
+      ),
     };
   }
 
@@ -644,11 +707,15 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
   ): Promise<AlertSessionsResponse> {
     activeAlertListQueries += 1;
     try {
-      const { baseWhere, filteredWhere, listCacheKey } = buildAlertListWhere(filters, searchAst);
+      const { baseWhere, filteredWhere, listCacheKey, instanceIds } = buildAlertListWhere(
+        filters,
+        searchAst,
+      );
       const countsPromise = queryAlertListCounts(
         listCacheKey,
         baseWhere,
         filteredWhere,
+        instanceIds,
         getAlertCountIndexHint(filters, searchAst, readsWholeCache(filters)),
       );
       const offset = (pageRequest.page - 1) * pageRequest.pageSize;
@@ -1016,30 +1083,41 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
         now,
         await pickDecisionCandidateSource(filters, searchAst, includeExpired, now),
       );
-      const countCacheKey = includeExpired
-        ? null
-        : JSON.stringify({
-            filters,
-            search: searchAst ? serializeSearchNode(searchAst) : '',
-            simulationsEnabled: config.simulationsEnabled,
-          });
+      const countCacheKey =
+        includeExpired && !filters.expiresWithinMs
+          ? null
+          : JSON.stringify({
+              filters,
+              expiresThrough: query.expiresThrough,
+              search: searchAst ? serializeSearchNode(searchAst) : '',
+              simulationsEnabled: config.simulationsEnabled,
+            });
 
       let counts: { unfilteredTotal: number; total: number };
       let rows: DecisionQueryRow[];
-      if (query.dynamicDedup) {
+      if (query.pageCteSql) {
         const window = await queryDynamicDecisionPageWindow(query, pageRequest, now, countCacheKey);
         const pageIndex = (pageRequest.page - 1) % DECISION_LIST_PAGE_WINDOW_PAGES;
         const pageInternalIds = window.internalIds.slice(
           pageIndex * pageRequest.pageSize,
           (pageIndex + 1) * pageRequest.pageSize,
         );
-        rows = await queryDecisionRowsByInternalIds(pageInternalIds, '0');
+        rows = await queryDecisionRowsByInternalIds(
+          pageInternalIds,
+          query.dynamicDedup ? '0' : '(is_duplicate = 1)',
+          filters,
+        );
         counts = {
           total: window.total,
           unfilteredTotal: window.unfilteredTotal,
         };
       } else {
         const offset = (pageRequest.page - 1) * pageRequest.pageSize;
+        // Without other filters, the first rows in expiry order are the page. Counts and
+        // facets scan the whole range and benefit from the covering index instead.
+        const pageFromSql = query.expiresThrough
+          ? 'decisions AS decisions INDEXED BY idx_decisions_stop_at'
+          : query.fromSql;
         [counts, rows] = await Promise.all([
           queryDecisionListCounts(query, now, countCacheKey),
           queryWorker.all<DecisionQueryRow>(
@@ -1049,9 +1127,9 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
             (SELECT message FROM alerts WHERE alerts.id = decisions.alert_id) AS alert_message,
             (SELECT latitude FROM alerts WHERE alerts.id = decisions.alert_id) AS latitude,
             (SELECT longitude FROM alerts WHERE alerts.id = decisions.alert_id) AS longitude
-          FROM ${query.fromSql}
+          FROM ${pageFromSql}
           ${query.outerWhereSql}
-          ORDER BY decisions.created_at DESC, decisions.id DESC
+          ORDER BY ${query.orderBy}
           LIMIT ? OFFSET ?
         `,
             [...query.params, pageRequest.pageSize, offset],
@@ -1069,6 +1147,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
           total: counts.total,
           total_pages: Math.ceil(counts.total / pageRequest.pageSize),
           unfiltered_total: counts.unfilteredTotal,
+          ...(query.expiresThrough ? { as_of: now } : {}),
         },
         selectable_ids: data
           .filter((decision) => !isDecisionListItemExpired(decision))
@@ -1211,7 +1290,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
   }
 
   /**
-   * The internal IDs of every decision that matches list filters, newest first, with the duplicates
+   * The internal IDs of every decision that matches list filters, in list order, with the duplicates
    * and expired decisions the list would show.
    */
   async function queryDecisionExportIds(
@@ -1235,7 +1314,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       SELECT decisions.id AS id
       FROM ${query.fromSql}
       ${query.outerWhereSql}
-      ORDER BY decisions.created_at DESC, decisions.id DESC
+      ORDER BY ${query.orderBy}
     )
   `,
       query.params,
@@ -1264,14 +1343,13 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
   async function queryDecisionRowsByInternalIds(
     internalIds: string[],
     isDuplicateSql: '0' | '(is_duplicate = 1)',
-    scope?: Pick<DecisionListFilters, 'instanceId' | 'scopeInstanceIds'>,
+    filters: DecisionListFilters,
   ): Promise<DecisionQueryRow[]> {
     if (internalIds.length === 0) return [];
     const where = createSqlWhere();
     where.add(`decisions.id IN (${internalIds.map(() => '?').join(',')})`, ...internalIds);
     // The unary `+` keeps SQLite on the primary key instead of an instance index.
-    if (scope)
-      addInstanceScope(where, scope.instanceId, scope.scopeInstanceIds, '+decisions.instance_id');
+    addInstanceScope(where, filters.instanceId, filters.scopeInstanceIds, '+decisions.instance_id');
     return queryWorker.all<DecisionQueryRow>(
       `
     SELECT ${DECISION_RECORD_COLUMNS}, ${isDuplicateSql} AS is_duplicate,
@@ -1281,7 +1359,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       (SELECT longitude FROM alerts WHERE alerts.id = decisions.alert_id) AS longitude
     FROM decisions AS decisions
     ${where.toSql()}
-    ORDER BY decisions.created_at DESC, decisions.id DESC
+    ORDER BY ${decisionListOrder(filters)}
   `,
       where.params,
     );
@@ -1324,12 +1402,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
         internal_ids_json: string;
       }>(
         `
-      ${query.pageCteSql},
-      filtered_decisions AS MATERIALIZED (
-        SELECT id, created_at, stop_at
-        FROM ranked_filtered_decisions
-        WHERE filtered_duplicate_rank = 1
-      )
+      ${query.pageCteSql}
       SELECT
         (SELECT COUNT(*) FROM filtered_decisions) AS count,
         (SELECT MIN(stop_at) FROM filtered_decisions) AS next_expiration,
@@ -1337,8 +1410,8 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
           SELECT json_group_array(id)
           FROM (
             SELECT id
-            FROM filtered_decisions
-            ORDER BY created_at DESC, id DESC
+            FROM filtered_decisions AS decisions
+            ORDER BY ${query.orderBy}
             LIMIT ? OFFSET ?
           )
         ), '[]') AS internal_ids_json
@@ -1410,11 +1483,17 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
         promise,
       };
       decisionListPageWindowCache.set(windowCacheKey, entry);
-      void promise.then((result) => {
-        if (decisionListPageWindowCache.get(windowCacheKey) === entry) {
-          entry.validUntil = result.validUntil;
-        }
-      });
+      void promise.then(
+        (result) => {
+          if (decisionListPageWindowCache.get(windowCacheKey) === entry) {
+            entry.validUntil = result.validUntil;
+          }
+        },
+        () => {
+          // The caller handles the failure. Without a handler this second branch
+          // would report it as unhandled, which ends the Node process.
+        },
+      );
       trimDecisionListCaches();
     }
     return promise;
@@ -1497,6 +1576,12 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     return includeExpired ? 'planner' : 'active';
   }
 
+  function decisionListOrder(filters: DecisionListFilters): string {
+    return filters.expiresWithinMs
+      ? 'decisions.stop_at ASC, decisions.id DESC'
+      : 'decisions.created_at DESC, decisions.id DESC';
+  }
+
   function buildDecisionListQuery(
     filters: DecisionListFilters,
     searchAst: SearchNode | null,
@@ -1507,20 +1592,23 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     baseWhere: SqlWhere;
     filteredWhere: SqlWhere;
     cteSql: string;
+    /** Set when pages are read from a window of matching IDs; defines `filtered_decisions`. */
     pageCteSql: string;
+    expiresThrough?: string;
     fromSql: string;
     countFromSql: string;
     /** Table the duplicate ranking reads its candidates from. */
     candidatesSql: string;
     outerWhereSql: string;
+    orderBy: string;
     params: unknown[];
     dynamicDedup: boolean;
   } {
-    const since = new Date(Date.now() - config.lookbackMs).toISOString();
     const baseWhere = createSqlWhere();
     addInstanceScope(baseWhere, filters.instanceId, filters.scopeInstanceIds);
-    if (includeExpired) {
-      baseWhere.add('(created_at >= ? OR stop_at > ?)', since, now);
+    const effectiveIncludeExpired = includeExpired && !filters.expiresWithinMs;
+    if (effectiveIncludeExpired) {
+      addDecisionLookback(baseWhere, queriedInstanceIds(filters), now);
     } else {
       baseWhere.add('stop_at > ?', now);
     }
@@ -1530,15 +1618,23 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
 
     const dynamicDedup =
       !filters.showDuplicates &&
-      decisionFiltersCanSplitDuplicateGroup(filters, searchAst, includeExpired);
+      decisionFiltersCanSplitDuplicateGroup(filters, searchAst, effectiveIncludeExpired);
     const filteredWhere = baseWhere.clone();
+    const orderBy = decisionListOrder(filters);
+    // Keep the lower bound exact. New matches enter the window once per minute.
+    const expiresThrough = filters.expiresWithinMs
+      ? new Date(
+          Math.floor(Date.parse(now) / 60_000) * 60_000 + filters.expiresWithinMs,
+        ).toISOString()
+      : undefined;
+    const expirySql = 'stop_at <= ? AND julianday(stop_at) IS NOT NULL';
     const pageIndex = getDecisionPageIndexHint(filters, searchAst);
     let candidatesSql = 'decisions';
     if (dynamicDedup && candidateSource === 'table') {
       candidatesSql = 'decisions NOT INDEXED';
     } else if (
       dynamicDedup &&
-      !includeExpired &&
+      !effectiveIncludeExpired &&
       (candidateSource === 'active' || pageIndex === 'INDEXED BY idx_decisions_duplicate_filters')
     ) {
       // Both flag values must participate in ranking. Listing them lets SQLite
@@ -1554,70 +1650,101 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     }
 
     if (!dynamicDedup) {
+      if (expiresThrough) {
+        filteredWhere.add(expirySql, expiresThrough);
+        // Allow a seek on (is_duplicate, instance_id, stop_at) for both flag values.
+        if (filters.showDuplicates) filteredWhere.add('decisions.is_duplicate IN (0, 1)');
+      }
+      const countFromSql =
+        filters.showDuplicates && !expiresThrough
+          ? 'decisions AS decisions'
+          : 'decisions AS decisions INDEXED BY idx_decisions_duplicate_filters';
+      // Reading in expiry order would look up every row of the window when few match a filter.
+      // The count has to find all matches anyway, so one pass provides the page IDs too.
+      const readsPageWindow =
+        expiresThrough &&
+        (searchAst ||
+          !readsWholeCache(filters) ||
+          filters.simulation !== 'all' ||
+          filters.alertIds.length > 0 ||
+          filters.dateStart ||
+          filters.dateEnd ||
+          filters.ip ||
+          filters.country ||
+          filters.scenario ||
+          filters.as ||
+          filters.target);
       return {
+        expiresThrough,
         baseWhere,
         filteredWhere,
         cteSql: '',
-        pageCteSql: '',
-        fromSql: `decisions AS decisions ${pageIndex}`.trim(),
-        countFromSql: filters.showDuplicates
-          ? 'decisions AS decisions'
-          : 'decisions AS decisions INDEXED BY idx_decisions_duplicate_filters',
+        pageCteSql: readsPageWindow
+          ? `
+        WITH filtered_decisions AS MATERIALIZED (
+          SELECT id, created_at, stop_at FROM ${countFromSql}
+          ${filteredWhere.toSql()}
+        )
+      `
+          : '',
+        fromSql: expiresThrough ? countFromSql : `decisions AS decisions ${pageIndex}`.trim(),
+        countFromSql,
         candidatesSql,
         outerWhereSql: filteredWhere.toSql(),
+        orderBy,
         params: filteredWhere.params,
         dynamicDedup: false,
       };
     }
 
+    // Rank all candidates matching the other filters first. A shorter ban must
+    // not be promoted just because the winning ban ends outside the window.
+    const rankedSql = `
+    WITH ranked_filtered_decisions AS (
+      SELECT id, created_at, stop_at,
+        CASE
+          WHEN stop_at <= ? THEN 1
+          ELSE ROW_NUMBER() OVER (
+            PARTITION BY instance_id, value, simulated
+            ORDER BY
+              stop_at DESC,
+              CASE WHEN id GLOB '[0-9]*' THEN CAST(id AS INTEGER) ELSE -1 END DESC,
+              id DESC
+          )
+        END AS filtered_duplicate_rank
+      FROM ${candidatesSql}
+      ${filteredWhere.toSql()}
+    )
+  `;
+    const preferredWhere = createSqlWhere();
+    preferredWhere.add('filtered_duplicate_rank = 1');
+    if (expiresThrough) preferredWhere.add(expirySql, expiresThrough);
+    const fromSql =
+      'preferred_decisions INNER JOIN decisions AS decisions ON decisions.id = preferred_decisions.ranked_id';
     return {
+      expiresThrough,
       baseWhere,
       filteredWhere,
       cteSql: `
-      WITH ranked_filtered_decisions AS (
-        SELECT decisions.id AS ranked_id,
-          CASE
-            WHEN stop_at <= ? THEN 1
-            ELSE ROW_NUMBER() OVER (
-              PARTITION BY instance_id, value, simulated
-              ORDER BY
-                stop_at DESC,
-                CASE WHEN id GLOB '[0-9]*' THEN CAST(id AS INTEGER) ELSE -1 END DESC,
-                id DESC
-            )
-          END AS filtered_duplicate_rank
-        FROM ${candidatesSql}
-        ${filteredWhere.toSql()}
+      ${rankedSql},
+      preferred_decisions AS (
+        SELECT id AS ranked_id FROM ranked_filtered_decisions
+        ${preferredWhere.toSql()}
       )
     `,
       pageCteSql: `
-      WITH ranked_filtered_decisions AS (
-        SELECT id, created_at, stop_at,
-          CASE
-            WHEN stop_at <= ? THEN 1
-            ELSE ROW_NUMBER() OVER (
-              PARTITION BY instance_id, value, simulated
-              ORDER BY
-                stop_at DESC,
-                CASE WHEN id GLOB '[0-9]*' THEN CAST(id AS INTEGER) ELSE -1 END DESC,
-                id DESC
-            )
-          END AS filtered_duplicate_rank
-        FROM ${candidatesSql}
-        ${filteredWhere.toSql()}
+      ${rankedSql},
+      filtered_decisions AS MATERIALIZED (
+        SELECT id, created_at, stop_at FROM ranked_filtered_decisions
+        ${preferredWhere.toSql()}
       )
     `,
-      fromSql: `
-      ranked_filtered_decisions AS ranked_decisions
-      INNER JOIN decisions AS decisions ON decisions.id = ranked_decisions.ranked_id
-    `.trim(),
-      countFromSql: `
-      ranked_filtered_decisions AS ranked_decisions
-      INNER JOIN decisions AS decisions ON decisions.id = ranked_decisions.ranked_id
-    `.trim(),
+      fromSql,
+      countFromSql: fromSql,
       candidatesSql,
-      outerWhereSql: 'WHERE ranked_decisions.filtered_duplicate_rank = 1',
-      params: [now, ...filteredWhere.params],
+      outerWhereSql: '',
+      orderBy,
+      params: [now, ...filteredWhere.params, ...preferredWhere.params],
       dynamicDedup: true,
     };
   }
@@ -1773,7 +1900,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     };
 
     const alertWhere = createSqlWhere();
-    alertWhere.add('created_at >= ?', new Date(nowTimestamp - config.lookbackMs).toISOString());
+    addLookback(alertWhere, queriedInstanceIds(filters), nowTimestamp);
     addInstanceScope(alertWhere, filters.instanceId, filters.scopeInstanceIds);
     if (!config.simulationsEnabled) {
       alertWhere.add('simulated = 0');
@@ -1918,9 +2045,8 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     const cached = getCachedFacetResponse(cacheKey);
     if (cached) return cached;
 
-    const since = new Date(Date.now() - config.lookbackMs).toISOString();
     const baseWhere = createSqlWhere();
-    baseWhere.add('created_at >= ?', since);
+    addLookback(baseWhere, queriedInstanceIds(effectiveFilters));
     addInstanceScope(baseWhere, effectiveFilters.instanceId, effectiveFilters.scopeInstanceIds);
     if (!config.simulationsEnabled) {
       baseWhere.add('simulated = 0');
@@ -2108,15 +2234,16 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
   ): Promise<FacetResponse> {
     const effectiveFilters = withoutDecisionFacetFilter(filters, request.field);
     const prunedSearchAst = removeSearchField(searchAst, request.field);
-    const effectiveIncludeExpired = includeExpired || request.field === 'status';
+    const now = new Date().toISOString();
+    const effectiveIncludeExpired =
+      !effectiveFilters.expiresWithinMs && (includeExpired || request.field === 'status');
     const cacheKey = facetCacheKey('decisions', request, effectiveFilters, prunedSearchAst, {
       includeExpired: effectiveIncludeExpired,
-      timeBucket: Math.floor(Date.now() / 60_000),
+      timeBucket: Math.floor(Date.parse(now) / 60_000),
     });
     const cached = getCachedFacetResponse(cacheKey);
     if (cached) return cached;
 
-    const now = new Date().toISOString();
     const decisionQuery = buildDecisionListQuery(
       effectiveFilters,
       prunedSearchAst,
@@ -2561,14 +2688,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     if (filters.as) addLike(where, 'LOWER(as_name)', filters.as);
     if (filters.target) addLike(where, 'LOWER(target)', filters.target);
     if (filters.date) where.add("created_at LIKE ? ESCAPE '\\'", `${escapeLike(filters.date)}%`);
-    addDateRangeFilter(
-      where,
-      'created_at',
-      filters.dateStart,
-      filters.dateEnd,
-      filters.timezoneOffsetMinutes,
-      filters.timeZone,
-    );
+    addDateRangeFilter(where, filters);
     addSimulationFilter(where, filters.simulation);
   }
 
@@ -2604,14 +2724,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
         likeParam(filters.target),
       );
     }
-    addDateRangeFilter(
-      where,
-      'created_at',
-      filters.dateStart,
-      filters.dateEnd,
-      filters.timezoneOffsetMinutes,
-      filters.timeZone,
-    );
+    addDateRangeFilter(where, filters);
   }
 
   function addSimulationFilter(where: SqlWhere, filter: string): void {
@@ -2621,47 +2734,16 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
 
   function addDateRangeFilter(
     where: SqlWhere,
-    column: string,
-    dateStart: string,
-    dateEnd: string,
-    timezoneOffsetMinutes: number,
-    timeZone: string | null,
+    filters: AlertListFilters | DecisionListFilters,
   ): void {
-    if (!dateStart && !dateEnd) return;
-    if (dateStart) {
-      const parsedStart = parseSqlSearchDateValue(dateStart, { timezoneOffsetMinutes, timeZone });
-      where.add(
-        `${column} >= ?`,
-        new Date(
-          parsedStart?.start ??
-            getDateFilterBoundary(
-              dateStart,
-              timezoneOffsetMinutes,
-              timeZone,
-              dateStart.includes('T'),
-            ).getTime(),
-        ).toISOString(),
-      );
+    if (!filters.dateStart && !filters.dateEnd) return;
+    const { start, end } = resolveDateRange(filters);
+    if (start > end) {
+      where.add('0 = 1');
+      return;
     }
-    if (dateEnd) {
-      const parsedEnd = parseSqlSearchDateValue(dateEnd, { timezoneOffsetMinutes, timeZone });
-      if (parsedEnd && parsedEnd.precision !== 'instant') {
-        where.add(`${column} < ?`, new Date(parsedEnd.end).toISOString());
-      } else {
-        where.add(
-          `${column} <= ?`,
-          new Date(
-            parsedEnd?.end ??
-              getDateFilterBoundary(
-                dateEnd,
-                timezoneOffsetMinutes,
-                timeZone,
-                dateEnd.includes('T'),
-              ).getTime(),
-          ).toISOString(),
-        );
-      }
-    }
+    if (filters.dateStart) where.add('created_at >= ?', new Date(start).toISOString());
+    if (filters.dateEnd) where.add('created_at <= ?', new Date(end).toISOString());
   }
 
   function compileAlertSearchSql(
@@ -2915,7 +2997,6 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     primaryOnly: boolean,
   ): Promise<DashboardStatsCache> {
     const changePosition = await getDashboardChangePosition();
-    const since = new Date(Date.now() - config.lookbackMs).toISOString();
     const nowIso = new Date().toISOString();
     const otherMode = currentDashboardIndexOfOtherMode(instanceId, primaryOnly, changePosition);
     const reusableAlerts = otherMode?.alerts;
@@ -2948,7 +3029,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       alertRecords = reusableAlerts;
     } else {
       const alertWhere = createSqlWhere();
-      alertWhere.add('created_at >= ?', since);
+      addLookback(alertWhere, dashboardScopeInstanceIds(instanceId));
       addDashboardScope(alertWhere, instanceId);
       if (!config.simulationsEnabled) {
         alertWhere.add('simulated = 0');
@@ -3051,7 +3132,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     }
 
     const decisionWhere = createSqlWhere();
-    decisionWhere.add('(created_at >= ? OR stop_at > ?)', since, nowIso);
+    addDecisionLookback(decisionWhere, dashboardScopeInstanceIds(instanceId), nowIso);
     addDashboardScope(decisionWhere, instanceId);
     if (!config.simulationsEnabled) {
       decisionWhere.add('simulated = 0');
@@ -3272,8 +3353,13 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
           ),
     ]);
 
-    const sinceTimestamp = Date.now() - config.lookbackMs;
     const nowTimestamp = Date.now();
+    const { of: cutoffOf } = getLookbackCutoffs(
+      config,
+      dashboardScopeInstanceIds(instanceId),
+      nowTimestamp,
+    );
+    const staleAlertInstanceId = stale.alerts.column('instanceId');
     const staleAlertTimestamp = stale.alerts.column('timestamp');
     let alertRecords: RecordTable<DashboardAlertStatsRecord>;
     if (reusableAlerts) {
@@ -3281,7 +3367,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     } else if (changedAlerts.length === 0) {
       let anyExpired = false;
       for (let index = 0; index < stale.alerts.length; index += 1) {
-        if (staleAlertTimestamp(index) < sinceTimestamp) {
+        if (staleAlertTimestamp(index) < cutoffOf(staleAlertInstanceId(index))) {
           anyExpired = true;
           break;
         }
@@ -3295,7 +3381,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
         );
         for (let index = 0; index < stale.alerts.length; index += 1) {
           if (index > 0 && index % DASHBOARD_COPY_YIELD_INTERVAL === 0) await delay(0);
-          if (staleAlertTimestamp(index) < sinceTimestamp) continue;
+          if (staleAlertTimestamp(index) < cutoffOf(staleAlertInstanceId(index))) continue;
           alerts.copy(stale.alerts, index);
         }
         alertRecords = alerts.build();
@@ -3310,18 +3396,19 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       const staleAlertInternalId = stale.alerts.column('internalId');
       for (let index = 0; index < stale.alerts.length; index += 1) {
         if (index > 0 && index % DASHBOARD_COPY_YIELD_INTERVAL === 0) await delay(0);
-        if (staleAlertTimestamp(index) < sinceTimestamp) continue;
+        if (staleAlertTimestamp(index) < cutoffOf(staleAlertInstanceId(index))) continue;
         if (changedAlertIds.has(String(staleAlertInternalId(index)))) continue;
         alerts.copy(stale.alerts, index);
       }
       for (const row of changedAlerts) {
-        const record = dashboardAlertRecordFromRow(row, instanceId, sinceTimestamp);
+        const record = dashboardAlertRecordFromRow(row, instanceId, cutoffOf(row.instance_id));
         if (record) alerts.add(record);
       }
       alertRecords = alerts.build();
     }
 
     const staleDecisionStop = stale.decisions.column('stopTimestamp');
+    const staleDecisionInstanceId = stale.decisions.column('instanceId');
     const staleDecisionTimestamp = stale.decisions.column('timestamp');
     const staleDecisionDuplicate = stale.decisions.column('isDuplicate');
     const staleDecisionCountry = stale.decisions.column('country');
@@ -3337,7 +3424,10 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       let anyDropped = false;
       for (let index = 0; index < stale.decisions.length; index += 1) {
         const stopTimestamp = staleDecisionStop(index);
-        if (staleDecisionTimestamp(index) < sinceTimestamp && stopTimestamp <= nowTimestamp) {
+        if (
+          staleDecisionTimestamp(index) < cutoffOf(staleDecisionInstanceId(index)) &&
+          stopTimestamp <= nowTimestamp
+        ) {
           anyDropped = true;
           break;
         }
@@ -3357,7 +3447,10 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
         for (let index = 0; index < stale.decisions.length; index += 1) {
           if (index > 0 && index % DASHBOARD_COPY_YIELD_INTERVAL === 0) await delay(0);
           const stopTimestamp = staleDecisionStop(index);
-          if (staleDecisionTimestamp(index) < sinceTimestamp && stopTimestamp <= nowTimestamp)
+          if (
+            staleDecisionTimestamp(index) < cutoffOf(staleDecisionInstanceId(index)) &&
+            stopTimestamp <= nowTimestamp
+          )
             continue;
           if (dropsDuplicates && stopTimestamp > nowTimestamp && staleDecisionDuplicate(index))
             continue;
@@ -3382,7 +3475,10 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       for (let index = 0; index < stale.decisions.length; index += 1) {
         if (index > 0 && index % DASHBOARD_COPY_YIELD_INTERVAL === 0) await delay(0);
         const stopTimestamp = staleDecisionStop(index);
-        if (staleDecisionTimestamp(index) < sinceTimestamp && stopTimestamp <= nowTimestamp)
+        if (
+          staleDecisionTimestamp(index) < cutoffOf(staleDecisionInstanceId(index)) &&
+          stopTimestamp <= nowTimestamp
+        )
           continue;
         if (dropsDuplicates && stopTimestamp > nowTimestamp && staleDecisionDuplicate(index))
           continue;
@@ -3400,7 +3496,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
           row,
           instanceId,
           dropsDuplicates,
-          sinceTimestamp,
+          cutoffOf(row.instance_id),
           nowTimestamp,
         );
         if (record) {
@@ -3637,12 +3733,32 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     }
   }
 
-  function noteDashboardStatsRequest(filters: DashboardStatsFilters): void {
+  /** Records what a dashboard shows now and cancels builds that no dashboard waits for any more. */
+  function noteDashboardStatsRequest(filters: DashboardStatsFilters, clientKey: string): void {
     const responseScopeKey = getDashboardStatsResponseScopeKey(filters);
-    const requestKey = getDashboardStatsRequestKey(filters);
-    requestedDashboardStatsResponseKeys.set(responseScopeKey, requestKey);
+    const now = Date.now();
+    const left = [dashboardClientRequests.get(clientKey)];
+    dashboardClientRequests.delete(clientKey);
+    dashboardClientRequests.set(clientKey, {
+      responseScopeKey,
+      requestKey: getDashboardStatsRequestKey(filters),
+      at: now,
+    });
+    for (const [key, request] of dashboardClientRequests) {
+      if (
+        dashboardClientRequests.size <= DASHBOARD_CLIENT_MAX_ENTRIES &&
+        now - request.at <= DASHBOARD_CLIENT_TTL_MS
+      )
+        break;
+      dashboardClientRequests.delete(key);
+      left.push(request);
+    }
+    for (const request of left) {
+      if (request) dropQueuedDashboardStatsFilters(request.responseScopeKey, request.requestKey);
+    }
     for (const active of activeDashboardStatsResponseControllers.get(responseScopeKey) || []) {
-      if (active.key !== requestKey) active.controller.abort();
+      if (isDashboardStatsRequestSuperseded(responseScopeKey, active.key))
+        active.controller.abort();
     }
   }
 
@@ -3686,6 +3802,8 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
   }
 
   function isDashboardStatsBuildInProgress(filters: DashboardStatsFilters): boolean {
+    // A finished response is served even while the statistics of another dashboard are built.
+    if (hasCurrentDashboardStatsResponse(filters)) return false;
     const responseScopeKey = getDashboardStatsResponseScopeKey(filters);
     const indexKey = getDashboardStatsCacheKey(
       dashboardIndexScope(filters),
@@ -3705,25 +3823,69 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     );
   }
 
+  function hasCurrentDashboardStatsResponse(filters: DashboardStatsFilters): boolean {
+    const indexKey = getDashboardStatsCacheKey(
+      dashboardIndexScope(filters),
+      dashboardFiltersUseStoredActiveDecisionPrimaries(filters),
+    );
+    const responseCacheKey = getDashboardStatsResponseCacheKey(indexKey, filters);
+    return (
+      state.dashboardStatsCaches.has(indexKey) &&
+      state.dashboardStatsResponseCache.has(responseCacheKey) &&
+      (state.dashboardStatsResponseValidUntil.get(responseCacheKey) || 0) > Date.now()
+    );
+  }
+
+  /** Forgets queued filters that a dashboard left, unless another one shows them. */
+  function dropQueuedDashboardStatsFilters(responseScopeKey: string, requestKey: string): void {
+    for (const request of dashboardClientRequests.values()) {
+      if (request.responseScopeKey === responseScopeKey && request.requestKey === requestKey)
+        return;
+    }
+    const queued = queuedDashboardStatsWarmFilters.get(responseScopeKey);
+    queued?.delete(requestKey);
+    if (queued?.size === 0) queuedDashboardStatsWarmFilters.delete(responseScopeKey);
+  }
+
+  function takeQueuedDashboardStatsFilters(
+    responseScopeKey: string,
+  ): DashboardStatsFilters | undefined {
+    const queued = queuedDashboardStatsWarmFilters.get(responseScopeKey);
+    for (const [requestKey, filters] of queued || []) {
+      queued!.delete(requestKey);
+      if (queued!.size === 0) queuedDashboardStatsWarmFilters.delete(responseScopeKey);
+      if (!isDashboardStatsRequestSuperseded(responseScopeKey, requestKey)) return filters;
+    }
+    return undefined;
+  }
+
   function warmDashboardStatsCache(filters: DashboardStatsFilters): void {
     const responseScopeKey = getDashboardStatsResponseScopeKey(filters);
-    queuedDashboardStatsWarmFilters.set(responseScopeKey, { ...filters });
+    const queued =
+      queuedDashboardStatsWarmFilters.get(responseScopeKey) ||
+      new Map<string, DashboardStatsFilters>();
+    queued.set(getDashboardStatsRequestKey(filters), { ...filters });
+    queuedDashboardStatsWarmFilters.set(responseScopeKey, queued);
     if (dashboardStatsWarmRunners.has(responseScopeKey)) return;
 
     const runner = (async () => {
       while (true) {
-        const activeResponses = activeDashboardStatsResponses.get(responseScopeKey);
-        if (activeResponses?.size) {
-          await Promise.allSettled([...activeResponses]);
-        }
-
-        const nextFilters = queuedDashboardStatsWarmFilters.get(responseScopeKey);
+        const nextFilters = takeQueuedDashboardStatsFilters(responseScopeKey);
         if (!nextFilters) return;
-        queuedDashboardStatsWarmFilters.delete(responseScopeKey);
 
         const primaryOnly = dashboardFiltersUseStoredActiveDecisionPrimaries(nextFilters);
-        const warmingKey = getDashboardStatsCacheKey(dashboardIndexScope(nextFilters), primaryOnly);
         try {
+          // Requests that share an index start their builds once it is ready. Wait for
+          // it first, so that the check below sees them and builds stay one at a time.
+          await getDashboardStatsIndex(dashboardIndexScope(nextFilters), primaryOnly);
+          const activeResponses = activeDashboardStatsResponses.get(responseScopeKey);
+          if (activeResponses?.size) {
+            await Promise.allSettled([...activeResponses]);
+          }
+          const warmingKey = getDashboardStatsCacheKey(
+            dashboardIndexScope(nextFilters),
+            primaryOnly,
+          );
           const response = await buildDashboardStats(nextFilters);
           if (response.pending) continue;
           if (
@@ -3750,7 +3912,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       }
     })().finally(() => {
       dashboardStatsWarmRunners.delete(responseScopeKey);
-      const queuedFilters = queuedDashboardStatsWarmFilters.get(responseScopeKey);
+      const queuedFilters = takeQueuedDashboardStatsFilters(responseScopeKey);
       if (queuedFilters) warmDashboardStatsCache(queuedFilters);
     });
     dashboardStatsWarmRunners.set(responseScopeKey, runner);
@@ -3874,17 +4036,22 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
   ): Promise<DashboardStatsResponse> {
     const responseScopeKey = getDashboardStatsResponseScopeKey(filters);
     const responseRequestKey = getDashboardStatsRequestKey(filters);
-    const isSuperseded = (): boolean => {
-      const requestedKey = requestedDashboardStatsResponseKeys.get(responseScopeKey);
-      return requestedKey !== undefined && requestedKey !== responseRequestKey;
-    };
+    const isSuperseded = (): boolean =>
+      isDashboardStatsRequestSuperseded(responseScopeKey, responseRequestKey);
     if (signal.aborted || isSuperseded()) {
       return createEmptyDashboardStatsResponse({ pending: true });
     }
     const nowTimestamp = Date.now();
-    const sinceTimestamp = nowTimestamp - config.lookbackMs;
+    const queriedIds =
+      filters.instanceId === 'all'
+        ? dashboardScopeInstanceIds(statsIndex.scope)
+        : [filters.instanceId];
+    const lookbackCutoffs = getLookbackCutoffs(config, queriedIds, nowTimestamp);
     let responseValidUntil = nowTimestamp + 60 * 60_000;
-    const lookbackDays = Math.max(1, Math.round(lookbackHours(config.lookbackPeriod) / 24));
+    const lookbackDays = Math.max(
+      1,
+      Math.round(lookbackHours(getLongestLookback(config, queriedIds).period) / 24),
+    );
     const includeTimeBoundary = (timestamp: number) => {
       if (timestamp > nowTimestamp && timestamp < responseValidUntil) {
         responseValidUntil = timestamp;
@@ -3937,17 +4104,18 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       // metadata, without adding those alerts to counts, charts or IP filters.
       const where = createSqlWhere();
       addDashboardScope(where, statsIndex.scope);
-      const since = new Date(sinceTimestamp).toISOString();
-      where.add('created_at < ?', since);
+      const lookback = createLookbackCondition(config, queriedIds, nowTimestamp);
+      where.add('created_at < ?', new Date(lookbackCutoffs.newest).toISOString());
+      if (lookbackCutoffs.isMixed) where.add(`NOT (${lookback.sql})`, ...lookback.params);
       where.add('kind IS NOT NULL');
       where.add(
         `EXISTS (
       SELECT 1 FROM decisions
       WHERE decisions.alert_id = alerts.id
-        AND (decisions.stop_at > ? OR decisions.created_at >= ?)
+        AND (decisions.stop_at > ? OR (${lookback.sql.replaceAll(/\b(created_at|instance_id)\b/g, 'decisions.$1')}))
     )`,
         new Date(nowTimestamp).toISOString(),
-        since,
+        ...lookback.params,
       );
       try {
         const olderAlerts = await analyticsQueryWorker.all<{
@@ -4058,12 +4226,9 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
     const filterAs = filters.as;
     const filterIp = filters.ip;
     const filterTarget = filters.target;
-    const filterDateStart = filters.dateStart;
-    const filterDateEnd = filters.dateEnd;
     const filterSimulation = filters.simulation;
-    const matchesDateKey = (dateTimeKey: string): boolean =>
-      (!filterDateStart || dateTimeKey >= filterDateStart) &&
-      (!filterDateEnd || dateTimeKey <= filterDateEnd);
+    // Filter events at the requested precision, independently of chart granularity.
+    const { start, end } = resolveDateRange(filters);
 
     const alertKindAt = statsIndex.alerts.column('kind');
     const alertIdAt = statsIndex.alerts.column('id');
@@ -4090,8 +4255,9 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       // The same index can serve both filter modes across a moving lookback window.
       // Apply the inclusive SQL cutoff before counting rows or building decision joins.
       const timestamp = alertTimestampAt(index);
-      if (timestamp < sinceTimestamp) continue;
-      includeTimeBoundary(timestamp + config.lookbackMs + 1);
+      const cutoff = lookbackCutoffs.of(alertInstanceIdAt(index));
+      if (timestamp < cutoff) continue;
+      includeTimeBoundary(timestamp + nowTimestamp - cutoff + 1);
       currentAlerts += 1;
       if (dashboardAlertKindByRef) {
         const kind = alertKindAt(index);
@@ -4122,7 +4288,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       if (dashboardSearchPredicate && !dashboardSearchPredicate(index)) continue;
 
       const bucketKey = resolveDashboardBucketKey(timestamp);
-      const matchesFiltered = !dashboardHasDateRange || matchesDateKey(bucketKey);
+      const matchesFiltered = timestamp >= start && timestamp <= end;
 
       if (sliderAlertAccumulator)
         addDashboardAlertBucketsFields(sliderAlertAccumulator, simulated, bucketKey);
@@ -4228,8 +4394,9 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
       if (isActive) {
         includeTimeBoundary(stopTimestamp);
       } else {
-        if (timestamp < sinceTimestamp) continue;
-        includeTimeBoundary(timestamp + config.lookbackMs + 1);
+        const cutoff = lookbackCutoffs.of(decisionInstanceIdAt(index));
+        if (timestamp < cutoff) continue;
+        includeTimeBoundary(timestamp + nowTimestamp - cutoff + 1);
       }
       if (isActive && !useStoredActiveDecisionPrimaries) {
         if (simulated) {
@@ -4270,7 +4437,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
         } else if (!isActive || !decisionDuplicateAt(index)) {
           addDashboardDecisionFields(sliderDecisionAccumulator, simulated, isActive, bucketKey);
         }
-        if (!matchesDateKey(bucketKey)) continue;
+        if (timestamp < start || timestamp > end) continue;
         if (needsAlertIpJoin && (!value || !filteredAlertIps.has(value))) continue;
       }
 
@@ -4383,17 +4550,26 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
         simulatedDecisions: exactListTotals.simulatedDecisions,
       },
       globalTotal,
-      topTargets: topDashboardEntries(filteredAlertAccumulator.targets),
-      topMachines: dashboardMachineList(filteredAlertAccumulator.machines, 10),
-      topCountries: dashboardCountryList(filteredAlertAccumulator.countries, 10),
+      topTargets: topDashboardEntries(filteredAlertAccumulator.targets, DASHBOARD_TOP_LIST_LIMIT),
+      topMachines: dashboardMachineList(
+        filteredAlertAccumulator.machines,
+        DASHBOARD_TOP_LIST_LIMIT,
+      ),
+      topCountries: dashboardCountryList(
+        filteredAlertAccumulator.countries,
+        DASHBOARD_TOP_LIST_LIMIT,
+      ),
       allCountries: dashboardWorldMapData(
         filteredAlertAccumulator.countries,
         filteredDecisionAccumulator.countries,
       ),
       attackLocations,
-      topScenarios: topDashboardEntries(filteredAlertAccumulator.scenarios),
-      topAS: topDashboardEntries(filteredAlertAccumulator.asNames),
-      topIPs: dashboardIpList(filteredAlertAccumulator.ips, 10),
+      topScenarios: topDashboardEntries(
+        filteredAlertAccumulator.scenarios,
+        DASHBOARD_TOP_LIST_LIMIT,
+      ),
+      topAS: topDashboardEntries(filteredAlertAccumulator.asNames, DASHBOARD_TOP_LIST_LIMIT),
+      topIPs: dashboardIpList(filteredAlertAccumulator.ips, DASHBOARD_TOP_LIST_LIMIT),
       series: {
         alertsHistory,
         simulatedAlertsHistory,
@@ -4454,7 +4630,7 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
           .map((id) => state.dashboardStatsScopeVersions.get(id) || 0)
           .join('.')
       : state.dashboardStatsScopeVersions.get(instanceId) || 0;
-    return `${state.dashboardStatsCacheVersion}:${scopeVersion}:${config.lookbackMs}:${config.simulationsEnabled ? 'sim' : 'live'}:${instanceId}:${primaryOnly ? 'primary' : 'dynamic'}`;
+    return `${state.dashboardStatsCacheVersion}:${scopeVersion}:${config.simulationsEnabled ? 'sim' : 'live'}:${instanceId}:${primaryOnly ? 'primary' : 'dynamic'}`;
   }
 
   function getDashboardStatsResponseScopeKey(filters: DashboardStatsFilters): string {
@@ -4466,10 +4642,24 @@ export function createQueryService(dependencies: QueryServiceDependencies) {
   }
 
   function isDashboardStatsResponseSuperseded(filters: DashboardStatsFilters): boolean {
-    const requestedKey = requestedDashboardStatsResponseKeys.get(
+    return isDashboardStatsRequestSuperseded(
       getDashboardStatsResponseScopeKey(filters),
+      getDashboardStatsRequestKey(filters),
     );
-    return requestedKey !== undefined && requestedKey !== getDashboardStatsRequestKey(filters);
+  }
+
+  /** Whether dashboards use this scope, but none of them shows this request any more. */
+  function isDashboardStatsRequestSuperseded(
+    responseScopeKey: string,
+    requestKey: string,
+  ): boolean {
+    let scopeRequested = false;
+    for (const request of dashboardClientRequests.values()) {
+      if (request.responseScopeKey !== responseScopeKey) continue;
+      if (request.requestKey === requestKey) return false;
+      scopeRequested = true;
+    }
+    return scopeRequested;
   }
 
   function invalidateFacetResponses(): void {

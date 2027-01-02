@@ -104,6 +104,7 @@ export function createService(
     debugPayloads?: boolean;
     instanceAware?: boolean;
     instances?: Array<{ id: string; name: string }>;
+    getInstancesSyncedAt?: Parameters<typeof createNotificationService>[0]['getInstancesSyncedAt'];
     database?: CrowdsecDatabase;
   } = {},
 ) {
@@ -128,6 +129,7 @@ export function createService(
     debugPayloads: options.debugPayloads,
     instanceAware: options.instanceAware,
     instances: options.instances,
+    getInstancesSyncedAt: options.getInstancesSyncedAt,
   });
   return { database, service };
 }

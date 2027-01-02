@@ -11,6 +11,8 @@ import { I18nContext } from '../../lib/i18n';
 import { Provide } from '../../test/Provide';
 import { Sidebar } from '../Sidebar';
 
+let ipInspectorEnabled: boolean | undefined = true;
+
 vi.mock('../../contexts/useRefresh', () => ({
   useRefresh: () => ({
     intervalMs: 0,
@@ -19,6 +21,7 @@ vi.mock('../../contexts/useRefresh', () => ({
     lastUpdated: null,
     refreshSignal: 0,
     isSyncing: false,
+    ipInspectorEnabled,
   }),
 }));
 
@@ -81,10 +84,26 @@ describe('Sidebar', () => {
   });
 
   afterEach(() => {
+    ipInspectorEnabled = true;
     vi.useRealTimers();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
   });
+
+  test.each([true, false, undefined])(
+    'shows the IP Inspector link only once it is known to be enabled (%s)',
+    async (enabled) => {
+      ipInspectorEnabled = enabled;
+      vi.mocked(useNotificationUnreadCount).mockReturnValue({
+        unreadCount: 0,
+        setUnreadCount: vi.fn(),
+        refreshUnreadCount: vi.fn(),
+      });
+      renderSidebar();
+      expect(screen.queryAllByRole('link', { name: 'IP Inspector' }).length > 0).toBe(enabled === true);
+      await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    },
+  );
 
   test('leaves room for the default application name at full size', async () => {
     vi.mocked(useNotificationUnreadCount).mockReturnValue({
@@ -345,6 +364,41 @@ describe('Sidebar', () => {
     expect(await screen.findByText('blocklists-mixed')).toBeInTheDocument();
     expect(screen.getByText(/Load test:/)).toBeInTheDocument();
     expect(screen.queryByText('v2026.5.2')).not.toBeInTheDocument();
+  });
+
+  test('keeps the rest of the address when adding the selected instance', async () => {
+    vi.mocked(useNotificationUnreadCount).mockReturnValue({
+      unreadCount: 0,
+      setUnreadCount: vi.fn(),
+      refreshUnreadCount: vi.fn(),
+    });
+    fetchMock.mockImplementation(async (input: string | URL | Request) =>
+      Response.json(
+        String(input).includes('/api/config')
+          ? {
+              instances: [
+                { id: 'primary', name: 'Primary' },
+                { id: 'edge', name: 'Edge' },
+              ],
+            }
+          : {},
+      ),
+    );
+    let address = '';
+    function AddressProbe() {
+      const { pathname, search, hash } = useLocation();
+      address = pathname + search + hash;
+      return null;
+    }
+
+    render(
+      <MemoryRouter initialEntries={['/settings?tab=integrations#cti']}>
+        <AddressProbe />
+        <Sidebar isOpen onClose={vi.fn()} onToggle={vi.fn()} />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(address).toBe('/settings?tab=integrations&instance=all#cti'));
   });
 
   test('replaces the mobile drawer history entry when navigating from it', async () => {

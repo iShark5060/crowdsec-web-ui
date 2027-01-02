@@ -38,12 +38,14 @@ const localeLoaders: Record<SupportedLanguage, () => Promise<{ default: Record<s
     es: () => import('../locales/es.json'),
     fr: () => import('../locales/fr.json'),
     hi: () => import('../locales/hi.json'),
+    it: () => import('../locales/it.json'),
     ja: () => import('../locales/ja.json'),
     ko: () => import('../locales/ko.json'),
     pt: () => import('../locales/pt.json'),
     'pt-PT': () => import('../locales/pt-PT.json'),
     ru: () => import('../locales/ru.json'),
     zh: () => import('../locales/zh.json'),
+    'zh-TW': () => import('../locales/zh-TW.json'),
   };
 const languageResourcePromises = new Map<SupportedLanguage, Promise<void>>();
 

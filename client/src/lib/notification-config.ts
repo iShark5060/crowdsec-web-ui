@@ -1,3 +1,4 @@
+import { discordConfig, validateDiscordConfig } from '../../../shared/discord';
 import { checkMqttTopic } from '../../../shared/mqtt';
 import { TELEGRAM_CHAT_ID_PATTERN } from '../../../shared/telegram';
 import type { AlertMetaValue, NotificationChannelType } from '../types';
@@ -215,6 +216,7 @@ export function defaultChannelConfig(
   if (type === 'email') return defaultEmailConfig() as unknown as Record<string, AlertMetaValue>;
   if (type === 'gotify') return defaultGotifyConfig() as unknown as Record<string, AlertMetaValue>;
   if (type === 'mqtt') return defaultMqttConfig() as unknown as Record<string, AlertMetaValue>;
+  if (type === 'discord') return discordConfig();
   if (type === 'telegram')
     return { telegramChatId: '', telegramTopicId: '', telegramSilent: false };
   if (type === 'webhook')
@@ -404,6 +406,7 @@ export function validateNotificationChannelConfig(
     return null;
   }
 
+  if (type === 'discord') return validateDiscordConfig(config);
   if (type === 'telegram') {
     const telegram = coerceTelegramConfig(config);
     if (!telegram.telegramChatId.trim()) return 'Telegram chat ID is required';

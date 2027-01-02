@@ -461,10 +461,15 @@ export function ActivityBarChart({
     if (!sliderData || sliderData.length === 0) return { startIndex: 0, endIndex: 0 };
     if (!selectedDateRange) return { startIndex: 0, endIndex: sliderData.length - 1 };
 
-    let start = sliderData.findIndex((d) => d.bucketKey >= selectedDateRange.start);
+    // Include partial boundary buckets when the filter and slider use different precisions.
+    let start = sliderData.findIndex(
+      ({ bucketKey }) =>
+        bucketKey >= selectedDateRange.start || selectedDateRange.start.startsWith(bucketKey),
+    );
     let end = -1;
     for (let i = sliderData.length - 1; i >= 0; i--) {
-      if (sliderData[i].bucketKey <= selectedDateRange.end) {
+      const { bucketKey } = sliderData[i];
+      if (bucketKey <= selectedDateRange.end || bucketKey.startsWith(selectedDateRange.end)) {
         end = i;
         break;
       }
@@ -703,25 +708,27 @@ export function ActivityBarChart({
 
   return (
     <Card className="flex h-full flex-col outline-none">
-      <CardHeader className="flex-none">
+      <CardHeader className="activity-header flex-none">
         <div className="flex w-full flex-wrap items-center justify-between gap-2">
           <CardTitle>
             {t('components.dashboardCharts.activityHistory')}
             {showSelectionSummary && (
               <span className="ml-2 text-sm font-normal text-gray-500 dark:text-gray-400">
-                {t(
-                  endIndex === sliderData.length - 1
-                    ? 'components.dashboardCharts.lastRange'
-                    : 'components.dashboardCharts.selectedRange',
-                  {
-                    count: endIndex - startIndex + 1,
-                    unit: t(
-                      granularity === 'day'
-                        ? 'components.dashboardCharts.days'
-                        : 'components.dashboardCharts.hours',
-                    ),
-                  },
-                )}
+                {isCompactSliderSelection
+                  ? sliderStartLabel
+                  : t(
+                      endIndex === sliderData.length - 1
+                        ? 'components.dashboardCharts.lastRange'
+                        : 'components.dashboardCharts.selectedRange',
+                      {
+                        count: endIndex - startIndex + 1,
+                        unit: t(
+                          granularity === 'day'
+                            ? 'components.dashboardCharts.days'
+                            : 'components.dashboardCharts.hours',
+                        ),
+                      },
+                    )}
               </span>
             )}
           </CardTitle>
@@ -784,7 +791,7 @@ export function ActivityBarChart({
           </div>
         </div>
       </CardHeader>
-      <CardContent className="flex min-h-0 flex-1 flex-col gap-2 px-4 pt-3 pb-1 lg:[@media(max-height:900px)]:gap-1 lg:[@media(max-height:900px)]:pt-1">
+      <CardContent className="activity-content flex min-h-0 flex-1 flex-col gap-2 px-4 pt-3 pb-1 lg:[@media(max-height:900px)]:gap-1 lg:[@media(max-height:900px)]:pt-1">
         {children}
         {/* Main Chart Section */}
         <div className="relative min-h-0 flex-1 outline-none">

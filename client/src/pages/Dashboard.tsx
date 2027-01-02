@@ -2,6 +2,8 @@ import {
   ShieldAlert,
   ArrowUpRight,
   CalendarDays,
+  Pencil,
+  Percent,
   Globe,
   Network,
   Crosshair,
@@ -27,6 +29,7 @@ import {
   getSearchDateRange,
   getSearchFacetSelection,
   getSearchHelpDefinition,
+  parseSearchDateValue,
   replaceSearchDateRange,
   replaceSearchFacetSelection,
   serializeSearchNode,
@@ -37,6 +40,7 @@ import {
   type SearchHelpDefinition,
 } from '../../../shared/search';
 import { CollapsibleSearchControls } from '../components/CollapsibleSearchControls';
+import { DashboardGrid } from '../components/DashboardGrid';
 import { HighlightedSearchInput } from '../components/HighlightedSearchInput';
 import {
   QuickFilterDisabledNotice,
@@ -51,8 +55,10 @@ import { StatCard } from '../components/StatCard';
 import { useRefresh } from '../contexts/useRefresh';
 import { fetchDashboardStats, fetchConfig, fetchDashboardMapLayers } from '../lib/api';
 import { DASHBOARD_COLORS } from '../lib/dashboardColors';
-import { getBrowserTimeZone, useDateTime } from '../lib/dateTime';
+import { getBrowserTimeZone, useDateTime, type DateTimeContextValue } from '../lib/dateTime';
+import { instanceExternalLinkRecord, useRefreshExternalLinks } from '../lib/externalLinks';
 import { useI18n } from '../lib/i18n';
+import { getLookbackHours } from '../lib/instanceScope';
 import { getQuickFilterCompatibility } from '../lib/quickFilterCompatibility';
 import {
   ALERT_QUICK_FILTER_FIELDS,
@@ -82,8 +88,6 @@ import type {
 type Granularity = 'day' | 'hour';
 type ScaleMode = 'linear' | 'symlog';
 type PercentageBasis = 'filtered' | 'global';
-type TopSourceMode = 'as' | 'ip';
-type TopTargetMode = 'target' | 'machine';
 type FilterKey = 'country' | 'scenario' | 'as' | 'ip' | 'target' | 'machine';
 type DashboardStatListItem = DashboardStatsResponse['topCountries'][number];
 
@@ -110,8 +114,6 @@ const DASHBOARD_UNAVAILABLE_QUICK_FILTER_FIELDS: FacetField[] = [
 ];
 const DASHBOARD_SEARCH_FEATURES = { machineEnabled: true, originEnabled: true };
 const PERCENTAGE_BASES: PercentageBasis[] = ['filtered', 'global'];
-const TOP_SOURCE_MODES: TopSourceMode[] = ['as', 'ip'];
-const TOP_TARGET_MODES: TopTargetMode[] = ['target', 'machine'];
 
 const DASHBOARD_ALL_QUICK_FILTER_FIELDS = new Set<FacetField>([
   ...DASHBOARD_QUICK_FILTER_FIELDS,
@@ -200,14 +202,6 @@ function parseStoredScaleMode(value: string | null): ScaleMode {
 
 function parseStoredPercentageBasis(value: string | null): PercentageBasis {
   return value === 'filtered' ? 'filtered' : 'global';
-}
-
-function parseStoredTopSourceMode(value: string | null): TopSourceMode {
-  return value === 'ip' ? 'ip' : 'as';
-}
-
-function parseStoredTopTargetMode(value: string | null): TopTargetMode {
-  return value === 'machine' ? 'machine' : 'target';
 }
 
 function parseLegacyStoredFilters(value: string | null): DashboardFilters {
@@ -451,6 +445,34 @@ function toDashboardFilters(
   };
 }
 
+function formatDashboardRange(
+  range: SearchDateRange,
+  { timeZone, formatDate, formatTime }: DateTimeContextValue,
+  t: ReturnType<typeof useI18n>['t'],
+): string {
+  const options = {
+    timeZone: timeZone ?? getBrowserTimeZone(),
+    timezoneOffsetMinutes: new Date().getTimezoneOffset(),
+  };
+  const boundary = (value: string) => {
+    const parsed = parseSearchDateValue(value, options);
+    if (!parsed) return null;
+    const date = formatDate(parsed.start);
+    const time =
+      parsed.precision === 'day'
+        ? ''
+        : formatTime(parsed.start, { hour: '2-digit', minute: '2-digit' });
+    return { date, time, label: time ? `${date} ${time}` : date };
+  };
+  const start = boundary(range.start);
+  const end = boundary(range.end);
+  if (!start) return end ? `${t('components.quickFilters.to')} ${end.label}` : '';
+  if (!end) return `${t('components.quickFilters.from')} ${start.label}`;
+  if (start.label === end.label) return start.label;
+  const compact = start.date === end.date && start.time && end.time;
+  return `${start.label} – ${compact ? end.time : end.label}`;
+}
+
 function toActivitySeries(
   buckets: DashboardStatsBucket[],
   formatDate: (value: Date | string | number, options?: Intl.DateTimeFormatOptions) => string,
@@ -607,7 +629,6 @@ function scopeStaleStatItemsToSelected<TItem extends DashboardStatListItem>(
 
 interface StatCardToggleProps<TValue extends string> {
   label: string;
-  prefix?: string;
   options: TValue[];
   value: TValue;
   onChange: (value: TValue) => void;
@@ -616,7 +637,6 @@ interface StatCardToggleProps<TValue extends string> {
 
 function StatCardToggle<TValue extends string>({
   label,
-  prefix,
   options,
   value,
   onChange,
@@ -624,25 +644,25 @@ function StatCardToggle<TValue extends string>({
 }: StatCardToggleProps<TValue>) {
   return (
     <div
-      className="flex divide-x divide-gray-200 rounded-md border border-gray-200 dark:divide-gray-600 dark:border-gray-600"
+      className="flex h-8 divide-x divide-gray-200 rounded-md border border-gray-200 bg-white dark:divide-gray-600 dark:border-gray-600 dark:bg-gray-800"
       role="group"
       aria-label={label}
-      title={label}
     >
-      {prefix && (
-        <span
-          className="flex items-center px-2 text-xs font-medium text-gray-500 dark:text-gray-400"
-          aria-hidden="true"
-        >
-          {prefix}
-        </span>
-      )}
+      <span
+        className="dashboard-control relative flex items-center gap-1.5 px-2 text-xs font-medium text-gray-500 dark:text-gray-400"
+        tabIndex={0}
+        role="img"
+        aria-label={label}
+      >
+        <Percent size={14} aria-hidden="true" />
+        <span className="dashboard-control-label">{label}</span>
+      </span>
       {options.map((option) => (
         <button
           key={option}
           type="button"
           onClick={() => onChange(option)}
-          className="aria-pressed:bg-primary-50 aria-pressed:text-primary-700 dark:aria-pressed:bg-primary-900/40 dark:aria-pressed:text-primary-300 px-2.5 py-1.5 text-xs font-medium text-gray-600 transition-colors first:rounded-l-md last:rounded-r-md hover:bg-gray-50 dark:text-gray-300 dark:hover:bg-gray-700"
+          className="aria-pressed:bg-primary-50 aria-pressed:text-primary-700 dark:aria-pressed:bg-primary-900/40 dark:aria-pressed:text-primary-300 px-2 py-1.5 text-xs font-medium text-gray-600 transition-colors first:rounded-l-md last:rounded-r-md hover:bg-gray-50 sm:px-2.5 dark:text-gray-300 dark:hover:bg-gray-700"
           aria-pressed={value === option}
         >
           {getOptionLabel(option)}
@@ -657,7 +677,8 @@ export function Dashboard() {
   const [quickFiltersOpen, setQuickFiltersOpen] = useState(false);
   useRecentFilter(searchParams.get('q') ?? '', 'dashboard', quickFiltersOpen);
   const { language, t } = useI18n();
-  const { formatDate, formatTime } = useDateTime();
+  const dateTime = useDateTime();
+  const { formatDate, formatTime } = dateTime;
   const { refreshSignal, isSyncing } = useRefresh();
   const [initialLoading, setInitialLoading] = useState(true);
   const [backgroundRefreshing, setBackgroundRefreshing] = useState(false);
@@ -684,15 +705,11 @@ export function Dashboard() {
   );
 
   // Percentage Basis: 'filtered' or 'global'
-  const [percentageBasis, setPercentageBasis] = useState<PercentageBasis>(() =>
+  const [editingLayout, setEditingLayout] = useState(false);
+  const [savedBasis, setSavedBasis] = useState<PercentageBasis>(() =>
     parseStoredPercentageBasis(localStorage.getItem('dashboard_percentage_basis')),
   );
-  const [topSourceMode, setTopSourceMode] = useState<TopSourceMode>(() =>
-    parseStoredTopSourceMode(localStorage.getItem('dashboard_top_source_mode')),
-  );
-  const [topTargetMode, setTopTargetMode] = useState<TopTargetMode>(() =>
-    parseStoredTopTargetMode(localStorage.getItem('dashboard_top_target_mode')),
-  );
+  const [percentageBasis, setPercentageBasis] = useState(savedBasis);
   const [dashboardSearchDraft, setDashboardSearchDraft] = useState(() =>
     initialStoredFilters.quickFiltersCompatible
       ? combineDashboardSearchQuery(
@@ -728,6 +745,8 @@ export function Dashboard() {
 
   const [dashboardStats, setDashboardStats] = useState<DashboardStatsResponse | null>(null);
   const [dashboardStatsLoadKey, setDashboardStatsLoadKey] = useState<string | null>(null);
+  // The instance the shown statistics cover; they stay visible while another one loads.
+  const [dashboardStatsInstanceId, setDashboardStatsInstanceId] = useState('all');
   const dashboardStatsRef = useRef<DashboardStatsResponse | null>(null);
   const loadDataRef = useRef<
     (isBackground?: boolean, signal?: AbortSignal, force?: boolean) => Promise<void>
@@ -811,18 +830,6 @@ export function Dashboard() {
   useEffect(() => {
     localStorage.setItem('dashboard_show_trend', String(showTrend));
   }, [showTrend]);
-
-  useEffect(() => {
-    localStorage.setItem('dashboard_percentage_basis', percentageBasis);
-  }, [percentageBasis]);
-
-  useEffect(() => {
-    localStorage.setItem('dashboard_top_source_mode', topSourceMode);
-  }, [topSourceMode]);
-
-  useEffect(() => {
-    localStorage.setItem('dashboard_top_target_mode', topTargetMode);
-  }, [topTargetMode]);
 
   const finishFilterApplication = useCallback(() => {
     filterApplyingRef.current = false;
@@ -1060,6 +1067,7 @@ export function Dashboard() {
           const applyDashboardStats = () => {
             setDashboardStats(dashboardStatsData);
             setDashboardStatsLoadKey(loadKey);
+            setDashboardStatsInstanceId(requestFilters.instance || 'all');
           };
           if (isBackground && !isFilterApplication && hasCurrentStats) {
             startTransition(applyDashboardStats);
@@ -1136,6 +1144,7 @@ export function Dashboard() {
   const dashboardData = dashboardStats ?? EMPTY_DASHBOARD_STATS;
   const stats = dashboardData.totals;
   const requestedInstanceId = searchParams.get('instance') || 'all';
+  useRefreshExternalLinks();
   const [loadedMapLayers, setLoadedMapLayers] = useState<{
     instanceId: string;
     layers: DashboardMapLayersResponse;
@@ -1159,6 +1168,10 @@ export function Dashboard() {
     return () => controller.abort();
   }, [requestedInstanceId, dashboardStats]);
   const configuredInstances = useMemo(() => config?.instances || [], [config?.instances]);
+  const scenarioLinkRecord = instanceExternalLinkRecord(
+    dashboardStatsInstanceId,
+    configuredInstances,
+  );
   const instanceNames = useMemo(
     () => Object.fromEntries(configuredInstances.map((instance) => [instance.id, instance.name])),
     [configuredInstances],
@@ -1575,6 +1588,10 @@ export function Dashboard() {
         selectedMachineValues.includes(item.label),
     )
     .map((item) => item.value ?? item.label);
+  const statCardProps = {
+    total: percentageBasis === 'global' ? dashboardData.globalTotal : filteredTotals.alerts,
+    selectionDisabledReason: quickFilterDisabledReason,
+  };
   const dashboardFacetFilters = buildDashboardStatsFilters();
   const dashboardRefreshing = backgroundRefreshing || dashboardStatsPending || filterApplying;
 
@@ -1664,22 +1681,39 @@ export function Dashboard() {
     return <div className="p-8 text-center text-gray-500">{t('common.loadingDashboard')}</div>;
   }
 
-  const hours = config?.lookback_hours ?? (config?.lookback_days ?? 7) * 24;
-  const period =
-    hours === 1
+  const hours = getLookbackHours(
+    config?.instances,
+    searchParams.get('instance'),
+    config?.lookback_hours ?? (config?.lookback_days ?? 7) * 24,
+  );
+  const period = filters.dateRange
+    ? formatDashboardRange(filters.dateRange, dateTime, t)
+    : hours === 1
       ? t('components.quickFilters.lastHour')
       : hours <= 24 || hours % 24
         ? t('components.quickFilters.lastHours', { count: hours })
         : t('components.quickFilters.lastDays', { count: hours / 24 });
   return (
-    <div>
+    <div className="flex flex-1 flex-col">
       {/* Statistics Section */}
-      <div className="space-y-4 lg:[@media(max-height:850px)]:space-y-3">
+      <div className="flex flex-1 flex-col space-y-4 lg:[@media(max-height:850px)]:space-y-3">
         <div className="relative space-y-2">
           <div className="flex flex-wrap items-start gap-2 sm:flex-nowrap">
             <div className="flex min-h-11 min-w-0 flex-1 items-center gap-2 sm:flex-none">
               <CalendarDays size={16} className="shrink-0 text-gray-500 dark:text-gray-400" />
               <h2 className="text-sm font-medium">{period}</h2>
+              {!editingLayout && (
+                <button
+                  type="button"
+                  className="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-gray-500 hover:bg-gray-100 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-100"
+                  title={t('pages.dashboard.editLayout')}
+                  aria-label={t('pages.dashboard.editLayout')}
+                  disabled={filterApplying}
+                  onClick={() => setEditingLayout(true)}
+                >
+                  <Pencil size={16} aria-hidden="true" />
+                </button>
+              )}
             </div>
             <div className="contents sm:ml-auto sm:flex sm:min-w-0 sm:flex-1 sm:items-start sm:justify-end sm:gap-2 lg:ml-4">
               <CollapsibleSearchControls
@@ -1739,7 +1773,7 @@ export function Dashboard() {
                 dateRange={persistedQuickFilters.dateRange}
                 onDateRangeChange={applyQuickFilterDateRange}
                 onClearAll={clearFilters}
-                lookbackHours={config?.lookback_hours ?? 168}
+                lookbackHours={hours}
                 simulation={
                   simulationsEnabled
                     ? { value: simulationFilter, onChange: applyQuickFilterSimulation }
@@ -1771,137 +1805,156 @@ export function Dashboard() {
           </div>
         </div>
 
-        {/* Charts Area */}
         <div
-          className="grid gap-4 md:grid-cols-[minmax(0,1.14fr)_minmax(0,1fr)]"
+          className="flex flex-1 flex-col"
           aria-busy={dashboardRefreshing}
           aria-disabled={filterApplying}
           inert={filterApplying ? true : undefined}
         >
-          {/* Activity Chart - Left */}
-          <div className="h-[390px] min-w-0 lg:h-[clamp(300px,36vh,460px)]">
-            <Suspense
-              fallback={
-                <div className="p-8 text-center text-gray-500">{t('common.loadingChart')}</div>
-              }
-            >
-              <ActivityBarChart
-                alertsData={statistics.alertsHistory}
-                decisionsData={statistics.decisionsHistory}
-                activeDecisionsData={statistics.activeDecisionsHistory}
-                simulatedAlertsData={statistics.simulatedAlertsHistory}
-                simulatedDecisionsData={statistics.simulatedDecisionsHistory}
-                activeSimulatedDecisionsData={statistics.activeSimulatedDecisionsHistory}
-                unfilteredAlertsData={statistics.unfilteredAlertsHistory}
-                unfilteredDecisionsData={statistics.unfilteredDecisionsHistory}
-                unfilteredSimulatedAlertsData={statistics.unfilteredSimulatedAlertsHistory}
-                unfilteredSimulatedDecisionsData={statistics.unfilteredSimulatedDecisionsHistory}
-                simulationsEnabled={simulationsEnabled}
-                onDateRangeSelect={
-                  quickFilterInteractionsEnabled ? handleDateRangeSelect : undefined
-                }
-                selectedDateRange={filters.dateRange}
-                isSticky={filters.dateRangeSticky}
-                granularity={granularity}
-                setGranularity={handleGranularityChange}
-                scaleMode={scaleMode}
-                setScaleMode={setScaleMode}
-                showTrend={showTrend}
-                setShowTrend={setShowTrend}
-              >
-                {summary}
-              </ActivityBarChart>
-            </Suspense>
-          </div>
-
-          {/* World Map - Right */}
-          <div className="h-[clamp(280px,55vw,390px)] min-w-0 md:h-auto">
-            <Suspense
-              fallback={
-                <div className="p-8 text-center text-gray-500">{t('common.loadingMap')}</div>
-              }
-            >
-              <WorldMapCard
-                data={statistics.allCountries}
-                attackLocations={dashboardData.attackLocations}
-                mapLayers={mapLayers}
-                pauseAnimation={isSyncing}
-                onCountrySelect={handleCountrySelect}
-                selectedCountry={filters.country}
-                simulationsEnabled={simulationsEnabled}
-                selectionDisabledReason={quickFilterDisabledReason}
-              />
-            </Suspense>
-          </div>
-        </div>
-
-        {/* Top Statistics Grid */}
-        <div
-          className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 2xl:gap-4"
-          aria-busy={dashboardRefreshing}
-          aria-disabled={filterApplying}
-          inert={filterApplying ? true : undefined}
-        >
-          <StatCard
-            title={t('pages.dashboard.topCountries')}
-            icon={Globe}
-            alignHeaderWithRow
-            items={statistics.topCountries}
-            onSelect={(item) => toggleFilter('country', item.countryCode)}
-            selectedValue={filters.country}
-            selectedValues={selectedCountryValues}
-            renderLabel={(item) => (
-              <span
-                className="block truncate text-sm font-medium text-gray-900 dark:text-gray-100"
-                title={
-                  item.count === 0 && item.label === item.countryCode
-                    ? item.label
-                    : (getCountryName(item.countryCode, language) ?? item.label)
-                }
-              >
-                {item.count === 0 && item.label === item.countryCode
-                  ? item.label
-                  : (getCountryName(item.countryCode, language) ?? item.label)}
-              </span>
-            )}
-            total={percentageBasis === 'global' ? dashboardData.globalTotal : filteredTotals.alerts}
-            selectionDisabledReason={quickFilterDisabledReason}
-            headerAction={
+          <DashboardGrid
+            editing={editingLayout}
+            onSave={() => {
+              localStorage.setItem('dashboard_percentage_basis', percentageBasis);
+              setSavedBasis(percentageBasis);
+              setEditingLayout(false);
+            }}
+            onCancel={() => {
+              setPercentageBasis(savedBasis);
+              setEditingLayout(false);
+            }}
+            percentageControl={
               <StatCardToggle
                 label={t('pages.dashboard.percentageBasis')}
-                prefix="%"
                 options={PERCENTAGE_BASES}
                 value={percentageBasis}
                 onChange={setPercentageBasis}
                 getOptionLabel={(basis) => t(`pages.dashboard.${basis}`)}
               />
             }
-          />
-          <StatCard
-            title={t('pages.dashboard.topScenarios')}
-            icon={ShieldAlert}
-            alignHeaderWithRow
-            items={statistics.topScenarios}
-            onSelect={(item) => toggleFilter('scenario', item.label)}
-            selectedValue={filters.scenario}
-            selectedValues={selectedScenarioValues}
-            renderLabel={(item) => (
-              <ScenarioName name={item.label} showLink className="lg:[&>span]:sr-only" />
-            )}
-            total={percentageBasis === 'global' ? dashboardData.globalTotal : filteredTotals.alerts}
-            selectionDisabledReason={quickFilterDisabledReason}
-          />
-          <StatCard<DashboardStatListItem>
-            title={t(topSourceMode === 'ip' ? 'pages.dashboard.topIps' : 'pages.dashboard.topAs')}
-            icon={topSourceMode === 'ip' ? Crosshair : Network}
-            alignHeaderWithRow
-            items={topSourceMode === 'ip' ? statistics.topIPs : statistics.topAS}
-            onSelect={(item) => toggleFilter(topSourceMode, item.label)}
-            selectedValue={topSourceMode === 'ip' ? filters.ip : filters.as}
-            selectedValues={topSourceMode === 'ip' ? selectedIpValues : selectedAsValues}
-            renderLabel={
-              topSourceMode === 'ip'
-                ? (item) => {
+            renderCards={(limit) => ({
+              activity: (
+                <Suspense
+                  fallback={
+                    <div className="p-8 text-center text-gray-500">{t('common.loadingChart')}</div>
+                  }
+                >
+                  <ActivityBarChart
+                    alertsData={statistics.alertsHistory}
+                    decisionsData={statistics.decisionsHistory}
+                    activeDecisionsData={statistics.activeDecisionsHistory}
+                    simulatedAlertsData={statistics.simulatedAlertsHistory}
+                    simulatedDecisionsData={statistics.simulatedDecisionsHistory}
+                    activeSimulatedDecisionsData={statistics.activeSimulatedDecisionsHistory}
+                    unfilteredAlertsData={statistics.unfilteredAlertsHistory}
+                    unfilteredDecisionsData={statistics.unfilteredDecisionsHistory}
+                    unfilteredSimulatedAlertsData={statistics.unfilteredSimulatedAlertsHistory}
+                    unfilteredSimulatedDecisionsData={
+                      statistics.unfilteredSimulatedDecisionsHistory
+                    }
+                    simulationsEnabled={simulationsEnabled}
+                    onDateRangeSelect={
+                      quickFilterInteractionsEnabled ? handleDateRangeSelect : undefined
+                    }
+                    selectedDateRange={filters.dateRange}
+                    isSticky={filters.dateRangeSticky}
+                    granularity={granularity}
+                    setGranularity={handleGranularityChange}
+                    scaleMode={scaleMode}
+                    setScaleMode={setScaleMode}
+                    showTrend={showTrend}
+                    setShowTrend={setShowTrend}
+                  >
+                    {summary}
+                  </ActivityBarChart>
+                </Suspense>
+              ),
+              map: (
+                <Suspense
+                  fallback={
+                    <div className="p-8 text-center text-gray-500">{t('common.loadingMap')}</div>
+                  }
+                >
+                  <WorldMapCard
+                    data={statistics.allCountries}
+                    attackLocations={dashboardData.attackLocations}
+                    mapLayers={mapLayers}
+                    pauseAnimation={isSyncing}
+                    onCountrySelect={handleCountrySelect}
+                    selectedCountry={filters.country}
+                    simulationsEnabled={simulationsEnabled}
+                    selectionDisabledReason={quickFilterDisabledReason}
+                  />
+                </Suspense>
+              ),
+              countries: (
+                <StatCard
+                  {...statCardProps}
+                  limit={limit}
+                  title={t('pages.dashboard.topCountries')}
+                  icon={Globe}
+                  items={statistics.topCountries}
+                  onSelect={(item) => toggleFilter('country', item.countryCode)}
+                  selectedValue={filters.country}
+                  selectedValues={selectedCountryValues}
+                  renderLabel={(item) => (
+                    <span
+                      className="block truncate text-sm font-medium text-gray-900 dark:text-gray-100"
+                      title={
+                        item.count === 0 && item.label === item.countryCode
+                          ? item.label
+                          : (getCountryName(item.countryCode, language) ?? item.label)
+                      }
+                    >
+                      {item.count === 0 && item.label === item.countryCode
+                        ? item.label
+                        : (getCountryName(item.countryCode, language) ?? item.label)}
+                    </span>
+                  )}
+                />
+              ),
+              scenarios: (
+                <StatCard
+                  {...statCardProps}
+                  limit={limit}
+                  title={t('pages.dashboard.topScenarios')}
+                  icon={ShieldAlert}
+                  items={statistics.topScenarios}
+                  onSelect={(item) => toggleFilter('scenario', item.label)}
+                  selectedValue={filters.scenario}
+                  selectedValues={selectedScenarioValues}
+                  renderLabel={(item) => (
+                    <ScenarioName
+                      name={item.label}
+                      showLink
+                      linkRecord={scenarioLinkRecord}
+                      className="lg:[&>span]:sr-only"
+                    />
+                  )}
+                />
+              ),
+              as: (
+                <StatCard
+                  {...statCardProps}
+                  limit={limit}
+                  title={t('pages.dashboard.topAs')}
+                  icon={Network}
+                  items={statistics.topAS}
+                  onSelect={(item) => toggleFilter('as', item.label)}
+                  selectedValue={filters.as}
+                  selectedValues={selectedAsValues}
+                />
+              ),
+              ips: (
+                <StatCard<DashboardStatListItem>
+                  {...statCardProps}
+                  limit={limit}
+                  title={t('pages.dashboard.topIps')}
+                  icon={Crosshair}
+                  items={statistics.topIPs}
+                  onSelect={(item) => toggleFilter('ip', item.label)}
+                  selectedValue={filters.ip}
+                  selectedValues={selectedIpValues}
+                  renderLabel={(item) => {
                     const countryName = item.sourceCountryCode
                       ? (getCountryName(item.sourceCountryCode, language) ?? item.sourceCountryCode)
                       : null;
@@ -1915,7 +1968,7 @@ export function Dashboard() {
                         </span>
                         {countryName && (
                           <span
-                            className="truncate text-xs text-gray-500 dark:text-gray-400"
+                            className="stat-secondary truncate text-xs text-gray-500 dark:text-gray-400"
                             title={countryName}
                           >
                             {countryName}
@@ -1923,61 +1976,43 @@ export function Dashboard() {
                         )}
                       </div>
                     );
-                  }
-                : undefined
-            }
-            total={percentageBasis === 'global' ? dashboardData.globalTotal : filteredTotals.alerts}
-            selectionDisabledReason={quickFilterDisabledReason}
-            headerAction={
-              <StatCardToggle
-                label={t('pages.dashboard.groupBy')}
-                options={TOP_SOURCE_MODES}
-                value={topSourceMode}
-                onChange={setTopSourceMode}
-                getOptionLabel={(mode) => t(`pages.dashboard.${mode}`)}
-              />
-            }
-          />
-          <StatCard<DashboardStatListItem>
-            title={t(
-              topTargetMode === 'machine'
-                ? 'pages.dashboard.topMachines'
-                : 'pages.dashboard.topTargets',
-            )}
-            icon={topTargetMode === 'machine' ? Server : Target}
-            alignHeaderWithRow
-            items={topTargetMode === 'machine' ? statistics.topMachines : statistics.topTargets}
-            onSelect={(item) => {
-              if (topTargetMode === 'target') {
-                toggleFilter('target', item.label);
-                return;
-              }
-              // Rows carry the machine ID as `value`; an existing selection may
-              // still name the alias (typed query or URL). Toggle whichever form
-              // is selected so a click clears it instead of adding a duplicate.
-              const machineId = item.value ?? item.label;
-              const selected = selectedMachineValues.find(
-                (value) => value === machineId || value === item.label,
-              );
-              toggleFilter('machine', selected ?? machineId);
-            }}
-            selectedValue={topTargetMode === 'machine' ? selectedMachine : filters.target}
-            selectedValues={
-              topTargetMode === 'machine' ? selectedMachineRowValues : selectedTargetValues
-            }
-            total={percentageBasis === 'global' ? dashboardData.globalTotal : filteredTotals.alerts}
-            selectionDisabledReason={quickFilterDisabledReason}
-            headerAction={
-              <StatCardToggle
-                label={t('pages.dashboard.groupBy')}
-                options={TOP_TARGET_MODES}
-                value={topTargetMode}
-                onChange={setTopTargetMode}
-                getOptionLabel={(mode) =>
-                  t(mode === 'machine' ? 'pages.dashboard.machines' : 'pages.dashboard.targets')
-                }
-              />
-            }
+                  }}
+                />
+              ),
+              targets: (
+                <StatCard
+                  {...statCardProps}
+                  limit={limit}
+                  title={t('pages.dashboard.topTargets')}
+                  icon={Target}
+                  items={statistics.topTargets}
+                  onSelect={(item) => toggleFilter('target', item.label)}
+                  selectedValue={filters.target}
+                  selectedValues={selectedTargetValues}
+                />
+              ),
+              machines: (
+                <StatCard
+                  {...statCardProps}
+                  limit={limit}
+                  title={t('pages.dashboard.topMachines')}
+                  icon={Server}
+                  items={statistics.topMachines}
+                  onSelect={(item) => {
+                    // Rows carry the machine ID as `value`; an existing selection may
+                    // still name the alias (typed query or URL). Toggle whichever form
+                    // is selected so a click clears it instead of adding a duplicate.
+                    const machineId = item.value ?? item.label;
+                    const selected = selectedMachineValues.find(
+                      (value) => value === machineId || value === item.label,
+                    );
+                    toggleFilter('machine', selected ?? machineId);
+                  }}
+                  selectedValue={selectedMachine}
+                  selectedValues={selectedMachineRowValues}
+                />
+              ),
+            })}
           />
         </div>
       </div>

@@ -41,6 +41,34 @@ vi.mock('../../lib/api', () => ({
   restoreFinding: vi.fn(),
 }));
 vi.mock('../../lib/sessionFetch', () => ({ sessionFetch: vi.fn() }));
+// Offers the default links without loading them, so the requests counted here are the page's own.
+vi.mock('../../lib/externalLinks', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../../lib/externalLinks')>();
+  const { DEFAULT_EXTERNAL_LINKS } = await import('../../../../shared/external-links');
+  const common = {
+    description: null,
+    time_padding_minutes: 15,
+    instance_ids: null,
+    enabled: true,
+    created_at: '',
+    updated_at: '',
+  };
+  const links = [
+    ...DEFAULT_EXTERNAL_LINKS.map((link) => ({ ...common, ...link })),
+    // Only offered on the instance that its own test configures.
+    {
+      ...common,
+      id: 'runbook',
+      name: 'Runbook',
+      url: 'https://example.com/{{instance}}/{{instance_name}}/{{scenario}}',
+      places: ['scenario' as const],
+      instance_ids: ['alpha'],
+    },
+  ];
+  const useResolvedExternalLinks: typeof original.useResolvedExternalLinks = (place, record) =>
+    record ? original.resolveExternalLinks(links, place, record) : [];
+  return { ...original, useRefreshExternalLinks: () => undefined, useResolvedExternalLinks };
+});
 vi.mock('recharts', () => ({
   ResponsiveContainer: ({ children }: { children: ReactNode }) => <div>{children}</div>,
   LineChart: ({ children }: { children: ReactNode }) => <div>{children}</div>,
@@ -276,6 +304,20 @@ describe('Statistics page', () => {
     expect(screen.getByText(/Counts reflect observed data/)).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: 'Machine Changes' })).not.toBeInTheDocument();
     expect(sessionFetch).toHaveBeenCalledWith(expect.stringContaining('/api/statistics?'), expect.anything());
+  });
+
+  test('names the only instance in the links of scenarios', async () => {
+    vi.mocked(fetchConfig).mockResolvedValue({
+      statistics: configuration,
+      lookback_days: 7,
+      instances: [{ id: 'alpha', name: 'Production' }],
+    } as ConfigResponse);
+    mount();
+    const row = await screen.findByRole('row', { name: 'ssh' });
+    expect(await within(row).findByRole('link', { name: 'Open in Runbook' })).toHaveAttribute(
+      'href',
+      'https://example.com/alpha/Production/ssh',
+    );
   });
 
   test('resizes the columns of a table, keeps the widths per table and resets them', async () => {

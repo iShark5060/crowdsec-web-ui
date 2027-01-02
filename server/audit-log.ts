@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { logAlways } from './logging';
+
 type HonoContext = any;
 
 export type AuditAction =
@@ -20,8 +22,10 @@ export type AuditAction =
   | 'user.telegram-update'
   | 'user.telegram-unlink'
   | 'user.delete'
+  | 'discord.settings-update'
   | 'telegram.settings-update'
-  | 'mqtt.settings-update';
+  | 'mqtt.settings-update'
+  | 'cti.settings-update';
 export type AuditOutcome = 'success' | 'partial' | 'failure' | 'queued';
 
 export interface AuditActor {
@@ -76,7 +80,8 @@ export function createAuditLogger(options: CreateAuditLoggerOptions): AuditLogge
         ...(actor?.source ? { source: actor.source } : {}),
         ...event,
       });
-      console.log(`[audit] ${line}`);
+      // audit.enabled alone controls these entries, not server.logLevel.
+      logAlways(`[audit] ${line}`);
       if (logFile && fileWritable) {
         fs.appendFileSync(logFile, `${line}\n`, 'utf8');
       }

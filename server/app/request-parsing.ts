@@ -5,9 +5,11 @@ import type {
   SlimAlert,
   DecisionListItem,
 } from '../../shared/contracts';
+import { BACKGROUND_READ_HEADER } from '../../shared/contracts';
+import { getDecisionExpiryWindow, parseDurationMs } from '../../shared/duration';
 import type { SearchParseError } from '../../shared/search';
 import { matchesIpSearchValue } from '../../shared/search';
-import { getDateTimeKey } from '../utils/date-time';
+import { matchesDateRange } from './date-range';
 import { matchesSimulationFilter } from './simulation';
 import type {
   AlertListFilters,
@@ -22,6 +24,10 @@ type HonoContext = any;
 const FACET_DEFAULT_LIMIT = 10;
 const FACET_MAX_LIMIT = 50;
 const FACET_MAX_OFFSET = 500;
+
+export function isBackgroundRead(context: HonoContext): boolean {
+  return context.req.method === 'GET' && context.req.header(BACKGROUND_READ_HEADER) === '1';
+}
 
 export function getPageRequest(context: HonoContext): PageRequest | null {
   if (!context.req.query('page')) {
@@ -183,6 +189,7 @@ export function getDecisionListFiltersFromValues(
         .filter(Boolean),
     ),
   ];
+  const expiresWithin = getDecisionExpiryWindow(readValue('expires_within'));
   return {
     instanceId: readValue('instance') || 'all',
     q: readValue('q') || '',
@@ -196,6 +203,7 @@ export function getDecisionListFiltersFromValues(
     dateEnd: readValue('dateEnd') || '',
     simulation: readValue('simulation') || 'all',
     showDuplicates: readValue('hide_duplicates') === 'false' || alertIds.length > 0,
+    expiresWithinMs: expiresWithin ? (parseDurationMs(expiresWithin) ?? undefined) : undefined,
     timezoneOffsetMinutes: parseTimezoneOffsetValue(readValue('tz_offset')),
     timeZone: getEffectiveRequestTimeZoneValue(readValue('browser_tz'), timeZone),
   };
@@ -345,18 +353,7 @@ export function matchesAlertListFilters(alert: SlimAlert, filters: AlertListFilt
   if (filters.date && !(alert.created_at && alert.created_at.startsWith(filters.date)))
     return false;
 
-  if (filters.dateStart || filters.dateEnd) {
-    const itemKey = getDateTimeKey(
-      alert.created_at,
-      filters.dateStart.includes('T') || filters.dateEnd.includes('T'),
-      filters.timezoneOffsetMinutes,
-      filters.timeZone,
-    );
-    if (filters.dateStart && itemKey < filters.dateStart) return false;
-    if (filters.dateEnd && itemKey > filters.dateEnd) return false;
-  }
-
-  return true;
+  return matchesDateRange(alert.created_at || '', filters);
 }
 
 export function matchesDecisionListFilters(
@@ -380,19 +377,7 @@ export function matchesDecisionListFilters(
     if (!value.includes(filters.target) && !matchesTarget) return false;
   }
 
-  if (filters.dateStart || filters.dateEnd) {
-    if (!decision.created_at) return false;
-    const itemKey = getDateTimeKey(
-      decision.created_at,
-      filters.dateStart.includes('T') || filters.dateEnd.includes('T'),
-      filters.timezoneOffsetMinutes,
-      filters.timeZone,
-    );
-    if (filters.dateStart && itemKey < filters.dateStart) return false;
-    if (filters.dateEnd && itemKey > filters.dateEnd) return false;
-  }
-
-  return true;
+  return matchesDateRange(decision.created_at || '', filters);
 }
 
 export function getSlimAlertSourceValues(alert: SlimAlert): string[] {

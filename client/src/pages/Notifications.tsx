@@ -23,6 +23,14 @@ import {
 import { createPortal } from 'react-dom';
 import Sortable from 'sortablejs';
 
+import {
+  discordSample,
+  discordStatus,
+  discordFieldKeys,
+  discordFields,
+  discordFieldValue,
+  mentionKeys,
+} from '../../../shared/discord';
 import { formatUpdateTargetVersion } from '../../../shared/update-tag';
 import { TelegramChatConnect } from '../components/TelegramChatConnect';
 import { Badge } from '../components/ui/Badge';
@@ -249,6 +257,7 @@ function generateChannelName(form: ChannelFormState, t: (key: string) => string)
   if (form.type === 'gotify') detail = hostAndPath(setting('gotifyUrl'));
   if (form.type === 'email') detail = setting('emailTo').split(/[;,]/)[0].trim();
   if (form.type === 'mqtt') detail = setting('topic');
+  if (form.type === 'discord') detail = setting('discordChannelId');
   if (form.type === 'telegram') detail = setting('telegramChatId');
   if (form.type === 'webhook') detail = hostAndPath(setting('url'));
   return formatGeneratedName(fallback, [detail]);
@@ -801,19 +810,28 @@ export function Notifications() {
                 fetchNotificationsPaginated(index + 2, PAGE_SIZE),
               ),
             );
-            nextNotifications = [notificationPage, ...remainingPages].flatMap(
-              (result) => result.data,
-            );
+            // The pages are read one after the other, so a new notification can shift a row onto two of them.
+            nextNotifications = [
+              ...new Map(
+                [notificationPage, ...remainingPages]
+                  .flatMap((result) => result.data)
+                  .map((item) => [item.id, item]),
+              ).values(),
+            ];
             nextPage = maxPageToRefresh;
           }
         }
 
         const nextSelectableIds = notificationPage.selectable_ids.map(String);
-        setNotifications((current) =>
-          sortNotificationsNewestFirst(
-            append ? [...current, ...notificationPage.data] : nextNotifications,
-          ),
-        );
+        setNotifications((current) => {
+          if (!append) return sortNotificationsNewestFirst(nextNotifications);
+          // Notifications that arrive between page loads shift the next page onto rows already loaded.
+          const loadedIds = new Set(current.map((item) => item.id));
+          return sortNotificationsNewestFirst([
+            ...current,
+            ...notificationPage.data.filter((item) => !loadedIds.has(item.id)),
+          ]);
+        });
         currentPageRef.current = append ? notificationPage.pagination.page : nextPage;
         setCurrentPage(currentPageRef.current);
         setTotalPages(notificationPage.pagination.total_pages);
@@ -2089,6 +2107,7 @@ function ChannelModal({
               <option value="gotify">Gotify</option>
               <option value="email">Email</option>
               <option value="mqtt">MQTT</option>
+              <option value="discord">Discord</option>
               <option value="telegram">Telegram</option>
               <option value="webhook">Webhook</option>
             </select>
@@ -2583,6 +2602,7 @@ function ChannelConfigFields({
     const mqtt = coerceMqttConfig(form.config);
     return <MqttChannelFields config={mqtt} onSetForm={onSetForm} />;
   }
+  if (form.type === 'discord') return <DiscordChannelFields form={form} onSetForm={onSetForm} />;
   if (form.type === 'telegram') {
     return (
       <TelegramChannelFields
@@ -2598,6 +2618,143 @@ function ChannelConfigFields({
   }
   const ntfy = coerceNtfyConfig(form.config);
   return <NtfyChannelFields config={ntfy} onSetForm={onSetForm} />;
+}
+
+function DiscordChannelFields({
+  form,
+  onSetForm,
+}: {
+  form: ChannelFormState;
+  onSetForm: Dispatch<SetStateAction<ChannelFormState>>;
+}) {
+  const { t } = useI18n();
+  const { appName } = useBranding();
+  const [sampleTime] = useState(() => new Date().toISOString());
+  const value = (key: string) => String(form.config[key] ?? '');
+  const set = (key: string, next: AlertMetaValue) =>
+    onSetForm((current) => ({
+      ...current,
+      config: { ...current.config, [key]: next },
+    }));
+  const input = (key: string, label: string, placeholder?: string) => (
+    <LabeledInput
+      key={key}
+      label={label}
+      value={value(key)}
+      placeholder={placeholder}
+      onChange={(next) => set(key, next)}
+    />
+  );
+
+  const hidden = Array.isArray(form.config.hiddenFields) ? form.config.hiddenFields : [];
+  const sample = { ...discordSample(sampleTime), kind: 'test' };
+  const status = discordStatus('info', sample, t);
+  return (
+    <div className="space-y-4 rounded-xl border border-gray-200 p-4 text-sm dark:border-gray-700">
+      <p className="text-gray-500 dark:text-gray-400">{t('pages.notifications.discordHelp')}</p>
+      <div className="grid">
+        {input('discordChannelId', t('pages.notifications.discordChannelId'), '123456789012345678')}
+      </div>
+      <details>
+        <summary className="cursor-pointer font-medium">
+          {t('pages.notifications.discordAppearance')}
+        </summary>
+        <div className="my-4 grid gap-4 md:grid-cols-2">
+          {input('author', t('pages.notifications.discordAuthor'))}
+          {input('footer', t('pages.notifications.discordFooter'), appName)}
+          {input('dashboardUrl', t('pages.notifications.discordDashboard'), 'https://…')}
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2 md:grid-cols-4">
+          {discordFields.map((field) => (
+            <label key={field} className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={!hidden.includes(field)}
+                onChange={(event) =>
+                  set(
+                    'hiddenFields',
+                    event.target.checked
+                      ? hidden.filter((key) => key !== field)
+                      : [...hidden, field],
+                  )
+                }
+              />
+              {t(discordFieldKeys[field])}
+            </label>
+          ))}
+        </div>
+      </details>
+      <details>
+        <summary className="cursor-pointer font-medium">
+          {t('pages.notifications.discordMentions')}
+        </summary>
+        <p className="my-3 text-gray-600 dark:text-gray-400">
+          {t('pages.notifications.discordMentionsHelp')}
+        </p>
+        <div className="grid gap-4 md:grid-cols-3">
+          {(['info', 'warning', 'critical'] as const).map((level) =>
+            input(mentionKeys[level], translateSeverity(level, t), '@here, <@123>, <@&456>'),
+          )}
+        </div>
+      </details>
+      <details className="space-y-3 border-t border-gray-200 pt-4 dark:border-gray-700">
+        <summary className="cursor-pointer font-medium">
+          {t('pages.settings.themePreviewTitle')} · Discord
+        </summary>
+        <div className="space-y-2 rounded-lg bg-gray-100 p-3 break-words dark:bg-gray-900">
+          <div
+            className="max-w-xl space-y-3 rounded-md border-s-4 bg-white p-3 dark:bg-gray-800"
+            style={{ borderColor: `#${status.color.toString(16).padStart(6, '0')}` }}
+          >
+            {value('author') && <div className="font-medium">{value('author')}</div>}
+            <div
+              className={
+                value('dashboardUrl')
+                  ? 'text-primary-600 dark:text-primary-300 font-semibold'
+                  : 'font-semibold'
+              }
+            >
+              {status.label} · {t('pages.notifications.ruleTypes.ipBan')}
+            </div>
+            <p>
+              {t('server.notifications.test.message', {
+                appName,
+                timestamp: new Date(sampleTime).toLocaleString(),
+              })}
+            </p>
+            <dl className="grid gap-3 sm:grid-cols-3">
+              <div>
+                <dt className="font-semibold">{t('tableColumns.instance')}</dt>
+                <dd>{sample.instance_name}</dd>
+              </div>
+              {discordFields.map((field) => {
+                const fieldValue = discordFieldValue(field, sample, hidden);
+                if (fieldValue === null) return null;
+                const text =
+                  field === 'created_at' || field === 'stop_at'
+                    ? new Date(fieldValue).toLocaleString()
+                    : fieldValue;
+                return (
+                  <div key={field}>
+                    <dt className="font-semibold">{t(discordFieldKeys[field])}</dt>
+                    <dd>{text}</dd>
+                  </div>
+                );
+              })}
+            </dl>
+            {!hidden.includes('value') && (
+              <div className="text-primary-600 dark:text-primary-300">
+                CrowdSec Intelligence · AbuseIPDB · VirusTotal
+              </div>
+            )}
+            <div className="text-xs text-gray-600 dark:text-gray-400">
+              {value('footer') || appName}
+            </div>
+          </div>
+        </div>
+      </details>
+    </div>
+  );
 }
 
 function TelegramChannelFields({

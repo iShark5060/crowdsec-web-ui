@@ -8,7 +8,12 @@ export interface PaginationMeta {
   total: number;
   total_pages: number;
   unfiltered_total: number;
+  /** When the server evaluated a page of an expiry window. Rows ending by then are not counted. */
+  as_of?: string;
 }
+
+/** Marks reads a page repeats by itself: they neither count as activity nor start a synchronization. */
+export const BACKGROUND_READ_HEADER = 'X-Background-Read';
 
 export interface PaginatedResponse<T> {
   data: T[];
@@ -57,12 +62,26 @@ export interface PrometheusEndpointSummary {
   icon?: string;
 }
 
+/** Alert deletions that wait because the instance's LAPI refuses them, usually for a missing `trusted_ips` entry. */
+export interface BlockedAlertDeletions {
+  /** Alerts removed from the Web UI that LAPI has not deleted yet. */
+  queued: number;
+  /** LAPI's reason, such as "access forbidden from this IP (172.20.0.5)". */
+  reason: string;
+  /** When the newest of these deletions was requested. A dismissed notice returns once this is later. */
+  last_requested_at: string;
+}
+
 export interface InstanceSummary {
   id: string;
   name: string;
   icon?: string;
   lapi_status: LapiStatus;
   sync_status: SyncStatus;
+  /** Only in `GET /api/config`, and only for users who can delete alerts. */
+  blocked_alert_deletions?: BlockedAlertDeletions;
+  /** How far back the instance's history goes. */
+  lookback_hours?: number;
   prometheus: PrometheusEndpointSummary[];
   sync_overrides?: Record<string, string | number | boolean>;
   manual_decision_scenarios?: string[];
@@ -537,6 +556,9 @@ export interface DashboardAllowlistLocationDatum {
   entries: DashboardAllowlistLocationEntry[];
 }
 
+/** Providers whose IP geolocation data must be credited where it is shown. */
+export type IpGeolocationAttribution = 'db-ip' | 'ip2location';
+
 export interface DashboardMapLayersResponse {
   instances: DashboardInstanceLocationDatum[];
   allowlists: DashboardAllowlistLocationDatum[];
@@ -544,8 +566,8 @@ export interface DashboardMapLayersResponse {
   unlocatedAllowlistEntries: number;
   ipGeolocation: {
     available: boolean;
-    /** DB-IP data must be credited where it is shown. */
-    attribution?: 'db-ip';
+    /** Omitted when no database in use requires a credit. */
+    attributions?: IpGeolocationAttribution[];
   };
 }
 
@@ -601,6 +623,7 @@ export type NotificationChannelType =
   | 'apprise'
   | 'ntfy'
   | 'gotify'
+  | 'discord'
   | 'telegram'
   | 'email'
   | 'mqtt'
@@ -771,6 +794,7 @@ export interface UpsertNotificationRuleRequest {
 export type ManagedConfigSetting =
   | 'refresh_interval'
   | 'manual_refresh_enabled'
+  | 'ip_inspector_enabled'
   | 'allowlists_sidebar_visible'
   | 'metrics_sidebar_visible'
   | 'statistics_sidebar_visible'
@@ -791,6 +815,8 @@ export interface ConfigResponse {
   lookback_days: number;
   refresh_interval: number;
   manual_refresh_enabled?: boolean;
+  /** Whether the IP Inspector page, its links and its API are available. */
+  ip_inspector_enabled?: boolean;
   /** Settings set by the application config, which Settings cannot change. */
   managed_settings?: Partial<Record<ManagedConfigSetting, ManagedSettingSource>>;
   current_interval_name: string;
@@ -840,6 +866,10 @@ export interface UpdateStatisticsSidebarPreferenceRequest {
 }
 
 export interface UpdateManualRefreshSettingRequest {
+  enabled: boolean;
+}
+
+export interface UpdateIpInspectorSettingRequest {
   enabled: boolean;
 }
 
@@ -1146,6 +1176,30 @@ export interface AllowlistCheckInstanceResult {
   error?: string;
 }
 
+export interface InspectedDecision {
+  id: string;
+  alert_id: string | null;
+  value: string;
+  type: string | null;
+  origin: string | null;
+  scenario: string | null;
+  stop_at: string;
+  simulated: boolean;
+}
+
+export interface IpInspection {
+  ip: string;
+  instances: Array<{
+    instance_id: string;
+    instance_name: string;
+    instance_icon?: string;
+    synced_through: string | null;
+    incomplete: boolean;
+    allowlist: Pick<AllowlistCheckInstanceResult, 'status' | 'allowlisted' | 'reason'>;
+    decisions: InspectedDecision[];
+  }>;
+}
+
 export interface AllowlistCheckResponse {
   value: string;
   allowlisted: boolean;
@@ -1186,6 +1240,8 @@ export interface InstanceOperationResult {
   success: boolean;
   error?: string;
   result?: unknown;
+  /** The operation succeeded, but the cache could not be refreshed afterwards: lists show it after the next refresh. */
+  sync_error?: string;
 }
 
 export interface MultiInstanceOperationResponse {

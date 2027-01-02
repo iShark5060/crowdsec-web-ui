@@ -2,6 +2,7 @@ import { afterEach, expect, test } from 'vitest';
 
 import type { DashboardStatListItem, DashboardStatsResponse } from '../../../shared/contracts';
 import { DEFAULT_MQTT_CONNECTION, DEFAULT_MQTT_PUBLISHING, MQTT_TOP_LISTS } from '../../../shared/mqtt';
+import { createLookbackCondition } from '../../app/lookback';
 import { collectDashboardData } from '../../mqtt/dashboard-data';
 import { buildMessages, getPublishedScopes } from '../../mqtt/messages';
 import type { MqttDocument } from '../../mqtt/settings';
@@ -40,7 +41,7 @@ function start(simulationsEnabled = true) {
       queryWorker,
       publishing: { ...DEFAULT_MQTT_PUBLISHING, ...publishing },
       instanceIds,
-      lookbackMs: controller.config.lookbackMs,
+      createLookback: (now) => createLookbackCondition(controller.config, instanceIds, now),
       simulationsEnabled,
     });
   return { controller, database, collect };

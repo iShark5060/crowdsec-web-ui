@@ -3,6 +3,7 @@ const RETURN_PATHS = new Set([
   '/',
   '/alerts',
   '/decisions',
+  '/ip-inspector',
   '/statistics',
   '/allowlists',
   '/metrics',

@@ -1,6 +1,6 @@
 import BetterSqlite3 from 'better-sqlite3';
 
-import { matchesIpSearchValue } from '../shared/search';
+import { createDecisionIpMatcher, matchesIpSearchValue } from '../shared/search';
 import { installTimestampedConsole } from './logging';
 import { withoutUnavailableIndexHints } from './query-index-fallback';
 import { SQLITE_MEMORY_PRAGMAS } from './sqlite-memory';
@@ -27,7 +27,7 @@ type WorkerData = {
 };
 
 const { dbPath } = workerData as WorkerData;
-installTimestampedConsole();
+installTimestampedConsole(process.argv[3]);
 const database = new BetterSqlite3(dbPath, {
   fileMustExist: true,
   readonly: true,
@@ -40,6 +40,7 @@ database.pragma('busy_timeout = 1000');
 for (const pragma of SQLITE_MEMORY_PRAGMAS) database.pragma(pragma);
 
 try {
+  database.function('decision_covers_ip', { deterministic: true }, createDecisionIpMatcher());
   database.function(
     'matches_ip_search_value',
     { deterministic: true },

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 
 import {
@@ -30,12 +31,15 @@ import {
   parseManualDecisionScenarios,
   type CrowdsecInstanceConfig,
 } from './instances-config';
+import { isLogLevel, LOG_LEVELS, type LogLevel } from './logging';
 import { DEFAULT_UPDATE_CHECK_URL } from './update-check';
 
 type UnknownRecord = Record<string, unknown>;
 type ConfigPath = readonly (string | number)[];
 
 export interface ParsedConfigFile {
+  hostname?: string;
+  logLevel: LogLevel;
   statistics: StatisticsSettings;
   statisticsManaged: Array<keyof StatisticsSettings>;
   environment: NodeJS.ProcessEnv;
@@ -332,6 +336,30 @@ function applySecretReference(
   env[`${targetName}_FILE`] = file;
 }
 
+const HOSTNAME_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+
+function parseHostname(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  const hostname = string(value, 'server.hostname', true).trim();
+  if (!hostname) return undefined;
+  if (net.isIP(hostname)) return hostname;
+  if (
+    hostname.length <= 253 &&
+    hostname.split('.').every((label) => HOSTNAME_LABEL_PATTERN.test(label))
+  )
+    return hostname;
+  throw new Error(
+    `Configuration error: Invalid server.hostname value "${hostname}". Use a hostname such as crowdsec.example.com or an IP address.`,
+  );
+}
+
+function parseLogLevel(value: unknown): LogLevel {
+  if (value === undefined) return 'info';
+  const level = string(value, 'server.logLevel').trim().toLowerCase();
+  if (isLogLevel(level)) return level;
+  throw new Error(`Configuration error: server.logLevel must be one of: ${LOG_LEVELS.join(', ')}.`);
+}
+
 export function parseApplicationConfig(
   parsed: unknown,
   sourceEnv: NodeJS.ProcessEnv,
@@ -345,7 +373,9 @@ export function parseApplicationConfig(
       'ui',
       'auth',
       'notifications',
+      'discord',
       'telegram',
+      'cti',
       'audit',
       'updates',
       'crowdsec',
@@ -361,10 +391,11 @@ export function parseApplicationConfig(
   }
 
   const server = section(root, 'server');
-  knownKeys(server, ['port', 'basePath', 'hostname'], 'server');
+  knownKeys(server, ['port', 'basePath', 'hostname', 'logLevel'], 'server');
   setInteger(env, server, 'port', 'PORT', 'server');
   setString(env, server, 'basePath', 'BASE_PATH', 'server', true);
-  setString(env, server, 'hostname', 'SERVER_HOSTNAME', 'server', true);
+  const hostname = parseHostname(server.hostname);
+  const logLevel = parseLogLevel(server.logLevel);
 
   const storage = section(root, 'storage');
   knownKeys(
@@ -421,6 +452,7 @@ export function parseApplicationConfig(
       'allowlistsSidebarVisible',
       'metricsSidebarVisible',
       'statisticsSidebarVisible',
+      'ipInspectorEnabled',
       'syncWarningVisible',
     ],
     'ui',
@@ -436,6 +468,7 @@ export function parseApplicationConfig(
   setBoolean(env, ui, 'allowlistsSidebarVisible', 'UI_ALLOWLISTS_SIDEBAR_VISIBLE', 'ui');
   setBoolean(env, ui, 'metricsSidebarVisible', 'UI_METRICS_SIDEBAR_VISIBLE', 'ui');
   setBoolean(env, ui, 'statisticsSidebarVisible', 'UI_STATISTICS_SIDEBAR_VISIBLE', 'ui');
+  setBoolean(env, ui, 'ipInspectorEnabled', 'UI_IP_INSPECTOR_ENABLED', 'ui');
   setBoolean(env, ui, 'syncWarningVisible', 'UI_SYNC_WARNING_VISIBLE', 'ui');
 
   const auth = section(root, 'auth');
@@ -515,6 +548,10 @@ export function parseApplicationConfig(
   );
   setBoolean(env, notifications, 'debugPayloads', 'NOTIFICATION_DEBUG_PAYLOADS', 'notifications');
 
+  const discord = section(root, 'discord');
+  knownKeys(discord, ['botToken'], 'discord');
+  applySecretReference(discord.botToken, 'discord.botToken', env, sourceEnv, 'DISCORD_BOT_TOKEN');
+
   const telegram = section(root, 'telegram');
   applySecretReference(
     telegram.botToken,
@@ -524,6 +561,10 @@ export function parseApplicationConfig(
     'TELEGRAM_BOT_TOKEN',
   );
   const telegramConfig = parseTelegramConfig(telegram);
+
+  const cti = section(root, 'cti');
+  knownKeys(cti, ['apiKey'], 'cti');
+  applySecretReference(cti.apiKey, 'cti.apiKey', env, sourceEnv, 'CTI_API_KEY');
 
   const audit = section(root, 'audit');
   knownKeys(audit, ['enabled', 'logFile'], 'audit');
@@ -700,6 +741,8 @@ export function parseApplicationConfig(
     statisticsManaged: Object.keys(section(root, 'statistics')) as Array<keyof StatisticsSettings>,
     environment: env,
     instances: parseInstancesConfig({ instances: root.instances }, sourceEnv),
+    ...(hostname ? { hostname } : {}),
+    logLevel,
     sqliteWalEnabled,
     sqliteIncrementalVacuumEnabled,
     sqliteJournalSizeLimitBytes,
@@ -835,7 +878,9 @@ export const CONFIG_KEY_ORDER = new Map<string, readonly string[]>([
       'updates',
       'auth',
       'notifications',
+      'discord',
       'telegram',
+      'cti',
       'audit',
       'statistics',
       'crowdsec',
@@ -843,7 +888,7 @@ export const CONFIG_KEY_ORDER = new Map<string, readonly string[]>([
     ],
   ],
   ['statistics', ['enabled', 'retentionDays', 'jobInterval', 'jobTimeBudget']],
-  ['server', ['port', 'basePath', 'hostname']],
+  ['server', ['port', 'basePath', 'hostname', 'logLevel']],
   [
     'storage',
     [
@@ -869,6 +914,7 @@ export const CONFIG_KEY_ORDER = new Map<string, readonly string[]>([
       'allowlistsSidebarVisible',
       'metricsSidebarVisible',
       'statisticsSidebarVisible',
+      'ipInspectorEnabled',
       'syncWarningVisible',
     ],
   ],
@@ -894,9 +940,11 @@ export const CONFIG_KEY_ORDER = new Map<string, readonly string[]>([
     ],
   ],
   ['notifications', ['secretKey', 'allowPrivateAddresses', 'debugPayloads']],
+  ['discord', ['botToken']],
   ['telegram', ['botToken', 'serverUrl', 'webUiUrl', 'actions', 'linkExpiry']],
   ['telegram.actions', ['view', 'deleteDecisions', 'addDecisions', 'deleteAlerts']],
   ['telegram.linkExpiry', ['localDays', 'ssoDays']],
+  ['cti', ['apiKey']],
   ['audit', ['enabled', 'logFile']],
   ['crowdsec', ['simulationsEnabled', 'alertFilters', 'manualDecisions', 'sync']],
   [
@@ -1158,11 +1206,7 @@ export function generateApplicationConfig(
 ): UnknownRecord {
   const document: UnknownRecord = {
     statistics: { ...config.statistics },
-    server: {
-      port: config.port,
-      basePath: config.basePath,
-      ...(config.hostname ? { hostname: config.hostname } : {}),
-    },
+    server: { port: config.port, basePath: config.basePath, logLevel: config.logLevel },
     storage: {
       dataDir: config.dbDir,
       cacheDir: config.dbCacheDir ?? config.dbDir,
@@ -1183,6 +1227,7 @@ export function generateApplicationConfig(
       allowlistsSidebarVisible: config.allowlistsSidebarVisible,
       metricsSidebarVisible: config.metricsSidebarVisible,
       statisticsSidebarVisible: config.statisticsSidebarVisible,
+      ipInspectorEnabled: config.ipInspectorEnabled,
       syncWarningVisible: config.syncWarningVisible,
     },
     auth: {
@@ -1302,7 +1347,9 @@ const CONFIG_SECTION_ENV = [
   ['CONFIG_UI', ['ui']],
   ['CONFIG_AUTH', ['auth']],
   ['CONFIG_NOTIFICATIONS', ['notifications']],
+  ['CONFIG_DISCORD', ['discord']],
   ['CONFIG_TELEGRAM', ['telegram']],
+  ['CONFIG_CTI', ['cti']],
   ['CONFIG_AUDIT', ['audit']],
   ['CONFIG_UPDATES', ['updates']],
   ['CONFIG_CROWDSEC', ['crowdsec']],
@@ -1317,6 +1364,7 @@ const CONFIG_VALUE_ENV = [
   ['CONFIG_SERVER_PORT', ['server', 'port']],
   ['CONFIG_SERVER_BASE_PATH', ['server', 'basePath']],
   ['CONFIG_SERVER_HOSTNAME', ['server', 'hostname']],
+  ['CONFIG_SERVER_LOG_LEVEL', ['server', 'logLevel']],
   ['CONFIG_STORAGE_DATA_DIR', ['storage', 'dataDir']],
   ['CONFIG_STORAGE_CACHE_DIR', ['storage', 'cacheDir']],
   ['CONFIG_STORAGE_GEONAMES_DIR', ['storage', 'geonamesDir']],
@@ -1334,6 +1382,7 @@ const CONFIG_VALUE_ENV = [
   ['CONFIG_UI_ALLOWLISTS_SIDEBAR_VISIBLE', ['ui', 'allowlistsSidebarVisible']],
   ['CONFIG_UI_METRICS_SIDEBAR_VISIBLE', ['ui', 'metricsSidebarVisible']],
   ['CONFIG_UI_STATISTICS_SIDEBAR_VISIBLE', ['ui', 'statisticsSidebarVisible']],
+  ['CONFIG_UI_IP_INSPECTOR_ENABLED', ['ui', 'ipInspectorEnabled']],
   ['CONFIG_UI_SYNC_WARNING_VISIBLE', ['ui', 'syncWarningVisible']],
   ['CONFIG_AUTH_ENABLED', ['auth', 'enabled']],
   ['CONFIG_AUTH_PASSWORD_LOGIN_ENABLED', ['auth', 'passwordLogin', 'enabled']],
@@ -1433,7 +1482,9 @@ const CONFIG_SECRET_ENV = [
   ['CONFIG_AUTH_TOTP_SEED', ['auth', 'totpSeed']],
   ['CONFIG_AUTH_OIDC_CLIENT_SECRET', ['auth', 'oidc', 'clientSecret']],
   ['CONFIG_NOTIFICATIONS_SECRET_KEY', ['notifications', 'secretKey']],
+  ['CONFIG_DISCORD_BOT_TOKEN', ['discord', 'botToken']],
   ['CONFIG_TELEGRAM_BOT_TOKEN', ['telegram', 'botToken']],
+  ['CONFIG_CTI_API_KEY', ['cti', 'apiKey']],
 ] as const;
 
 const CONFIG_ARRAY_ENV = [
@@ -2274,6 +2325,10 @@ function initialConfigReference(document: UnknownRecord): UnknownRecord {
       ...notifications,
     },
     // Commented out unless set, so Settings can change it.
+    discord: {
+      botToken: { file: '/run/secrets/discord_bot_token' },
+      ...section(document, 'discord'),
+    },
     telegram: {
       botToken: { file: '/run/secrets/telegram_bot_token' },
       serverUrl: TELEGRAM_DEFAULT_SERVER_URL,
@@ -2291,6 +2346,10 @@ function initialConfigReference(document: UnknownRecord): UnknownRecord {
         ssoDays: TELEGRAM_DEFAULT_EXPIRY_DAYS,
         ...telegramExpiry,
       },
+    },
+    cti: {
+      apiKey: { file: '/run/secrets/cti_api_key' },
+      ...section(document, 'cti'),
     },
     audit: {
       logFile: '/app/data/audit.log',

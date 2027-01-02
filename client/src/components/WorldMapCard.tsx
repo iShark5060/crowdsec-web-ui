@@ -42,7 +42,20 @@ const MAP_INSTANCE_LAYER_STORAGE_KEY = 'crowdsec-web-ui:dashboard:map-instance-l
 // Attack, allowlist and instance dots share one size.
 const MAP_MARKER_RADIUS = 3;
 // Lowest to highest alert intensity.
-const COUNTRY_ALERT_COLORS = ['#ffa59c', '#ff8a81', '#ff6b63', '#f94a4b', '#e32934', '#bd1026'];
+const COUNTRY_ALERT_COLORS = [
+  '#ffc6c0',
+  '#ffb5ad',
+  '#ffa49b',
+  '#ff9289',
+  '#ff8078',
+  '#ff6862',
+  '#fb504f',
+  '#f53d43',
+  '#eb2e39',
+  '#dd2132',
+  '#ce172c',
+  '#bd1026',
+];
 const ATTACK_MARKER_COLOR = '#e00018';
 const ALLOWLIST_MARKER_COLOR = '#16a34a';
 const ALLOWLIST_FLAGGED_RING_COLOR = ATTACK_MARKER_COLOR;
@@ -538,8 +551,9 @@ function loadGeoFeatures(): Promise<GeoFeature[]> {
  * nearly every other country into the lowest color step. A log scale spreads them out.
  */
 function getAlertIntensity(count: number, maxCount: number): number {
-  if (count <= 0 || maxCount <= 0) return 0;
-  return Math.log1p(count) / Math.log1p(maxCount);
+  // Anchor one alert to the lightest shade, even when it is the only alert.
+  if (count <= 1 || maxCount <= 1) return 0;
+  return Math.log(count) / Math.log(maxCount);
 }
 
 function getFeatureCountryCode(feature: ChoroplethBoundFeature): string {
@@ -563,6 +577,7 @@ export function WorldMapCard({
   selectionDisabledReason,
 }: WorldMapCardProps) {
   const { language, t } = useI18n();
+  const geoAttributions = mapLayers?.ipGeolocation.attributions;
   const [geoFeatures, setGeoFeatures] = useState<GeoFeature[]>([]);
   const [isLoadingStats, setIsLoadingStats] = useState(true);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -1276,7 +1291,7 @@ export function WorldMapCard({
       title={selectionDisabledReason}
     >
       <Card className="flex h-full flex-col overflow-hidden">
-        <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+        <CardHeader className="map-header flex flex-wrap items-center justify-between gap-2">
           <CardTitle>{t('components.worldMap.title')}</CardTitle>
           <div
             className="flex flex-wrap gap-1"
@@ -1532,13 +1547,13 @@ export function WorldMapCard({
                   <canvas ref={layerCanvasRef} className="absolute inset-0 h-full w-full" />
                 </div>
               )}
-              {/* GeoNames (location names) and DB-IP Lite (IP geolocation) are CC BY 4.0 and must be credited. */}
+              {/* GeoNames (location names) and DB-IP Lite (IP geolocation) are CC BY 4.0, IP2Location LITE is CC BY-SA 4.0; all must be credited. Each license follows its providers. */}
               <p className="absolute right-2 bottom-1 z-10 text-[10px] text-gray-400 dark:text-gray-500 [&_a:hover]:underline">
                 <span className="sr-only">{t('components.worldMap.dataAttribution')}: </span>
                 <a href="https://www.geonames.org" target="_blank" rel="noreferrer">
                   GeoNames
                 </a>
-                {mapLayers?.ipGeolocation.attribution === 'db-ip' && (
+                {geoAttributions?.includes('db-ip') && (
                   <>
                     {' · '}
                     <a href="https://db-ip.com" target="_blank" rel="noreferrer">
@@ -1554,6 +1569,22 @@ export function WorldMapCard({
                 >
                   CC BY 4.0
                 </a>
+                {geoAttributions?.includes('ip2location') && (
+                  <>
+                    {' | '}
+                    <a href="https://www.ip2location.com" target="_blank" rel="noreferrer">
+                      IP2Location LITE
+                    </a>
+                    {' · '}
+                    <a
+                      href="https://creativecommons.org/licenses/by-sa/4.0/"
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      CC BY-SA 4.0
+                    </a>
+                  </>
+                )}
               </p>
             </div>
           )}

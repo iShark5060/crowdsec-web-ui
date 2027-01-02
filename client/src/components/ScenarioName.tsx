@@ -1,13 +1,19 @@
-import { ExternalLink } from 'lucide-react';
-
+import {
+  scenarioExternalLinkRecord,
+  useResolvedExternalLinks,
+  type ExternalLinkRecord,
+} from '../lib/externalLinks';
 import { useI18n } from '../lib/i18n';
-import { getHubUrl } from '../lib/utils';
+import { ExternalLinksMenu } from './ExternalLinksMenu';
 import { Badge } from './ui/Badge';
 
 interface ScenarioNameProps {
   name?: string | null;
   reason?: string | null;
+  /** Shows the external links offered on scenarios. The page loads them. */
   showLink?: boolean;
+  /** What the scenario belongs to, for links that use more than its name. */
+  linkRecord?: ExternalLinkRecord;
   showReason?: boolean;
   className?: string;
   simulated?: boolean;
@@ -18,12 +24,17 @@ export function ScenarioName({
   name,
   reason,
   showLink = false,
+  linkRecord,
   showReason = false,
   className = '',
   simulated = false,
   size = 'sm',
 }: ScenarioNameProps) {
   const { t } = useI18n();
+  const links = useResolvedExternalLinks(
+    'scenario',
+    showLink && name ? scenarioExternalLinkRecord(name, linkRecord) : null,
+  );
 
   if (!name) return null;
 
@@ -36,8 +47,6 @@ export function ScenarioName({
     namespace = name.substring(0, firstSlashIndex); // exclude the slash
     shortName = name.substring(firstSlashIndex + 1);
   }
-
-  const hubUrl = showLink ? getHubUrl(name) : null;
 
   return (
     <div className={`flex min-w-0 flex-col items-start leading-tight ${className}`}>
@@ -56,18 +65,7 @@ export function ScenarioName({
         >
           {shortName}
         </span>
-        {showLink && hubUrl && (
-          <a
-            href={hubUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="hover:text-primary-600 dark:hover:text-primary-400 flex-shrink-0 text-gray-400 transition-colors"
-            title={t('components.statCard.viewOnHub')}
-            onClick={(event) => event.stopPropagation()}
-          >
-            <ExternalLink size={size === 'lg' ? 16 : 14} />
-          </a>
-        )}
+        <ExternalLinksMenu links={links} variant="subtle" iconSize={size === 'lg' ? 16 : 14} />
       </div>
       {simulated && (
         <Badge variant="warning" className="mt-1">

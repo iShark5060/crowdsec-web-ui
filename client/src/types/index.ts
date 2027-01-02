@@ -24,6 +24,7 @@ export type {
   AlertRecord,
   AlertSource,
   ConfigResponse,
+  IpInspection,
   InstanceEntityRef,
   InstanceOperationResult,
   InstanceSummary,
@@ -99,6 +100,7 @@ export type {
   UpdateAllowlistsSidebarPreferenceRequest,
   UpdateStatisticsSidebarPreferenceRequest,
   UpdateManualRefreshSettingRequest,
+  UpdateIpInspectorSettingRequest,
   UpdateManualDecisionScenariosRequest,
   UpdateManualDecisionDefaultDurationRequest,
   ManualDecisionScenarioSettings,
@@ -152,6 +154,15 @@ export interface WorldMapDatum {
 export type ActivityChartSeriesPoint = AggregatedChartPoint;
 export type ManualRefreshMode = 'delta' | 'latest' | 'full';
 
+/** An instance whose LAPI refuses to delete alerts that are already removed here. */
+export interface BlockedAlertDeletionInstance {
+  instanceId: string;
+  instanceName: string;
+  queued: number;
+  reason: string;
+  lastRequestedAt: string;
+}
+
 export interface RefreshContextValue {
   lastUpdated: Date | null;
   setLastUpdated: Dispatch<SetStateAction<Date | null>>;
@@ -162,9 +173,12 @@ export interface RefreshContextValue {
   /** Whether a historical sync is running. The full status is in useSyncStatus(). */
   isSyncing: boolean;
   manualRefreshEnabled?: boolean;
+  /** Whether the IP Inspector is available (`ui.ipInspectorEnabled`); undefined until the config is known. */
+  ipInspectorEnabled?: boolean;
   lapiConnections?: Record<string, boolean> | null;
   /** Whether the data pages warn about an incomplete last sync (`ui.syncWarningVisible`). */
   syncWarningVisible?: boolean;
+  blockedAlertDeletions?: BlockedAlertDeletionInstance[];
   refreshNow?: (mode: ManualRefreshMode) => Promise<void>;
 }
 

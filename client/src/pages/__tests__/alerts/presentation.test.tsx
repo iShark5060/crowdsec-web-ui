@@ -13,6 +13,7 @@ import {
   chineseI18nValue,
   createDefaultConfigResponse,
   getVisibleColumnHeaderNames,
+  installDefaultExternalLinks,
   toPaginatedAlerts,
 } from './harness';
 
@@ -466,6 +467,7 @@ describe('Alerts page presentation and columns', () => {
   });
 
   test('shows the primary target, distinct target count, and target detail card', async () => {
+    installDefaultExternalLinks();
     vi.mocked(api.fetchAlertsPaginated).mockImplementationOnce(async (page, pageSize) =>
       toPaginatedAlerts(
         [
@@ -621,6 +623,7 @@ describe('Alerts page presentation and columns', () => {
   });
 
   test('shows the instance in alert details only when multiple instances are configured', async () => {
+    installDefaultExternalLinks();
     const config = createDefaultConfigResponse();
     vi.mocked(api.fetchConfig).mockResolvedValue({
       ...config,

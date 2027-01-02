@@ -2,10 +2,9 @@ import {
   Trash2,
   Gavel,
   X,
-  ExternalLink,
-  Shield,
   ShieldBan,
   AlertCircle,
+  Clock,
   Columns3,
   Copy,
   History,
@@ -20,13 +19,18 @@ import {
   useMemo,
   type ReactNode,
 } from 'react';
-import { useSearchParams, Link } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
 
 import {
   DEFAULT_MANUAL_DECISION_DURATION,
   TABLE_COLUMN_DEFINITIONS,
   formatAlertMessage,
 } from '../../../shared/contracts';
+import {
+  DECISION_EXPIRY_WINDOWS,
+  getDecisionExpiryWindow,
+  type DecisionExpiryWindow,
+} from '../../../shared/duration';
 import {
   compileDecisionSearch,
   getSearchDateRange,
@@ -40,13 +44,16 @@ import {
   type SearchParseError,
 } from '../../../shared/search';
 import { AddDecisionModal } from '../components/AddDecisionModal';
+import { AlertLink } from '../components/AlertLink';
 import { CollapsibleSearchControls } from '../components/CollapsibleSearchControls';
 import { CompactRow, type CompactRowDetail } from '../components/CompactRow';
+import { CompactScenarioLinks } from '../components/CompactScenarioLinks';
 import { CompactTableToggle } from '../components/CompactTableToggle';
 import { CountryFlag } from '../components/CountryFlag';
 import { ExternalLinksMenu } from '../components/ExternalLinksMenu';
 import { FilterContextAction } from '../components/FilterBar';
 import { HighlightedSearchInput } from '../components/HighlightedSearchInput';
+import { InspectorLink } from '../components/InspectorLink';
 import { ListExport } from '../components/ListExport';
 import {
   QuickFilterDisabledNotice,
@@ -64,6 +71,7 @@ import { Badge } from '../components/ui/Badge';
 import { HorizontalScrollArea } from '../components/ui/HorizontalScrollArea';
 import { Modal } from '../components/ui/Modal';
 import { ResizableColumnHeader, TableColumnGroup } from '../components/ui/ResizableColumnHeader';
+import { TableErrorRow } from '../components/ui/TableErrorRow';
 import { useRefresh } from '../contexts/useRefresh';
 import { setAlertInstance } from '../lib/alertLocation';
 import {
@@ -81,6 +89,7 @@ import {
   useExternalLinks,
 } from '../lib/externalLinks';
 import { useI18n, type I18nContextValue } from '../lib/i18n';
+import { getLookbackHours } from '../lib/instanceScope';
 import { getQuickFilterCompatibility } from '../lib/quickFilterCompatibility';
 import {
   DECISION_QUICK_FILTER_FIELDS,
@@ -128,6 +137,9 @@ type DecisionDeleteAction =
   | { kind: 'single'; ref: InstanceEntityRef; ownerInstanceId?: string }
   | { kind: 'selected'; refs: InstanceEntityRef[] }
   | { kind: 'ip'; ip: string };
+
+const MAX_GAP_READS = 5;
+const REFILL_INTERVAL_MS = 10_000;
 
 function decisionKey(decision: Pick<DecisionListItem, 'id' | 'instance_id'>): string {
   return `${decision.instance_id || 'default'}\u0000${String(decision.id)}`;
@@ -320,7 +332,8 @@ export function Decisions() {
   useRecentFilter(queryParam ?? '', 'decisions', quickFiltersOpen);
   const dateStartParam = searchParams.get('dateStart') ?? '';
   const dateEndParam = searchParams.get('dateEnd') ?? '';
-  const includeExpiredParam = searchParams.get('include_expired') === 'true';
+  const expiresWithin = getDecisionExpiryWindow(searchParams.get('expires_within'));
+  const includeExpiredParam = !expiresWithin && searchParams.get('include_expired') === 'true';
   const simulationFilter = simulationsEnabled
     ? parseSimulationFilter(searchParams.get('simulation'))
     : 'all';
@@ -336,6 +349,8 @@ export function Decisions() {
   const inFlightLoadKeysRef = useRef(new Map<string, number>());
   const loadRequestSequenceRef = useRef(0);
   const lastCompletedLoadRef = useRef<{ key: string; completedAt: number } | null>(null);
+  const loadedDecisionsRef = useRef<DecisionListItem[]>([]);
+  const lastRefillRef = useRef(0);
   const loadDecisionsRef = useRef<
     (options?: {
       isBackground?: boolean;
@@ -344,6 +359,7 @@ export function Decisions() {
       preserveLoadedPages?: boolean;
       refreshConfig?: boolean;
       forceRefresh?: boolean;
+      automatic?: boolean;
     }) => Promise<void>
   >(async () => {});
   const lastRefreshSignalRef = useRef(refreshSignal);
@@ -431,7 +447,7 @@ export function Decisions() {
     [],
   );
   const visibleDecisionColumnCount = visibleDecisionColumns.length;
-  const externalLinks = useExternalLinks('decision');
+  const externalLinks = useExternalLinks('decisions');
   const hasExternalLinks = externalLinks.length > 0;
   // External links are offered to every role, so the actions column also shows for viewers when there are any.
   const showDecisionActions = !compact && (canDeleteDecision || hasExternalLinks);
@@ -440,7 +456,7 @@ export function Decisions() {
     : visibleDecisionColumnCount + Number(canManageEnforcement) + Number(showDecisionActions);
   const decisionLinksFor = (decision: DecisionListItem) =>
     hasExternalLinks
-      ? resolveExternalLinks(externalLinks, decisionExternalLinkRecord(decision))
+      ? resolveExternalLinks(externalLinks, 'decisions', decisionExternalLinkRecord(decision))
       : [];
   // The compact view fills its two lines from the selected columns and lists the rest below them.
   const compactDecisionSlots = useMemo(() => {
@@ -463,16 +479,7 @@ export function Decisions() {
     return `/alerts?${params.toString()}`;
   };
   const renderAlertLink = (decision: DecisionListItem) => (
-    <Link
-      to={buildAlertHref(decision)}
-      onClick={(event) => event.stopPropagation()}
-      className="bg-primary-50 dark:bg-primary-900/20 text-primary-700 dark:text-primary-300 hover:bg-primary-100 dark:hover:bg-primary-900/30 border-primary-200 dark:border-primary-800 inline-flex items-center gap-1 rounded-md border px-1.5 py-1 transition-colors"
-      title={t('pages.decisions.viewAlert', { id: decision.detail.alert_id })}
-    >
-      <Shield size={14} className="fill-current" aria-hidden="true" />
-      <span className="text-xs font-semibold">{t('tableColumns.alert')}</span>
-      <ExternalLink size={12} className="ml-0.5" aria-hidden="true" />
-    </Link>
+    <AlertLink to={buildAlertHref(decision)} alertId={String(decision.detail.alert_id)} />
   );
   const renderCompactDecision = (
     decision: DecisionListItem,
@@ -494,14 +501,22 @@ export function Decisions() {
                   <CountryFlag code={country} />
                 </span>
               )}
-              <span className="font-mono font-semibold wrap-anywhere">{decision.value}</span>
+              <span className="font-mono font-semibold wrap-anywhere">
+                <InspectorLink value={decision.value} instance={searchParams.get('instance')} />
+              </span>
             </>
           );
         case 'scenario':
           return (
-            <span className="truncate" title={decision.detail.reason}>
-              {decision.detail.reason?.split('/').pop() || '—'}
-            </span>
+            <>
+              <span className="truncate" title={decision.detail.reason}>
+                {decision.detail.reason?.split('/').pop() || '—'}
+              </span>
+              <CompactScenarioLinks
+                scenarios={[decision.detail.reason ?? '']}
+                linkRecord={decisionExternalLinkRecord(decision)}
+              />
+            </>
           );
         case 'expiration':
           return isExpired ? t('pages.decisions.expired') : decisionDuration;
@@ -675,6 +690,7 @@ export function Decisions() {
       if (dateEndParam) filters.dateEnd = dateEndParam;
       if (alertIdFilter) filters.alert_id = alertIdFilter;
       if (includeExpiredParam) filters.include_expired = 'true';
+      if (expiresWithin) filters.expires_within = expiresWithin;
       if (requestedSimulationFilter !== 'all') filters.simulation = requestedSimulationFilter;
       if (showDuplicates) filters.hide_duplicates = 'false';
       return filters;
@@ -685,6 +701,7 @@ export function Decisions() {
       appliedQuery,
       dateEndParam,
       dateStartParam,
+      expiresWithin,
       includeExpiredParam,
       searchParams,
       showDuplicates,
@@ -828,7 +845,11 @@ export function Decisions() {
     simulationFilter,
   );
   const applyFacetSelection = useCallback(
-    (field: FacetField, requestedSelection: SearchFacetSelection) => {
+    (
+      field: FacetField,
+      requestedSelection: SearchFacetSelection,
+      expiryWindow?: DecisionExpiryWindow,
+    ) => {
       if (!applicableQuickFilterFields.has(field)) {
         updatePersistedQuickFilters((current) =>
           setStoredQuickFilterSelection(current, field, requestedSelection),
@@ -845,6 +866,7 @@ export function Decisions() {
 
       const nextParams = new URLSearchParams(searchParams);
       let selection = requestedSelection;
+      if (expiryWindow) nextParams.set('expires_within', expiryWindow);
       if (field === 'status') {
         const includesActive = selection.included.includes('active');
         const includesExpired = selection.included.includes('expired');
@@ -861,6 +883,8 @@ export function Decisions() {
         } else {
           nextParams.delete('include_expired');
         }
+        // Expired decisions are never inside an expiry window.
+        if (nextParams.has('include_expired')) nextParams.delete('expires_within');
       }
       updatePersistedQuickFilters((current) =>
         setStoredQuickFilterSelection(current, field, selection),
@@ -1089,6 +1113,7 @@ export function Decisions() {
       preserveLoadedPages = false,
       refreshConfig = false,
       forceRefresh = false,
+      automatic = false,
     }: {
       isBackground?: boolean;
       page?: number;
@@ -1096,6 +1121,8 @@ export function Decisions() {
       preserveLoadedPages?: boolean;
       refreshConfig?: boolean;
       forceRefresh?: boolean;
+      /** Started by time passing, not by the user or a synchronization. */
+      automatic?: boolean;
     } = {}) => {
       const loadKey = JSON.stringify({
         page,
@@ -1108,7 +1135,8 @@ export function Decisions() {
       });
       const lastCompletedLoad = lastCompletedLoadRef.current;
       if (
-        inFlightLoadKeysRef.current.has(loadKey) ||
+        // The answer of a request that was overtaken is dropped, so it must not keep Retry from loading.
+        inFlightLoadKeysRef.current.get(loadKey) === loadRequestSequenceRef.current ||
         (!forceRefresh &&
           lastCompletedLoad?.key === loadKey &&
           Date.now() - lastCompletedLoad.completedAt < 250)
@@ -1138,9 +1166,52 @@ export function Decisions() {
             ? parseSimulationFilter(searchParams.get('simulation'))
             : 'all';
         const filters = buildServerFilters(requestedSimulationFilter);
-        const decisionsResult = await fetchDecisionsPaginated(page, PAGE_SIZE, filters);
+        const fetchPage = (requestedPage: number) =>
+          automatic
+            ? fetchDecisionsPaginated(requestedPage, PAGE_SIZE, filters, { background: true })
+            : fetchDecisionsPaginated(requestedPage, PAGE_SIZE, filters);
+        let decisionsResult = await fetchPage(page);
         if (!isCurrentRequest()) return;
-        let decisionsData = decisionsResult.data;
+        const loadedKeys = new Set(append ? loadedDecisionsRef.current.map(decisionKey) : []);
+        // Decisions that arrive between page loads shift the next page onto rows already loaded.
+        let decisionsData = decisionsResult.data.filter(
+          (decision) => !loadedKeys.has(decisionKey(decision)),
+        );
+        // Loaded rows the new total no longer counts.
+        let expiredKeys = new Set<string>();
+        if (append && filters.expires_within) {
+          const loaded = loadedDecisionsRef.current;
+          // How many rows of this order are loaded. More than the list holds when a new one arrived unseen.
+          let knownRows = loaded.length;
+          // Rows can expire while a page is requested, and the browser's clock can be off. Compare
+          // with the server's time, and read an earlier page when this one leaves a gap.
+          for (let attempt = 0; ; attempt += 1) {
+            const {
+              as_of: asOf,
+              page: loadedPage,
+              total_pages: pageCount,
+            } = decisionsResult.pagination;
+            const asOfMs = asOf ? Date.parse(asOf) : Date.now();
+            expiredKeys = new Set(
+              loaded.filter((decision) => isDecisionExpired(decision, asOfMs)).map(decisionKey),
+            );
+            decisionsData = decisionsResult.data.filter(
+              (decision) => !loadedKeys.has(decisionKey(decision)),
+            );
+            if (decisionsData.length === 0)
+              knownRows = Math.max(knownRows, loadedPage * PAGE_SIZE + expiredKeys.size);
+            const nextOffset = knownRows - expiredKeys.size;
+            let missingPage: number | null = null;
+            if ((loadedPage - 1) * PAGE_SIZE > nextOffset)
+              missingPage = Math.floor(nextOffset / PAGE_SIZE) + 1;
+            else if (decisionsData.length === 0 && loadedPage < pageCount)
+              missingPage = loadedPage + 1;
+            // The next refresh corrects a list that keeps changing.
+            if (missingPage === null || attempt === MAX_GAP_READS) break;
+            decisionsResult = await fetchPage(missingPage);
+            if (!isCurrentRequest()) return;
+          }
+        }
         let nextPage = decisionsResult.pagination.page;
 
         if (!append && preserveLoadedPages) {
@@ -1151,17 +1222,29 @@ export function Decisions() {
           );
           if (maxPageToRefresh > 1) {
             const remainingPages = await Promise.all(
-              Array.from({ length: maxPageToRefresh - 1 }, (_, index) =>
-                fetchDecisionsPaginated(index + 2, PAGE_SIZE, filters),
-              ),
+              Array.from({ length: maxPageToRefresh - 1 }, (_, index) => fetchPage(index + 2)),
             );
-            decisionsData = [decisionsResult, ...remainingPages].flatMap((result) => result.data);
+            // The pages are read one after the other, so a new decision can shift a row onto two of them.
+            decisionsData = [
+              ...new Map(
+                [decisionsResult, ...remainingPages]
+                  .flatMap((result) => result.data)
+                  .map((decision) => [decisionKey(decision), decision]),
+              ).values(),
+            ];
           }
           nextPage = maxPageToRefresh;
         }
 
         if (!isCurrentRequest()) return;
-        setDecisions((current) => (append ? [...current, ...decisionsData] : decisionsData));
+        setDecisions((current) =>
+          append
+            ? [
+                ...current.filter((decision) => !expiredKeys.has(decisionKey(decision))),
+                ...decisionsData,
+              ]
+            : decisionsData,
+        );
         currentPageRef.current = append ? decisionsResult.pagination.page : nextPage;
         setCurrentPage(currentPageRef.current);
         setTotalPages(decisionsResult.pagination.total_pages);
@@ -1171,7 +1254,11 @@ export function Decisions() {
           .filter((decision) => !isDecisionExpired(decision, Date.now()))
           .map(decisionKey);
         setSelectableDecisionIds((current) =>
-          append ? Array.from(new Set([...current, ...nextSelectableIds])) : nextSelectableIds,
+          append
+            ? Array.from(
+                new Set([...current.filter((id) => !expiredKeys.has(id)), ...nextSelectableIds]),
+              )
+            : nextSelectableIds,
         );
         if (!append) {
           setSelectedDecisionIds((current) =>
@@ -1192,11 +1279,9 @@ export function Decisions() {
             lastCompletedLoadRef.current = { key: loadKey, completedAt: Date.now() };
           }
           if (append) setLoadingMore(false);
-          if (shouldBlockWithInitialLoading) {
-            setInitialLoading(false);
-          } else {
-            setBackgroundLoading(false);
-          }
+          // A superseded request may have raised either flag and will not clear it itself.
+          setInitialLoading(false);
+          setBackgroundLoading(false);
         }
       }
     },
@@ -1216,10 +1301,31 @@ export function Decisions() {
     loadDecisionsRef.current = loadDecisions;
   }, [loadDecisions]);
 
+  // The last row can intersect before passive effects run. Pagination must
+  // see the rows from the same commit as the observed element.
+  useLayoutEffect(() => {
+    loadedDecisionsRef.current = decisions;
+  }, [decisions]);
+
   useEffect(() => {
     const intervalId = window.setInterval(() => setNowMs(Date.now()), 1_000);
     return () => window.clearInterval(intervalId);
   }, []);
+
+  // Time alone can bring new decisions into the window, even without a cache update.
+  // These reads must not keep the server from idling or synchronize it in manual mode.
+  useEffect(() => {
+    if (!expiresWithin) return;
+    const timer = window.setInterval(() => {
+      if (document.hidden || inFlightLoadKeysRef.current.size) return;
+      void loadDecisionsRef.current({
+        isBackground: true,
+        preserveLoadedPages: true,
+        automatic: true,
+      });
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [expiresWithin]);
 
   const lastDecisionElementRef = useCallback(
     (node: HTMLTableRowElement | null) => {
@@ -1227,12 +1333,29 @@ export function Decisions() {
       if (observer.current) observer.current.disconnect();
       observer.current = new IntersectionObserver((entries) => {
         if (entries[0].isIntersecting) {
-          void loadDecisions({ isBackground: true, page: currentPage + 1, append: true });
+          let page = currentPage + 1;
+          if (expiresWithin) {
+            // Rows expire off the top of this order, which moves the next ones to an earlier page.
+            const nowMs = Date.now();
+            const active = loadedDecisionsRef.current.filter(
+              (decision) => !isDecisionExpired(decision, nowMs),
+            );
+            page = Math.min(page, Math.floor(active.length / PAGE_SIZE) + 1);
+          }
+          void loadDecisions({ isBackground: true, page, append: true });
         }
       });
       if (node) observer.current.observe(node);
     },
-    [backgroundLoading, currentPage, hasMoreDecisions, initialLoading, loadDecisions, loadingMore],
+    [
+      backgroundLoading,
+      currentPage,
+      expiresWithin,
+      hasMoreDecisions,
+      initialLoading,
+      loadDecisions,
+      loadingMore,
+    ],
   );
 
   // Sync "q" param to filter state
@@ -1614,8 +1737,28 @@ export function Decisions() {
       }
     }
     const next = new URLSearchParams(searchParams);
+    next.delete('expires_within');
     if (includeExpiredParam) next.delete('include_expired');
     else next.set('include_expired', 'true');
+    setSearchParams(next);
+  };
+
+  const changeExpiryWindow = (window: DecisionExpiryWindow | undefined) => {
+    // An explicit expiration facet could otherwise contradict the window.
+    if (window && compiledSearch.ok && quickFilterCompatibility.compatible) {
+      const status = getSearchFacetSelection(compiledSearch.ast, 'status');
+      if (status.included.length || status.excluded.length) {
+        applyFacetSelection('status', { included: [], excluded: [] }, window);
+        return;
+      }
+    }
+    const next = new URLSearchParams(searchParams);
+    if (window) {
+      next.set('expires_within', window);
+      next.delete('include_expired');
+    } else {
+      next.delete('expires_within');
+    }
     setSearchParams(next);
   };
 
@@ -1664,7 +1807,32 @@ export function Decisions() {
     });
   };
 
-  const visibleDecisions = filteredDecisions;
+  const visibleDecisions = expiresWithin
+    ? filteredDecisions.filter((decision) => !visibleExpiredDecisionIds.has(decisionKey(decision)))
+    : filteredDecisions;
+  const visibleTotal = totalDecisions - (filteredDecisions.length - visibleDecisions.length);
+
+  // Without a visible row nothing can be scrolled into view to load the next ones.
+  const needsRefill =
+    Boolean(expiresWithin) &&
+    visibleTotal > 0 &&
+    filteredDecisions.length > 0 &&
+    visibleDecisions.length === 0 &&
+    !initialLoading &&
+    !backgroundLoading &&
+    !loadingMore;
+  useEffect(() => {
+    // Wait between attempts: with a fast browser clock, the new rows can look expired too.
+    if (
+      !needsRefill ||
+      document.hidden ||
+      Math.abs(nowMs - lastRefillRef.current) < REFILL_INTERVAL_MS
+    )
+      return;
+    lastRefillRef.current = nowMs;
+    void loadDecisionsRef.current({ isBackground: true, automatic: true });
+  }, [needsRefill, nowMs]);
+
   const selectedDecisionCount = selectedFilteredDecisionIds.length;
   const deleteActionTitle =
     pendingDeleteAction?.kind === 'single'
@@ -1677,16 +1845,18 @@ export function Decisions() {
   const pendingDecisionId =
     pendingDeleteAction?.kind === 'single' ? pendingDeleteAction.ref.id : null;
   const pendingIp = pendingDeleteAction?.kind === 'ip' ? pendingDeleteAction.ip : null;
-  const summaryText =
-    initialLoading && !hasLoadedDecisions
+  const loadFailed = !initialLoading && !hasLoadedDecisions;
+  const summaryText = loadFailed
+    ? ''
+    : initialLoading && !hasLoadedDecisions
       ? t('pages.decisions.loading')
       : totalDecisions !== totalUnfilteredDecisions
         ? t('pages.decisions.summaryFiltered', {
             count: visibleDecisions.length,
-            total: totalDecisions,
+            total: visibleTotal,
             unfiltered: totalUnfilteredDecisions,
           })
-        : t('pages.decisions.summary', { count: visibleDecisions.length, total: totalDecisions });
+        : t('pages.decisions.summary', { count: visibleDecisions.length, total: visibleTotal });
   const tableBusy = initialLoading || backgroundLoading || loadingMore;
   const quickFilterProps = {
     page: 'decisions' as const,
@@ -1701,7 +1871,7 @@ export function Decisions() {
     onDateRangeChange: applyDateRange,
     onClearAll: clearQuickFilters,
     onResetQuery: appliedQuery ? clearFilter : undefined,
-    lookbackHours,
+    lookbackHours: getLookbackHours(instances, searchParams.get('instance'), lookbackHours),
     simulation: simulationsEnabled
       ? { value: quickFilterSimulation, onChange: applySimulationSelection }
       : undefined,
@@ -1755,6 +1925,30 @@ export function Decisions() {
               <span className="hidden lg:inline">{t('pages.decisions.duplicates')}</span>
             </button>
           )}
+          <div
+            className={`${visibilityButtonClass} has-focus-visible:outline-primary-500 relative has-focus-visible:outline-2 has-focus-visible:-outline-offset-2 ${expiresWithin ? 'bg-primary-50! text-primary-700! dark:bg-primary-900/40! dark:text-primary-300!' : ''}`}
+            title={t('pages.decisions.expiresWithin')}
+          >
+            {/* Phones have room for either the icon or the selected window. */}
+            <Clock size={18} className={expiresWithin ? 'max-sm:hidden' : ''} aria-hidden="true" />
+            <span className={expiresWithin ? '' : 'hidden lg:inline'} aria-hidden="true">
+              {expiresWithin ?? t('tableColumns.expiration')}
+            </span>
+            {/* The native select covers the segment, so phones open their own picker. */}
+            <select
+              aria-label={t('tableColumns.expiration')}
+              value={expiresWithin ?? ''}
+              onChange={(event) => changeExpiryWindow(getDecisionExpiryWindow(event.target.value))}
+              className="absolute inset-0 h-full w-full cursor-pointer bg-white text-base text-gray-900 opacity-0 dark:bg-gray-800 dark:text-gray-100"
+            >
+              <option value="">{t('common.all')}</option>
+              {DECISION_EXPIRY_WINDOWS.map((window) => (
+                <option key={window} value={window}>
+                  {window}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
         <div className="contents sm:ml-auto sm:flex sm:min-w-0 sm:flex-1 sm:items-start sm:justify-end sm:gap-2 lg:ml-2">
           <CollapsibleSearchControls
@@ -1943,6 +2137,12 @@ export function Decisions() {
                     {t('pages.decisions.loading')}
                   </td>
                 </tr>
+              ) : loadFailed ? (
+                <TableErrorRow
+                  colSpan={decisionTableColSpan}
+                  message={t('pages.decisions.loadFailed')}
+                  onRetry={() => void loadDecisions({ refreshConfig: true })}
+                />
               ) : visibleDecisions.length === 0 ? (
                 <tr>
                   <td
@@ -2030,6 +2230,7 @@ export function Decisions() {
                                   <ScenarioName
                                     name={decision.detail.reason}
                                     showLink={true}
+                                    linkRecord={decisionExternalLinkRecord(decision)}
                                     simulated={simulationsEnabled && isSimulatedDecision(decision)}
                                   />
                                 </td>
@@ -2107,7 +2308,10 @@ export function Decisions() {
                                   className="max-w-[200px] truncate px-6 py-4 font-mono text-sm text-gray-900 dark:text-gray-100"
                                   title={decision.value}
                                 >
-                                  {decision.value}
+                                  <InspectorLink
+                                    value={decision.value}
+                                    instance={searchParams.get('instance')}
+                                  />
                                 </td>
                               );
                             case 'action':

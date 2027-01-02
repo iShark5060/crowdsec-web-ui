@@ -19,6 +19,7 @@
 #   port: 3000
 #   basePath: ""
 #   hostname: crowdsec.example.com # Name announced to remote services, such as the SMTP EHLO name; defaults to localhost.
+#   logLevel: info # Lowest level written to the application log: info, warn, or error. Does not affect audit entries.
 
 # statistics:
 #   enabled: true # Durable historical attack and decision summaries; on for new installations, opt-in for existing ones.
@@ -32,7 +33,8 @@
 #   geonamesDir: /app/geonames
 #   # IP geolocation databases (MMDB) that fill locations CrowdSec left empty. The image
 #   # bundles DB-IP Lite; a directory with GeoLite2-City.mmdb and GeoLite2-ASN.mmdb, such
-#   # as CrowdSec's /var/lib/crowdsec/data, takes precedence. An empty value turns it off.
+#   # as CrowdSec's /var/lib/crowdsec/data, takes precedence. IP2LOCATION-LITE-DB11.MMDB and
+#   # IP2LOCATION-LITE-ASN.MMDB come next. An empty value turns it off.
 #   ipGeoDir: /app/ipgeo
 #   walEnabled: true # cache.db and statistics.db; set to false for filesystems that do not support SQLite WAL.
 #   incrementalVacuumEnabled: true # Enables bounded idle maintenance for compatible cache databases.
@@ -52,6 +54,8 @@
 #   statisticsSidebarVisible: true
 #   # Show the Metrics sidebar link. Omit to manage it from Settings.
 #   metricsSidebarVisible: true
+#   # Enable the IP Inspector. Omit to manage it from Settings.
+#   ipInspectorEnabled: true
 #   # Warn on the data pages when an instance's last sync did not complete.
 #   syncWarningVisible: false
 
@@ -93,6 +97,14 @@
 #     file: /run/secrets/notification_secret_key
 #   allowPrivateAddresses: true
 #   debugPayloads: false
+
+# discord:
+#   botToken:
+#     file: /run/secrets/discord_bot_token
+
+# cti: # Reputation from CrowdSec CTI in the IP Inspector.
+#   apiKey:
+#     file: /run/secrets/cti_api_key
 
 # telegram:
 #   Set these here only to lock them in Settings; everything except serverUrl

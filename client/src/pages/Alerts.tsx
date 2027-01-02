@@ -53,13 +53,15 @@ import { AddDecisionModal } from '../components/AddDecisionModal';
 import { AlertSessionScenarioGroup } from '../components/AlertSessionScenarioGroup';
 import { CollapsibleSearchControls } from '../components/CollapsibleSearchControls';
 import { CompactRow, type CompactRowDetail } from '../components/CompactRow';
+import { CompactScenarioLinks } from '../components/CompactScenarioLinks';
 import { CompactTableToggle } from '../components/CompactTableToggle';
 import { ContextSummary } from '../components/ContextSummary';
 import { CountryFlag } from '../components/CountryFlag';
 import { EventCard } from '../components/EventCard';
-import { ExternalLinksMenu } from '../components/ExternalLinksMenu';
+import { ExternalLinksMenu, ExternalLinkValue } from '../components/ExternalLinksMenu';
 import { FilterContextAction } from '../components/FilterBar';
 import { HighlightedSearchInput } from '../components/HighlightedSearchInput';
+import { InspectorLink } from '../components/InspectorLink';
 import { ListExport } from '../components/ListExport';
 import { MetadataFieldOrderModal } from '../components/MetadataFieldOrderModal';
 import {
@@ -79,6 +81,7 @@ import { Collapsible } from '../components/ui/Collapsible';
 import { HorizontalScrollArea } from '../components/ui/HorizontalScrollArea';
 import { Modal, type ModalNavigation } from '../components/ui/Modal';
 import { ResizableColumnHeader, TableColumnGroup } from '../components/ui/ResizableColumnHeader';
+import { TableErrorRow } from '../components/ui/TableErrorRow';
 import { useRefresh } from '../contexts/useRefresh';
 import {
   formatAlertSessionDuration,
@@ -111,9 +114,11 @@ import {
   alertExternalLinkRecord,
   resolveExternalLinks,
   useExternalLinks,
+  useResolvedExternalLinks,
 } from '../lib/externalLinks';
 import { useHistoryBackedOverlay } from '../lib/historyOverlay';
 import { useI18n, type I18nContextValue } from '../lib/i18n';
+import { getLookbackHours } from '../lib/instanceScope';
 import { useMetadataFieldRanks } from '../lib/metadataFieldOrder';
 import { getQuickFilterCompatibility } from '../lib/quickFilterCompatibility';
 import {
@@ -721,7 +726,7 @@ export function Alerts() {
     [],
   );
   const visibleAlertColumnCount = visibleAlertColumns.length;
-  const externalLinks = useExternalLinks('alert');
+  const externalLinks = useExternalLinks('alerts');
   const hasExternalLinks = externalLinks.length > 0;
   // External links are offered to every role, so the actions column also shows for viewers when there are any.
   const showAlertActions = !compact && (canManageEnforcement || hasExternalLinks);
@@ -1198,7 +1203,8 @@ export function Alerts() {
         refreshConfig,
       });
       const inFlightLoad = inFlightLoadKeysRef.current.get(loadKey);
-      if (inFlightLoad) return inFlightLoad.promise;
+      // The answer of a request that was overtaken is dropped, so it must not keep Retry from loading.
+      if (inFlightLoad?.requestId === loadRequestSequenceRef.current) return inFlightLoad.promise;
       const lastCompletedLoad = lastCompletedLoadRef.current;
       if (
         !forceRefresh &&
@@ -1377,6 +1383,7 @@ export function Alerts() {
     alertSessionsRef.current = [];
     currentPageRef.current = 1;
     hasLoadedAlertsRef.current = false;
+    setHasLoadedAlerts(false);
     setAlerts([]);
     setAlertSessions([]);
     setSelectableAlertIds([]);
@@ -1612,13 +1619,14 @@ export function Alerts() {
   const selectedAlertId = selectedAlert ? String(selectedAlert.id) : null;
   // Alerts of different instances can share an id, so decisions follow the instance as well.
   const selectedAlertDecisionsKey = selectedAlert ? alertKey(selectedAlert) : null;
-  const selectedAlertLinks = useMemo(
-    () =>
-      selectedAlert
-        ? resolveExternalLinks(externalLinks, alertExternalLinkRecord(selectedAlert))
-        : [],
-    [externalLinks, selectedAlert],
+  const selectedAlertLinkRecord = useMemo(
+    () => (selectedAlert ? alertExternalLinkRecord(selectedAlert) : null),
+    [selectedAlert],
   );
+  const selectedAlertLinks = useResolvedExternalLinks('alerts', selectedAlertLinkRecord);
+  const selectedAlertSourceLinks = useResolvedExternalLinks('source', selectedAlertLinkRecord);
+  const selectedAlertLocationLinks = useResolvedExternalLinks('location', selectedAlertLinkRecord);
+  const selectedAlertAsLinks = useResolvedExternalLinks('as', selectedAlertLinkRecord);
   const hasMoreModalDecisions = modalDecisionsPage < modalDecisionsTotalPages;
 
   const loadModalDecisions = useCallback(
@@ -2411,6 +2419,19 @@ export function Alerts() {
     selectedAlertEvents.some(isAppSecEvent);
   const selectedAlertIsSimulated = selectedAlert ? isSimulatedAlert(selectedAlert) : false;
   const selectedAlertSourceValue = getAlertSourceValue(selectedAlert?.source);
+  // Taken from the link values, which leave out coordinates that stand for an unknown position.
+  const { latitude: selectedAlertLatitude, longitude: selectedAlertLongitude } =
+    selectedAlertLinkRecord?.values ?? {};
+  const selectedAlertCoordinates =
+    selectedAlertLatitude != null && selectedAlertLongitude != null
+      ? t('pages.alerts.coordinates', {
+          latitude: selectedAlertLatitude,
+          longitude: selectedAlertLongitude,
+        })
+      : null;
+  const selectedAlertAs = selectedAlert?.source?.as_number
+    ? `${selectedAlert.source.as_name || ''} (AS${selectedAlert.source.as_number})`.trim()
+    : selectedAlert?.source?.as_name;
   const selectedAlertAggregateSourceCount = selectedAlert
     ? getAggregateSourceCount(selectedAlert)
     : null;
@@ -2442,8 +2463,10 @@ export function Alerts() {
   const alertSessionCountLabel = hasMoreAlerts
     ? `${alertSessions.length}+`
     : String(alertSessions.length);
-  const summaryText =
-    initialLoading && !hasLoadedAlerts
+  const loadFailed = !initialLoading && !hasLoadedAlerts;
+  const summaryText = loadFailed
+    ? ''
+    : initialLoading && !hasLoadedAlerts
       ? t('pages.alerts.loading')
       : groupedView
         ? totalAlerts !== totalUnfilteredAlerts
@@ -2475,7 +2498,7 @@ export function Alerts() {
     onDateRangeChange: applyDateRange,
     onClearAll: clearQuickFilters,
     onResetQuery: appliedQuery ? clearAllFilters : undefined,
-    lookbackHours,
+    lookbackHours: getLookbackHours(instances, searchParams.get('instance'), lookbackHours),
     simulation: simulationsEnabled
       ? { value: quickFilterSimulation, onChange: applySimulationSelection }
       : undefined,
@@ -2614,6 +2637,7 @@ export function Alerts() {
               name={alert.scenario}
               reason={alert.reason}
               showLink={true}
+              linkRecord={alertExternalLinkRecord(alert)}
               simulated={simulationsEnabled && isSimulatedAlert(alert)}
             />
           </td>
@@ -2715,7 +2739,11 @@ export function Alerts() {
             className="max-w-[200px] truncate px-6 py-4 font-mono text-sm text-gray-900 dark:text-gray-100"
             title={sourceValue}
           >
-            {sourceValue || '-'}
+            {sourceValue ? (
+              <InspectorLink value={sourceValue} instance={searchParams.get('instance')} />
+            ) : (
+              '-'
+            )}
           </td>
         );
       }
@@ -2762,7 +2790,7 @@ export function Alerts() {
     const sourceValue = getAlertSourceValue(alert.source);
     const deleteLabel = session ? t('pages.alerts.deleteSession') : t('pages.alerts.deleteAlert');
     const rowLinks = hasExternalLinks
-      ? resolveExternalLinks(externalLinks, alertExternalLinkRecord(alert, session))
+      ? resolveExternalLinks(externalLinks, 'alerts', alertExternalLinkRecord(alert, session))
       : [];
 
     return (
@@ -2851,6 +2879,7 @@ export function Alerts() {
                   key={group.kind ?? ''}
                   group={group}
                   simulated={simulationsEnabled && isSimulatedAlert(session.latest)}
+                  linkRecord={alertExternalLinkRecord(session.latest, session)}
                 />
               ))}
             </div>
@@ -2922,9 +2951,15 @@ export function Alerts() {
             .filter(Boolean)
             .join(', ');
           return (
-            <span className="truncate text-sm font-semibold" title={scenarios.join(', ')}>
-              {names || alert.reason || `#${alert.id}`}
-            </span>
+            <>
+              <span className="truncate text-sm font-semibold" title={scenarios.join(', ')}>
+                {names || alert.reason || `#${alert.id}`}
+              </span>
+              <CompactScenarioLinks
+                scenarios={scenarios}
+                linkRecord={alertExternalLinkRecord(alert, groupedSession)}
+              />
+            </>
           );
         }
         case 'source': {
@@ -2937,10 +2972,13 @@ export function Alerts() {
                 </span>
               )}
               <span className="truncate font-mono">
-                {sourceValue ||
-                  (aggregateCount !== null
-                    ? t('pages.alerts.aggregateSource', { count: aggregateCount })
-                    : '—')}
+                {sourceValue ? (
+                  <InspectorLink value={sourceValue} instance={searchParams.get('instance')} />
+                ) : aggregateCount !== null ? (
+                  t('pages.alerts.aggregateSource', { count: aggregateCount })
+                ) : (
+                  '—'
+                )}
               </span>
             </>
           );
@@ -3116,7 +3154,11 @@ export function Alerts() {
       });
     }
     const compactLinks = hasExternalLinks
-      ? resolveExternalLinks(externalLinks, alertExternalLinkRecord(alert, groupedSession))
+      ? resolveExternalLinks(
+          externalLinks,
+          'alerts',
+          alertExternalLinkRecord(alert, groupedSession),
+        )
       : [];
     const compactLinksSubject = groupedSession
       ? t('components.externalLinks.subjectSession', { source: sourceValue ?? alert.id })
@@ -3541,6 +3583,12 @@ export function Alerts() {
                     {t('pages.alerts.loading')}
                   </td>
                 </tr>
+              ) : loadFailed ? (
+                <TableErrorRow
+                  colSpan={alertTableColSpan}
+                  message={t('pages.alerts.loadFailed')}
+                  onRetry={() => void loadAlerts({ refreshConfig: true })}
+                />
               ) : alertTableRowCount === 0 ? (
                 <tr>
                   <td
@@ -3707,6 +3755,7 @@ export function Alerts() {
                     name={selectedAlert.scenario}
                     reason={selectedAlert.reason}
                     showLink={true}
+                    linkRecord={selectedAlertLinkRecord ?? undefined}
                     showReason={true}
                     simulated={simulationsEnabled && selectedAlertIsSimulated}
                     size="lg"
@@ -3717,32 +3766,25 @@ export function Alerts() {
                 <h4 className={ALERT_DETAIL_LABEL_CLASS_NAME}>{t('pages.alerts.location')}</h4>
                 <div className={`${ALERT_DETAIL_PRIMARY_CLASS_NAME} flex items-center gap-2`}>
                   {selectedAlert.source?.cn && <CountryFlag code={selectedAlert.source.cn} />}
-                  <span
-                    className="truncate"
-                    title={getCountryName(selectedAlert.source?.cn, language) || '-'}
+                  {/* The coordinates carry the links; without them the country does. */}
+                  <ExternalLinkValue
+                    links={selectedAlertCoordinates ? [] : selectedAlertLocationLinks}
+                    label={getCountryName(selectedAlert.source?.cn, language) || '-'}
                   >
                     {getCountryName(selectedAlert.source?.cn, language) || '-'}
-                  </span>
+                  </ExternalLinkValue>
                 </div>
-                {selectedAlert.source?.latitude && selectedAlert.source?.longitude && (
+                {selectedAlertCoordinates && (
                   <div
                     className={`${ALERT_DETAIL_SECONDARY_CLASS_NAME} mt-1 overflow-hidden font-mono`}
                   >
-                    <a
-                      href={`https://www.google.com/maps?q=${encodeURIComponent(String(selectedAlert.source.latitude))},${encodeURIComponent(String(selectedAlert.source.longitude))}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="hover:text-primary-600 dark:hover:text-primary-400 flex max-w-full min-w-0 items-center gap-1 transition-colors"
-                      title={t('pages.alerts.viewOnGoogleMaps')}
+                    <ExternalLinkValue
+                      links={selectedAlertLocationLinks}
+                      label={selectedAlertCoordinates}
+                      iconSize={10}
                     >
-                      <span className="truncate">
-                        {t('pages.alerts.coordinates', {
-                          latitude: selectedAlert.source.latitude,
-                          longitude: selectedAlert.source.longitude,
-                        })}
-                      </span>
-                      <ExternalLink size={10} className="shrink-0" />
-                    </a>
+                      {selectedAlertCoordinates}
+                    </ExternalLinkValue>
                   </div>
                 )}
               </div>
@@ -3750,18 +3792,13 @@ export function Alerts() {
                 <h4 className={ALERT_DETAIL_LABEL_CLASS_NAME}>{t('tableColumns.source')}</h4>
                 <div className="flex min-w-0 items-center gap-2">
                   {selectedAlertSourceValue ? (
-                    <a
-                      href={`https://app.crowdsec.net/cti/${encodeURIComponent(String(selectedAlertSourceValue))}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className={`${ALERT_DETAIL_PRIMARY_CLASS_NAME} hover:text-primary-600 dark:hover:text-primary-400 flex max-w-full items-center gap-1 overflow-hidden font-mono transition-colors`}
-                      title={t('pages.alerts.viewOnCti')}
+                    <ExternalLinkValue
+                      links={selectedAlertSourceLinks}
+                      label={selectedAlertSourceValue}
+                      className={`${ALERT_DETAIL_PRIMARY_CLASS_NAME} font-mono`}
                     >
-                      <span className="truncate" title={String(selectedAlertSourceValue)}>
-                        {selectedAlertSourceValue}
-                      </span>
-                      <ExternalLink size={14} className="shrink-0" />
-                    </a>
+                      {selectedAlertSourceValue}
+                    </ExternalLinkValue>
                   ) : selectedAlertAggregateSourceCount !== null ? (
                     <span
                       className={`${ALERT_DETAIL_PRIMARY_CLASS_NAME} truncate`}
@@ -3788,27 +3825,14 @@ export function Alerts() {
                     </div>
                   )}
                 <div className={`${ALERT_DETAIL_SECONDARY_CLASS_NAME} mt-1 overflow-hidden`}>
-                  {selectedAlert.source?.as_number && (
-                    <a
-                      href={`https://bgp.he.net/AS${encodeURIComponent(selectedAlert.source.as_number)}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="hover:text-primary-600 dark:hover:text-primary-400 flex max-w-full min-w-0 items-center gap-1 transition-colors"
-                      title={t('pages.alerts.viewAsInfo')}
+                  {selectedAlertAs && (
+                    <ExternalLinkValue
+                      links={selectedAlertAsLinks}
+                      label={selectedAlertAs}
+                      iconSize={12}
                     >
-                      <span
-                        className="truncate"
-                        title={`${selectedAlert.source?.as_name || ''} (AS${selectedAlert.source.as_number})`.trim()}
-                      >
-                        {selectedAlert.source?.as_name} (AS{selectedAlert.source.as_number})
-                      </span>
-                      <ExternalLink size={12} className="shrink-0" />
-                    </a>
-                  )}
-                  {!selectedAlert.source?.as_number && selectedAlert.source?.as_name && (
-                    <span className="block truncate" title={selectedAlert.source.as_name}>
-                      {selectedAlert.source.as_name}
-                    </span>
+                      {selectedAlertAs}
+                    </ExternalLinkValue>
                   )}
                 </div>
                 {selectedAlertAllowlistReasons.length > 0 && (

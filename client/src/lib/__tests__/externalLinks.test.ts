@@ -12,10 +12,13 @@ import en from '../../locales/en.json';
 import es from '../../locales/es.json';
 import fr from '../../locales/fr.json';
 import hi from '../../locales/hi.json';
+import it from '../../locales/it.json';
 import ja from '../../locales/ja.json';
 import ko from '../../locales/ko.json';
+import ptPT from '../../locales/pt-PT.json';
 import pt from '../../locales/pt.json';
 import ru from '../../locales/ru.json';
+import zhTW from '../../locales/zh-TW.json';
 import zh from '../../locales/zh.json';
 import type { AlertRecord, AlertSession, DecisionListItem, SlimAlert } from '../../types';
 import {
@@ -24,10 +27,16 @@ import {
   createExternalLink,
   decisionExternalLinkRecord,
   deleteExternalLink,
+  inspectionExternalLinkRecord,
+  instanceExternalLinkRecord,
   refreshExternalLinks,
+  reorderExternalLinks,
   resetExternalLinksCache,
+  setExternalLinkEnabled,
   translateExternalLinkError,
   useExternalLinks,
+  useExternalLinksState,
+  useScenarioExternalLinks,
 } from '../externalLinks';
 
 const slimAlert: SlimAlert = {
@@ -48,7 +57,6 @@ const slimAlert: SlimAlert = {
 describe('alertExternalLinkRecord', () => {
   test('takes the values and time range of a listed alert', () => {
     expect(alertExternalLinkRecord(slimAlert)).toEqual({
-      type: 'alert',
       instanceId: 'alpha',
       start: '2026-03-23T10:00:00.000Z',
       stop: '2026-03-23T10:02:00.000Z',
@@ -60,7 +68,12 @@ describe('alertExternalLinkRecord', () => {
         country: 'DE',
         as_number: '64496',
         as_name: 'Example',
+        latitude: undefined,
+        longitude: undefined,
         scenario: 'crowdsecurity/ssh-bf',
+        scenario_author: 'crowdsecurity',
+        scenario_name: 'ssh-bf',
+        hub_type: 'scenarios',
         target: 'ssh',
         machine: 'host-a',
         instance: 'alpha',
@@ -88,6 +101,14 @@ describe('alertExternalLinkRecord', () => {
     }).values;
     expect(values.ip).toBeUndefined();
     expect(values.value).toBe('192.0.2.0/24');
+  });
+
+  test('takes the IP address from the value and passes on coordinates', () => {
+    const { values } = alertExternalLinkRecord({
+      ...slimAlert,
+      source: { value: '192.0.2.9', latitude: 52.5, longitude: '13.4' },
+    });
+    expect(values).toMatchObject({ ip: '192.0.2.9', latitude: '52.5', longitude: '13.4' });
   });
 
   const session: AlertSession = {
@@ -130,6 +151,24 @@ describe('alertExternalLinkRecord', () => {
   });
 });
 
+describe('coordinates of an alert', () => {
+  const coordinates = (latitude: unknown, longitude: unknown) => {
+    const { values } = alertExternalLinkRecord({
+      ...slimAlert,
+      source: { ...slimAlert.source, latitude, longitude },
+    } as SlimAlert);
+    return [values.latitude, values.longitude];
+  };
+
+  test('leaves out an unknown position but keeps a single zero', () => {
+    expect(coordinates(0, 0)).toEqual([undefined, undefined]);
+    expect(coordinates('0', '0')).toEqual([undefined, undefined]);
+    expect(coordinates(51.5, undefined)).toEqual([undefined, undefined]);
+    expect(coordinates(0, 6.6)).toEqual(['0', '6.6']);
+    expect(coordinates(51.5, 0)).toEqual(['51.5', '0']);
+  });
+});
+
 describe('decisionExternalLinkRecord', () => {
   const decision: DecisionListItem = {
     id: 42,
@@ -146,7 +185,6 @@ describe('decisionExternalLinkRecord', () => {
 
   test('takes the values of a decision and classifies its value', () => {
     expect(decisionExternalLinkRecord(decision)).toEqual({
-      type: 'decision',
       instanceId: 'beta',
       start: '2026-03-23T10:00:00.000Z',
       stop: '2026-03-23T10:00:00.000Z',
@@ -158,6 +196,9 @@ describe('decisionExternalLinkRecord', () => {
         country: 'FR',
         as_name: 'OVH',
         scenario: 'crowdsecurity/http-probing',
+        scenario_author: 'crowdsecurity',
+        scenario_name: 'http-probing',
+        hub_type: 'scenarios',
         target: 'www.example.com',
         machine: 'host-b',
         instance: 'beta',
@@ -169,15 +210,52 @@ describe('decisionExternalLinkRecord', () => {
   });
 });
 
+describe('records of several instances', () => {
+  const inspected = (id: string) => ({
+    instance_id: id,
+    instance_name: id.toUpperCase(),
+    synced_through: null,
+    incomplete: false,
+    allowlist: { status: 'unsupported' as const, allowlisted: false },
+    decisions: [],
+  });
+
+  test('names the instance of an inspection only when there is one', () => {
+    expect(inspectionExternalLinkRecord({ ip: '192.0.2.1', instances: [inspected('alpha')] })).toEqual({
+      instanceId: 'alpha',
+      values: { ip: '192.0.2.1', value: '192.0.2.1', scope: 'Ip', instance: 'alpha', instance_name: 'ALPHA' },
+    });
+    expect(
+      inspectionExternalLinkRecord({ ip: '192.0.2.1', instances: [inspected('alpha'), inspected('beta')] }),
+    ).toEqual({ values: { ip: '192.0.2.1', value: '192.0.2.1', scope: 'Ip' } });
+  });
+
+  test('names the selected instance of totals', () => {
+    const instances = [
+      { id: 'alpha', name: 'Customer A' },
+      { id: 'beta', name: 'Customer B' },
+    ];
+    const alpha = { instanceId: 'alpha', values: { instance: 'alpha', instance_name: 'Customer A' } };
+    expect(instanceExternalLinkRecord('all', instances)).toEqual({ values: {} });
+    expect(instanceExternalLinkRecord('alpha', instances)).toEqual(alpha);
+    // The only visible instance is never selected, since there is no menu for it.
+    expect(instanceExternalLinkRecord('all', instances.slice(0, 1))).toEqual(alpha);
+    // Before the instances are known.
+    expect(instanceExternalLinkRecord('all', [])).toEqual({ values: {} });
+    expect(instanceExternalLinkRecord('alpha', [])).toEqual({ instanceId: 'alpha', values: { instance: 'alpha' } });
+  });
+});
+
 describe('external link store', () => {
-  const stored = (id: string, appliesTo: ExternalLink['applies_to']): ExternalLink => ({
+  const stored = (id: string, ...places: ExternalLink['places']): ExternalLink => ({
     id,
     name: id,
     url: 'https://example.com/{{ip}}',
     description: null,
-    applies_to: appliesTo,
+    places,
     time_padding_minutes: 0,
     instance_ids: null,
+    enabled: true,
     created_at: '',
     updated_at: '',
   });
@@ -187,17 +265,72 @@ describe('external link store', () => {
     resetExternalLinksCache();
   });
 
+  test('lists the links of several scenarios once each, named by scenario', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          links: [
+            {
+              ...stored('hub', 'scenario'),
+              url: 'https://example.com/{{instance}}/{{scenario_name}}',
+              description: 'Hub',
+            },
+          ],
+        }),
+      ),
+    );
+    const record = { values: { instance: 'alpha' } };
+    const several = renderHook(() => useScenarioExternalLinks(['a/one', 'a/two', 'a/one', ''], record));
+    const single = renderHook(() => useScenarioExternalLinks(['a/one'], record));
+    await act(() => refreshExternalLinks());
+    expect(several.result.current.map(({ url, description }) => [url, description])).toEqual([
+      ['https://example.com/alpha/one', 'a/one'],
+      ['https://example.com/alpha/two', 'a/two'],
+    ]);
+    expect(single.result.current.map(({ url, description }) => [url, description])).toEqual([
+      ['https://example.com/alpha/one', 'Hub'],
+    ]);
+  });
+
+  test('lists a link once when it opens the same page for several scenarios', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          links: [
+            { ...stored('ip', 'scenario'), description: 'Address lookup' },
+            { ...stored('other', 'scenario'), description: null },
+            { ...stored('author', 'scenario'), url: 'https://example.com/{{scenario_author}}' },
+          ],
+        }),
+      ),
+    );
+    const { result } = renderHook(() =>
+      useScenarioExternalLinks(['a/one', 'a/two', 'b/three'], { values: { ip: '192.0.2.1' } }),
+    );
+    await act(() => refreshExternalLinks());
+    // Two configured links stay apart even when they open the same page.
+    expect(result.current.map(({ name, url, description }) => [name, url, description])).toEqual([
+      ['ip', 'https://example.com/192.0.2.1', 'Address lookup'],
+      ['other', 'https://example.com/192.0.2.1', null],
+      ['author', 'https://example.com/a', 'a/one, a/two'],
+      ['author', 'https://example.com/b', 'b/three'],
+    ]);
+    expect(new Set(result.current.map(({ id }) => id)).size).toBe(4);
+  });
+
   test('gives each page the links offered on its records', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async () =>
         Response.json({
-          links: [stored('both', 'all'), stored('alerts', 'alerts'), stored('decisions', 'decisions')],
+          links: [stored('both', 'alerts', 'decisions'), stored('alerts', 'alerts'), stored('decisions', 'decisions')],
         }),
       ),
     );
-    const alerts = renderHook(() => useExternalLinks('alert'));
-    const decisions = renderHook(() => useExternalLinks('decision'));
+    const alerts = renderHook(() => useExternalLinks('alerts'));
+    const decisions = renderHook(() => useExternalLinks('decisions'));
     await act(() => refreshExternalLinks());
     expect(alerts.result.current.map((link) => link.id)).toEqual(['both', 'alerts']);
     expect(decisions.result.current.map((link) => link.id)).toEqual(['both', 'decisions']);
@@ -223,10 +356,10 @@ describe('external link store', () => {
     const answerNextUser = answer;
 
     await act(async () => {
-      answerNextUser(Response.json({ links: [stored('mine', 'all')] }));
+      answerNextUser(Response.json({ links: [stored('mine', 'alerts')] }));
       await nextUser;
     });
-    const { result, unmount } = renderHook(() => useExternalLinks('alert'));
+    const { result, unmount } = renderHook(() => useExternalLinks('alerts'));
     expect(result.current.map((link) => link.id)).toEqual(['mine']);
     unmount();
   });
@@ -245,13 +378,13 @@ describe('external link store', () => {
     const previousUser = refreshExternalLinks();
     resetExternalLinksCache();
 
-    answer(Response.json({ links: [stored('theirs', 'all')] }));
+    answer(Response.json({ links: [stored('theirs', 'alerts')] }));
     expect(await previousUser).toBe(false);
     vi.stubGlobal(
       'fetch',
       vi.fn(() => new Promise<Response>(() => undefined)),
     );
-    const { result, unmount } = renderHook(() => useExternalLinks('alert'));
+    const { result, unmount } = renderHook(() => useExternalLinks('alerts'));
     expect(result.current).toEqual([]);
     unmount();
   });
@@ -259,7 +392,7 @@ describe('external link store', () => {
   test('keeps a deletion when a load started before it answers afterwards', async () => {
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () => Response.json({ links: [stored('kept', 'all'), stored('gone', 'all')] })),
+      vi.fn(async () => Response.json({ links: [stored('kept', 'alerts'), stored('gone', 'alerts')] })),
     );
     await refreshExternalLinks();
 
@@ -280,15 +413,91 @@ describe('external link store', () => {
     );
     await deleteExternalLink('gone');
 
-    answerLoad(Response.json({ links: [stored('kept', 'all'), stored('gone', 'all')] }));
+    answerLoad(Response.json({ links: [stored('kept', 'alerts'), stored('gone', 'alerts')] }));
     expect(await staleLoad).toBe(false);
     // The next page to open loads afresh instead of sharing the stale load.
     const freshLoad = vi.fn(() => new Promise<Response>(() => undefined));
     vi.stubGlobal('fetch', freshLoad);
-    const { result, unmount } = renderHook(() => useExternalLinks('alert'));
+    const { result, unmount } = renderHook(() => useExternalLinks('alerts'));
     expect(freshLoad).toHaveBeenCalledTimes(1);
     expect(result.current.map((link) => link.id)).toEqual(['kept']);
     unmount();
+  });
+
+  test('sends overlapping changes one after another, so an older answer cannot undo a newer change', async () => {
+    const first = stored('first', 'alerts');
+    const second = stored('second', 'alerts');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ links: [first, second] })),
+    );
+    await refreshExternalLinks();
+
+    const answers: ((response: Response) => void)[] = [];
+    const fetchMock = vi.fn(
+      (_input: RequestInfo | URL) =>
+        new Promise<Response>((resolve) => {
+          answers.push(resolve);
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const reordered = reorderExternalLinks(['second', 'first']);
+    const disabled = setExternalLinkEnabled('first', false);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    expect(String(fetchMock.mock.calls[0][0])).toContain('/order');
+
+    answers[0](Response.json({ links: [second, first] }));
+    await reordered;
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    answers[1](Response.json({ ...first, enabled: false }));
+    await disabled;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => new Promise<Response>(() => undefined)),
+    );
+    const { result, unmount } = renderHook(() => useExternalLinksState());
+    expect(result.current.links.map(({ id, enabled }) => [id, enabled])).toEqual([
+      ['second', true],
+      ['first', false],
+    ]);
+    unmount();
+  });
+
+  test('sends the next change after one failed', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ error: 'The links changed meanwhile' }, { status: 409 }))
+      .mockResolvedValueOnce(Response.json({ success: true }));
+    vi.stubGlobal('fetch', fetchMock);
+    const reordered = reorderExternalLinks(['gone']);
+    const deleted = deleteExternalLink('gone');
+    await expect(reordered).rejects.toThrow('The links changed meanwhile');
+    await expect(deleted).resolves.toBeUndefined();
+  });
+
+  test('does not send a waiting change once another user may have signed in', async () => {
+    const fetchMock = vi.fn(() => new Promise<Response>(() => undefined));
+    vi.stubGlobal('fetch', fetchMock);
+    void setExternalLinkEnabled('first', false);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    let answer: (response: Response) => void = () => undefined;
+    resetExternalLinksCache();
+    fetchMock.mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const running = setExternalLinkEnabled('first', true);
+    const waiting = deleteExternalLink('first');
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+    resetExternalLinksCache();
+    answer(Response.json(stored('first', 'alerts')));
+    await running;
+    await expect(waiting).rejects.toThrow('The session ended');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   test("leaves the next user's links alone when a change is answered after the links were forgotten", async () => {
@@ -305,15 +514,16 @@ describe('external link store', () => {
     const created = createExternalLink({ name: 'theirs', url: 'https://example.com/{{ip}}' } as Parameters<
       typeof createExternalLink
     >[0]);
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
     resetExternalLinksCache();
 
-    answer(Response.json(stored('theirs', 'all')));
+    answer(Response.json(stored('theirs', 'alerts')));
     await created;
     vi.stubGlobal(
       'fetch',
       vi.fn(() => new Promise<Response>(() => undefined)),
     );
-    const { result, unmount } = renderHook(() => useExternalLinks('alert'));
+    const { result, unmount } = renderHook(() => useExternalLinks('alerts'));
     expect(result.current).toEqual([]);
     unmount();
   });
@@ -345,7 +555,7 @@ describe('external link locales', () => {
     }
   });
 
-  test.each(Object.entries({ ar, de, es, fr, hi, ja, ko, pt, ru, zh }))(
+  test.each(Object.entries({ ar, de, es, fr, hi, it, ja, ko, pt, 'pt-PT': ptPT, ru, zh, 'zh-TW': zhTW }))(
     '%s contains every key and placeholder',
     (_language, locale) => {
       const translations = locale as Record<string, string>;

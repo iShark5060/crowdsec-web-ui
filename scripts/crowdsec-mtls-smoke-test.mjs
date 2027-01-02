@@ -6,7 +6,7 @@ import tls from 'node:tls';
 
 import { LapiClient } from '../server/lapi.ts';
 
-const image = process.env.CROWDSEC_MTLS_IMAGE || 'crowdsecurity/crowdsec:v1.8.1';
+const image = process.env.CROWDSEC_MTLS_IMAGE || 'crowdsecurity/crowdsec:v1.8.3';
 const keepContainer = process.env.CROWDSEC_MTLS_KEEP === '1';
 const containerName = process.env.CROWDSEC_MTLS_CONTAINER || `crowdsec-web-ui-mtls-${Date.now()}`;
 const machineCommonName = 'crowdsec-web-ui-mtls';

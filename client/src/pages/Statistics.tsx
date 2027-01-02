@@ -82,8 +82,10 @@ import {
 } from '../lib/dateTime';
 import { atLeastDecisionDuration } from '../lib/decisionDuration';
 import { useDismissedFindings } from '../lib/dismissedFindings';
+import { instanceExternalLinkRecord, useRefreshExternalLinks } from '../lib/externalLinks';
 import { useI18n } from '../lib/i18n';
 import { isInBandScenario } from '../lib/inBandScenario';
+import { getLookbackHours } from '../lib/instanceScope';
 import { pendingBanValues } from '../lib/pendingBans';
 import { usePeriodChange } from '../lib/periodChange';
 import {
@@ -528,6 +530,7 @@ export function Statistics() {
       };
   const { from, to } = range;
   const instance = params.get('instance') || 'all';
+  useRefreshExternalLinks();
   const simulationsEnabled = config?.simulations_enabled !== false;
   const simulation = params.get('simulation') || stored.simulation || 'live';
   const limit = params.get('limit') || stored.limit || '10';
@@ -688,6 +691,7 @@ export function Statistics() {
 
   const configuration = config?.statistics ?? data?.configuration;
   const instances = config?.instances || [];
+  const scenarioLinkRecord = instanceExternalLinkRecord(instance, instances);
   // With one visible instance, its own view and the combined one are the same: new dismissals apply to
   // both, and ones made for that instance while others were visible still hide their findings.
   const dismissals = useDismissedFindings(instances.length > 1 ? instance : 'all');
@@ -1491,7 +1495,12 @@ export function Statistics() {
                 >
                   <td className={`${cell} min-w-64`}>
                     <div className="flex items-start gap-2">
-                      <ScenarioName name={row.label} showLink className="min-w-0" />
+                      <ScenarioName
+                        name={row.label}
+                        showLink
+                        linkRecord={scenarioLinkRecord}
+                        className="min-w-0"
+                      />
                       {row.previous === 0 && (
                         <Badge variant="info" className="shrink-0">
                           {t('pages.statistics.new')}
@@ -1773,7 +1782,14 @@ export function Statistics() {
                 )}
               </div>
               <span className="text-xs text-gray-500 dark:text-gray-400">
-                {t('pages.statistics.detailsRetention', { days: config?.lookback_days || 7 })}
+                {t('pages.statistics.detailsRetention', {
+                  days: Math.max(
+                    1,
+                    Math.round(
+                      getLookbackHours(instances, instance, (config?.lookback_days || 7) * 24) / 24,
+                    ),
+                  ),
+                })}
               </span>
             </div>
           )}

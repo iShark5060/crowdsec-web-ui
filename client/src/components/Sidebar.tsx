@@ -2,6 +2,7 @@ import {
   LayoutDashboard,
   ShieldAlert,
   Gavel,
+  ScanSearch,
   ListChecks,
   Bell,
   X,
@@ -25,6 +26,7 @@ import { getAlertInstance, isAlertsPathname, setAlertInstance } from '../lib/ale
 import { fetchConfig } from '../lib/api';
 import { apiUrl } from '../lib/basePath';
 import { useI18n } from '../lib/i18n';
+import { readInstanceScope, saveInstanceScope } from '../lib/instanceScope';
 import { userRoleLabelKey } from '../lib/roles';
 import { sessionFetch } from '../lib/sessionFetch';
 import type { InstanceSummary, UpdateCheckResponse } from '../types';
@@ -89,7 +91,7 @@ function compareReleaseVersions(left: string, right: string): number {
 
 export function Sidebar({ isOpen, onClose, onToggle, replaceOnNavigate = false }: SidebarProps) {
   const { authEnabled, logout, user } = useAuth();
-  const { refreshSignal } = useRefresh();
+  const { refreshSignal, ipInspectorEnabled } = useRefresh();
   const { unreadCount } = useNotificationUnreadCount();
   const { t } = useI18n();
   const { appName, theme } = useBranding();
@@ -121,7 +123,17 @@ export function Sidebar({ isOpen, onClose, onToggle, replaceOnNavigate = false }
     if (location.pathname === path) {
       return `${location.pathname}${location.search}${location.hash}`;
     }
-    if (!['/', '/alerts', '/decisions', '/allowlists', '/metrics', '/statistics'].includes(path))
+    if (
+      ![
+        '/',
+        '/alerts',
+        '/decisions',
+        '/ip-inspector',
+        '/allowlists',
+        '/metrics',
+        '/statistics',
+      ].includes(path)
+    )
       return path;
 
     const params = new URLSearchParams();
@@ -149,7 +161,7 @@ export function Sidebar({ isOpen, onClose, onToggle, replaceOnNavigate = false }
   };
 
   const changeInstance = (instanceId: string) => {
-    window.localStorage.setItem('crowdsec-web-ui:instance-scope', instanceId);
+    saveInstanceScope(instanceId);
     const params = new URLSearchParams(location.search);
     // A linked alert belongs to one instance: keep it when the new scope includes
     // that instance and drop it when another one is selected.
@@ -181,20 +193,18 @@ export function Sidebar({ isOpen, onClose, onToggle, replaceOnNavigate = false }
       (isAlertsPathname(location.pathname) && new URLSearchParams(location.search).has('id'))
     )
       return;
-    const stored = window.localStorage.getItem('crowdsec-web-ui:instance-scope');
-    const restored =
-      stored && (stored === 'all' || instances.some((instance) => instance.id === stored))
-        ? stored
-        : 'all';
     const params = new URLSearchParams(location.search);
-    params.set('instance', restored);
-    navigate(`${location.pathname}?${params.toString()}`, { replace: true });
-  }, [instances, location.pathname, location.search, navigate, requestedInstance]);
+    params.set('instance', readInstanceScope(instances.map((instance) => instance.id)));
+    navigate(`${location.pathname}?${params.toString()}${location.hash}`, { replace: true });
+  }, [instances, location.hash, location.pathname, location.search, navigate, requestedInstance]);
 
   const links = [
     { to: '/', label: 'components.sidebar.nav.dashboard', icon: LayoutDashboard },
     { to: '/alerts', label: 'components.sidebar.nav.alerts', icon: ShieldAlert },
     { to: '/decisions', label: 'components.sidebar.nav.decisions', icon: Gavel },
+    ...(ipInspectorEnabled
+      ? [{ to: '/ip-inspector', label: 'pages.ipInspector.title', icon: ScanSearch }]
+      : []),
     ...(showAllowlistsNav
       ? [{ to: '/allowlists', label: 'components.sidebar.nav.allowlists', icon: ListChecks }]
       : []),

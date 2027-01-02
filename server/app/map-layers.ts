@@ -509,7 +509,7 @@ export function createMapLayerService(options: {
       unlocatedAllowlistEntries: unlocated,
       ipGeolocation: {
         available: status.available,
-        ...(status.attribution ? { attribution: status.attribution } : {}),
+        ...(status.attributions ? { attributions: status.attributions } : {}),
       },
     };
   }

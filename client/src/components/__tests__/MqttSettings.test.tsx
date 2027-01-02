@@ -1,6 +1,6 @@
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import {
   DEFAULT_MQTT_CONNECTION,
@@ -66,7 +66,12 @@ function setUp(
   };
 }
 
+// Opens the card, which is collapsed otherwise.
+beforeEach(() => {
+  window.location.hash = '#mqtt';
+});
 afterEach(() => {
+  window.location.hash = '';
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
