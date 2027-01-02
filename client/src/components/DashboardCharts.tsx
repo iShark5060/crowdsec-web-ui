@@ -8,16 +8,7 @@ import {
   type ReactNode,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import {
-  ComposedChart,
-  Bar,
-  Line,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  ResponsiveContainer,
-} from 'recharts';
+import { ComposedChart, Bar, Line, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts';
 
 import { DASHBOARD_COLORS } from '../lib/dashboardColors';
 import { useI18n } from '../lib/i18n';
@@ -30,6 +21,7 @@ import {
   type SliderDragMode,
   type SliderDragState,
 } from './DashboardCharts.helpers';
+import { matrixBarProps } from './DotMatrixBar';
 import { Card, CardContent, CardHeader, CardTitle } from './ui/Card';
 
 type Granularity = 'day' | 'hour';
@@ -62,14 +54,6 @@ interface CustomTooltipProps {
 }
 
 const formatCount = (value: number) => Math.round(value).toLocaleString();
-const getMinBarPointSize = (value: unknown) => {
-  if (typeof value !== 'number' || value <= 0) {
-    return 0;
-  }
-
-  return 2;
-};
-
 const SYMLOG_TICK_TARGET = 6;
 
 const getNiceTickCandidate = (value: number) => {
@@ -799,9 +783,8 @@ export function ActivityBarChart({
             <ComposedChart
               data={chartData}
               margin={{ top: 12, right: 8, left: 0, bottom: 0 }}
-              barGap={2}
+              barGap="8%"
             >
-              <CartesianGrid vertical={false} stroke="currentColor" opacity={0.1} />
               <XAxis
                 dataKey="label"
                 className="text-gray-500 dark:text-gray-400"
@@ -825,51 +808,37 @@ export function ActivityBarChart({
               />
               <Tooltip content={<CustomTooltip />} cursor={false} />
               <Bar
-                isAnimationActive={false}
+                {...matrixBarProps}
                 dataKey="alerts"
                 name={t('components.dashboardCharts.alerts')}
                 fill={DASHBOARD_COLORS.liveAlerts}
-                stroke="none"
-                radius={[2, 2, 0, 0]}
-                maxBarSize={40}
                 stackId="alerts"
-                minPointSize={getMinBarPointSize}
               />
               {simulationsEnabled && (
                 <Bar
-                  isAnimationActive={false}
+                  {...matrixBarProps}
+                  background={false}
                   dataKey="simulatedAlerts"
                   name={t('components.dashboardCharts.simulationAlerts')}
                   fill={DASHBOARD_COLORS.simulatedAlerts}
-                  stroke="none"
-                  radius={[2, 2, 0, 0]}
-                  maxBarSize={40}
                   stackId="alerts"
-                  minPointSize={getMinBarPointSize}
                 />
               )}
               <Bar
-                isAnimationActive={false}
+                {...matrixBarProps}
                 dataKey="decisions"
                 name={t('components.dashboardCharts.decisions')}
                 fill={DASHBOARD_COLORS.liveDecisions}
-                stroke="none"
-                radius={[2, 2, 0, 0]}
-                maxBarSize={40}
                 stackId="decisions"
-                minPointSize={getMinBarPointSize}
               />
               {simulationsEnabled && (
                 <Bar
-                  isAnimationActive={false}
+                  {...matrixBarProps}
+                  background={false}
                   dataKey="simulatedDecisions"
                   name={t('components.dashboardCharts.simulationDecisions')}
                   fill={DASHBOARD_COLORS.simulatedDecisions}
-                  stroke="none"
-                  radius={[2, 2, 0, 0]}
-                  maxBarSize={40}
                   stackId="decisions"
-                  minPointSize={getMinBarPointSize}
                 />
               )}
               {showTrend && (

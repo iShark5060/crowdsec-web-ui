@@ -5,6 +5,29 @@ import { describe, expect, test, vi } from 'vitest';
 
 import { ActivityBarChart, CustomTooltip } from '../DashboardCharts';
 import { getBrushSelectionPayload, getDraggedBrushWindow, getTrendLine } from '../DashboardCharts.helpers';
+import { matrixBarProps } from '../DotMatrixBar';
+
+test('matrix bars fit up to three dots across and keep tiny counts distinct from zero', () => {
+  const DotMatrixBar = matrixBarProps.shape;
+  const bar = (width: number, height: number) => (
+    <svg>
+      <DotMatrixBar x={0} y={0} width={width} height={height} fill="red" isActive={false} />
+    </svg>
+  );
+  const { container, rerender } = render(bar(40, 0));
+  expect(container.querySelector('path')).toBeNull();
+  for (const [width, count] of [
+    [3, 1],
+    [10, 2],
+    [40, 3],
+  ]) {
+    rerender(bar(width, 2));
+    expect(container.querySelectorAll('path')).toHaveLength(1);
+    expect(container.querySelector('path')?.getAttribute('d')?.match(/M/g)).toHaveLength(count);
+  }
+  rerender(bar(10, 100));
+  expect(container.querySelector('path[stroke-dasharray]')).toBeInTheDocument();
+});
 
 vi.mock('recharts', () => {
   const Container = ({ children }: { children?: ReactNode }) => <div>{children}</div>;

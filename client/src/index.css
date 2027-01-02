@@ -173,6 +173,14 @@ html.dark.ui-acrylic .acrylic-overlay {
   }
 }
 
+.matrix-meter {
+  width: 20%;
+  height: 10px;
+  flex-shrink: 0;
+  overflow: hidden;
+  mask: radial-gradient(circle, black 1.4px, transparent 2px) 0 0 / calc(100% / 16) 5px;
+}
+
 /* Global override to ensure Recharts focus outline is removed */
 .recharts-wrapper,
 .recharts-surface,

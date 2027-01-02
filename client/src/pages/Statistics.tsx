@@ -23,16 +23,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useEffectEvent, useId, useState, type ReactNode } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import {
-  CartesianGrid,
-  Legend,
-  Line,
-  LineChart,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
+import { Bar, BarChart, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 
 import {
   DEFAULT_MANUAL_DECISION_DURATION,
@@ -52,6 +43,7 @@ import {
 } from '../../../shared/statistics';
 import { AddDecisionModal } from '../components/AddDecisionModal';
 import { CountryFlag } from '../components/CountryFlag';
+import { matrixBarProps } from '../components/DotMatrixBar';
 import { FilterChip } from '../components/FilterBar';
 import { InstanceIcon } from '../components/InstanceIcon';
 import { PeriodChangeRow } from '../components/PeriodChange';
@@ -1958,8 +1950,11 @@ export function Statistics() {
                 aria-label={t('components.dashboardCharts.activityHistory')}
               >
                 <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={data.series} margin={{ top: 4, right: 16, left: 0, bottom: 0 }}>
-                    <CartesianGrid strokeDasharray="3 3" opacity={0.2} vertical={false} />
+                  <BarChart
+                    barGap="8%"
+                    data={data.series}
+                    margin={{ top: 4, right: 16, left: 0, bottom: 0 }}
+                  >
                     <XAxis
                       dataKey="date"
                       {...axisProps}
@@ -1975,6 +1970,7 @@ export function Statistics() {
                       tickFormatter={formatNumber}
                     />
                     <Tooltip
+                      cursor={false}
                       content={
                         <ChartTooltip
                           formatLabel={(value) =>
@@ -1991,29 +1987,19 @@ export function Statistics() {
                       formatter={formatStatisticsLegendLabel}
                       wrapperStyle={{ fontSize: 13 }}
                     />
-                    <Line
-                      type="monotone"
+                    <Bar
+                      {...matrixBarProps}
                       dataKey="alerts"
                       name={t('pages.statistics.alerts')}
-                      stroke={DASHBOARD_COLORS.liveAlerts}
-                      dot={false}
-                      activeDot={{ r: 4 }}
-                      isAnimationActive={false}
-                      connectNulls={false}
-                      strokeWidth={2}
+                      fill={DASHBOARD_COLORS.liveAlerts}
                     />
-                    <Line
-                      type="monotone"
+                    <Bar
+                      {...matrixBarProps}
                       dataKey="decisions"
                       name={t('pages.statistics.decisions')}
-                      stroke={DASHBOARD_COLORS.liveDecisions}
-                      dot={false}
-                      activeDot={{ r: 4 }}
-                      isAnimationActive={false}
-                      connectNulls={false}
-                      strokeWidth={2}
+                      fill={DASHBOARD_COLORS.liveDecisions}
                     />
-                  </LineChart>
+                  </BarChart>
                 </ResponsiveContainer>
               </div>
             </CardContent>
