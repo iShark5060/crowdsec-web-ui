@@ -72,8 +72,8 @@ export function StatCard<TItem extends StatListItem>({
                 selectedValue === item.value ||
                 selectedValue === item.label ||
                 selectedValues.includes(item.value ?? item.label);
-              const percent =
-                denominator > 0 ? ((item.count / denominator) * 100).toFixed(1) : '0.0';
+              const share = denominator > 0 ? item.count / denominator : 0;
+              const columns = share > 0 ? Math.max(1, Math.round(share * 16)) : 0;
 
               const handleRowClick = () => {
                 if (onSelect && !selectionDisabledReason) {
@@ -135,9 +135,12 @@ export function StatCard<TItem extends StatListItem>({
                   </div>
                   <div
                     aria-hidden="true"
-                    className="hidden h-1.5 w-1/5 overflow-hidden rounded-xs bg-gray-100 @min-[355px]:block dark:bg-gray-700"
+                    className="matrix-meter hidden bg-gray-100 @min-[355px]:block dark:bg-gray-700"
                   >
-                    <div className="bg-primary-500/80 h-full" style={{ width: `${percent}%` }} />
+                    <div
+                      className="bg-primary-500/80 h-full"
+                      style={{ width: `${(columns / 16) * 100}%` }}
+                    />
                   </div>
                   <div className="stat-count flex shrink-0 items-center gap-1 text-right tabular-nums">
                     <span
@@ -150,7 +153,7 @@ export function StatCard<TItem extends StatListItem>({
                       {item.count.toLocaleString()}
                     </span>
                     <span className="stat-percent w-10 text-[11px] text-gray-500 @min-[290px]:w-12 @min-[290px]:text-xs dark:text-gray-400">
-                      {percent}%
+                      {(share * 100).toFixed(1)}%
                     </span>
                   </div>
                 </div>

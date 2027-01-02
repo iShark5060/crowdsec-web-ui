@@ -4,12 +4,30 @@ import { describe, expect, test } from 'vitest';
 import { DateTimeContext, createDateTimeContextValue } from '../../lib/dateTime';
 import { I18nContext, type I18nContextValue } from '../../lib/i18n';
 import { Provide } from '../../test/Provide';
+import { StatCard } from '../StatCard';
 import { SyncOverlay } from '../SyncOverlay';
 import { TimeDisplay } from '../TimeDisplay';
 import { Badge } from '../ui/Badge';
 import { Card, CardContent, CardHeader, CardTitle } from '../ui/Card';
 
 describe('presentational components', () => {
+  test('keeps tiny ranking shares visible and zero rows empty', () => {
+    const { container } = render(
+      <StatCard
+        title="Top AS"
+        total={1000}
+        items={[
+          { label: 'Small', count: 2 },
+          { label: 'Empty', count: 0 },
+        ]}
+      />,
+    );
+    const fills = container.querySelectorAll('.matrix-meter > div');
+    expect(fills[0]).toHaveStyle({ width: '6.25%' });
+    expect(fills[1]).toHaveStyle({ width: '0%' });
+    expect(screen.getByText('0.2%')).toBeInTheDocument();
+  });
+
   test('renders badges and card wrappers', () => {
     render(
       <Card>
