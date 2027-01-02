@@ -2,7 +2,7 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, test, vi } from 'vitest';
 
-import { ExternalLinksMenu } from '../ExternalLinksMenu';
+import { ExternalLinksMenu, ExternalLinkValue } from '../ExternalLinksMenu';
 
 const grafana = {
   id: 'grafana',
@@ -79,5 +79,38 @@ describe('ExternalLinksMenu', () => {
     expect(screen.getByRole('menu')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Elsewhere' }));
     expect(screen.queryByRole('menu')).toBeNull();
+  });
+});
+
+describe('ExternalLinkValue', () => {
+  test('is plain text without links', () => {
+    render(
+      <ExternalLinkValue links={[]} label="192.0.2.1">
+        192.0.2.1
+      </ExternalLinkValue>,
+    );
+    expect(screen.getByText('192.0.2.1')).toHaveAttribute('title', '192.0.2.1');
+    expect(screen.queryByRole('link')).toBeNull();
+  });
+
+  test('is itself the link with one link', () => {
+    render(
+      <ExternalLinkValue links={[abuse]} label="192.0.2.1">
+        192.0.2.1
+      </ExternalLinkValue>,
+    );
+    const link = screen.getByRole('link', { name: '192.0.2.1' });
+    expect(link).toHaveAttribute('href', abuse.url);
+    expect(link).toHaveAttribute('title', '192.0.2.1 · Open in AbuseIPDB');
+  });
+
+  test('opens a menu with several links', async () => {
+    render(
+      <ExternalLinkValue links={[grafana, abuse]} label="192.0.2.1">
+        192.0.2.1
+      </ExternalLinkValue>,
+    );
+    await userEvent.click(screen.getByRole('button', { name: 'External links for 192.0.2.1' }));
+    expect(screen.getAllByRole('menuitem').map((item) => item.getAttribute('href'))).toEqual([grafana.url, abuse.url]);
   });
 });

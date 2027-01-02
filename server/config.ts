@@ -1,9 +1,10 @@
 import fs from 'node:fs';
-import net from 'node:net';
 import path from 'node:path';
 
 import type { ManagedSettingSource } from '../shared/contracts';
+import { CTI_API_KEY_PATTERN } from '../shared/cti';
 import { isValidDateFormat, type DateFormat } from '../shared/date-format';
+import { DISCORD_TOKEN_PATTERN } from '../shared/discord';
 import { parseDurationMs } from '../shared/duration';
 import { DEFAULT_STATISTICS_SETTINGS, type StatisticsSettings } from '../shared/statistics';
 import {
@@ -37,6 +38,7 @@ import {
   loadInstancesConfig,
   type CrowdsecInstanceConfig,
 } from './instances-config';
+import type { LogLevel } from './logging';
 import { DEFAULT_UPDATE_CHECK_URL } from './update-check';
 
 export type AlertFilterMode = 'default' | 'new' | 'legacy';
@@ -116,6 +118,8 @@ export interface RuntimeConfig {
   port: number;
   basePath: string;
   hostname?: string;
+  /** Lowest level written to the application log; audit entries ignore it. */
+  logLevel: LogLevel;
   crowdsecUrl: string;
   crowdsecAuth: CrowdsecAuthConfig;
   crowdsecAuthMode: CrowdsecAuthConfig['mode'];
@@ -144,6 +148,9 @@ export interface RuntimeConfig {
   metricsSidebarVisibleManaged: boolean;
   statisticsSidebarVisible: boolean;
   statisticsSidebarVisibleManaged: boolean;
+  /** Whether the IP Inspector page, its links and its API are available. */
+  ipInspectorEnabled: boolean;
+  ipInspectorEnabledManaged: boolean;
   /** Warn on the data pages when an instance's last sync ended partial or failed. */
   syncWarningVisible: boolean;
   /** CONFIG_ variables applied on top of the config file at startup. */
@@ -192,6 +199,8 @@ export interface RuntimeConfig {
   notificationSecretKey?: string;
   notificationAllowPrivateAddresses: boolean;
   notificationDebugPayloads: boolean;
+  discordBotToken?: string;
+  ctiApiKey?: string;
   telegram: TelegramConfig;
   timeZone: string | null;
   timeFormat: TimeFormat;
@@ -217,22 +226,6 @@ export function parseTimeZone(value: string | undefined): string | null {
       `Invalid TZ value "${timeZone}". Use an IANA time zone such as Europe/Berlin or UTC.`,
     );
   }
-}
-
-const HOSTNAME_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
-
-export function parseHostname(value: string | undefined): string | undefined {
-  const hostname = value?.trim();
-  if (!hostname) return undefined;
-  if (net.isIP(hostname)) return hostname;
-  if (
-    hostname.length <= 253 &&
-    hostname.split('.').every((label) => HOSTNAME_LABEL_PATTERN.test(label))
-  )
-    return hostname;
-  throw new Error(
-    `Invalid server.hostname value "${hostname}". Use a hostname such as crowdsec.example.com or an IP address.`,
-  );
 }
 
 export function parseTimeFormat(value: string | undefined): TimeFormat {
@@ -561,7 +554,7 @@ function createRuntimeConfigFromEnvironment(env: NodeJS.ProcessEnv): RuntimeConf
   const runtimeConfig: RuntimeConfig = {
     port: Number(env.PORT || 3000),
     basePath: (env.BASE_PATH || '').replace(/\/$/, ''),
-    hostname: parseHostname(env.SERVER_HOSTNAME),
+    logLevel: 'info',
     crowdsecUrl: env.CROWDSEC_URL || 'http://crowdsec:8080',
     crowdsecAuth,
     crowdsecAuthMode: crowdsecAuth.mode,
@@ -584,6 +577,8 @@ function createRuntimeConfigFromEnvironment(env: NodeJS.ProcessEnv): RuntimeConf
     metricsSidebarVisibleManaged: hasEnv(env, 'UI_METRICS_SIDEBAR_VISIBLE'),
     statisticsSidebarVisible: parseBooleanEnv(env.UI_STATISTICS_SIDEBAR_VISIBLE, true),
     statisticsSidebarVisibleManaged: hasEnv(env, 'UI_STATISTICS_SIDEBAR_VISIBLE'),
+    ipInspectorEnabled: parseBooleanEnv(env.UI_IP_INSPECTOR_ENABLED, true),
+    ipInspectorEnabledManaged: hasEnv(env, 'UI_IP_INSPECTOR_ENABLED'),
     syncWarningVisible: parseBooleanEnv(env.UI_SYNC_WARNING_VISIBLE, false),
     configEnvironmentOverrides: [],
     idleRefreshIntervalMs: parseRefreshInterval(env.CROWDSEC_IDLE_REFRESH_INTERVAL || '10m'),
@@ -731,6 +726,8 @@ function warnDeprecatedEnvironment(
 
 function createRuntimeConfigFromParsedConfig(parsed: ParsedConfigFile): RuntimeConfig {
   const runtimeConfig = createRuntimeConfigFromEnvironment(parsed.environment);
+  runtimeConfig.hostname = parsed.hostname;
+  runtimeConfig.logLevel = parsed.logLevel;
   runtimeConfig.statistics = parsed.statistics;
   runtimeConfig.statisticsManaged = parsed.statisticsManaged;
   runtimeConfig.instances = parsed.instances;
@@ -739,6 +736,16 @@ function createRuntimeConfigFromParsedConfig(parsed: ParsedConfigFile): RuntimeC
   runtimeConfig.sqliteJournalSizeLimitBytes = parsed.sqliteJournalSizeLimitBytes;
   runtimeConfig.manualDecisionScenarios = parsed.manualDecisionScenarios;
   runtimeConfig.manualDecisionDefaultDuration = parsed.manualDecisionDefaultDuration;
+  const discordBotToken = resolveSecretEnv('DISCORD_BOT_TOKEN', parsed.environment)?.trim();
+  if (discordBotToken && !DISCORD_TOKEN_PATTERN.test(discordBotToken)) {
+    throw new Error('Configuration error: discord.botToken is not a valid Discord bot token.');
+  }
+  runtimeConfig.discordBotToken = discordBotToken || undefined;
+  const ctiApiKey = resolveSecretEnv('CTI_API_KEY', parsed.environment)?.trim();
+  if (ctiApiKey && !CTI_API_KEY_PATTERN.test(ctiApiKey)) {
+    throw new Error('Configuration error: cti.apiKey is not a valid CrowdSec CTI API key.');
+  }
+  runtimeConfig.ctiApiKey = ctiApiKey || undefined;
   const telegramBotToken = resolveSecretEnv('TELEGRAM_BOT_TOKEN', parsed.environment)?.trim();
   if (telegramBotToken && !TELEGRAM_BOT_TOKEN_PATTERN.test(telegramBotToken)) {
     throw new Error(
@@ -787,6 +794,7 @@ function persistConfigEnvironmentOverrides(env: NodeJS.ProcessEnv): boolean {
 }
 
 const SECRET_CONFIG_KEYS = new Set([
+  'apiKey',
   'botToken',
   'clientSecret',
   'password',

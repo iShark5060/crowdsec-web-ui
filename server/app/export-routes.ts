@@ -5,6 +5,7 @@ import type { RuntimeConfig } from '../config';
 import type { CrowdsecDatabase, ExportCursorRow } from '../database';
 import { alertFromRow, decisionFromRow } from '../normalized-record';
 import { createExportResponse, createJsonArrayWriter, exportFileName } from './export-stream';
+import { getLongestLookback } from './lookback';
 
 type HonoContext = any;
 type Middleware = (context: HonoContext, next: () => Promise<void>) => Promise<Response | void>;
@@ -61,7 +62,7 @@ export function registerExportRoutes(options: ExportRouteOptions): void {
     const counts: Partial<Record<ExportType, number>> = {};
     const header = {
       exported_at: now.toISOString(),
-      lookback: config.lookbackPeriod,
+      lookback: getLongestLookback(config, instanceIds).period,
       simulations_included: includeSimulated,
       instances: config.instances.map((instance) => ({ id: instance.id, name: instance.name })),
     };

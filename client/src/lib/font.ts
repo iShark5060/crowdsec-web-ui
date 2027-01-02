@@ -91,6 +91,12 @@ export const FONT_PRESETS: readonly FontPreset[] = [
     family: 'Noto Sans SC Variable',
     load: () => import('@fontsource-variable/noto-sans-sc'),
   },
+  {
+    id: 'noto-sans-tc',
+    label: 'Noto Sans TC',
+    family: 'Noto Sans TC Variable',
+    load: () => import('@fontsource-variable/noto-sans-tc'),
+  },
 ];
 
 const LANGUAGE_FONTS: Record<SupportedLanguage, FontPresetId> = {
@@ -100,12 +106,14 @@ const LANGUAGE_FONTS: Record<SupportedLanguage, FontPresetId> = {
   es: 'ibm-plex-sans',
   fr: 'ibm-plex-sans',
   hi: 'ibm-plex-sans-devanagari',
+  it: 'ibm-plex-sans',
   ja: 'ibm-plex-sans-jp',
   ko: 'ibm-plex-sans-kr',
   pt: 'ibm-plex-sans',
   'pt-PT': 'ibm-plex-sans',
   ru: 'ibm-plex-sans',
   zh: 'noto-sans-sc',
+  'zh-TW': 'noto-sans-tc',
 };
 
 const presetsById = new Map<FontPresetId, FontPreset>(

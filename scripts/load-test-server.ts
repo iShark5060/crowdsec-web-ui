@@ -8,7 +8,7 @@ import { attachCacheUpdateWebSocket } from '../server/cache-update-websocket';
 import { HEALTHCHECK_PORT_FILE_ENV, writeHealthPortFile } from '../server/container-health';
 import { CrowdsecDatabase } from '../server/database';
 import { startHeapTrimmer } from '../server/heap-trimmer';
-import { installTimestampedConsole } from '../server/logging';
+import { installTimestampedConsole, setLogLevel } from '../server/logging';
 import { parseGoDuration } from '../server/utils/duration';
 import {
   DEFAULT_MANUAL_DECISION_SCENARIO,
@@ -104,6 +104,7 @@ const config = createLoadTestRuntimeConfig(process.env, dbDir, {
   VITE_BRANCH: process.env.VITE_BRANCH || 'loadtest',
   VITE_COMMIT_HASH: process.env.VITE_COMMIT_HASH || 'loadtest',
 });
+setLogLevel(config.logLevel);
 const database = new CrowdsecDatabase({
   dataDir: dbDir,
   walEnabled: config.sqliteWalEnabled,

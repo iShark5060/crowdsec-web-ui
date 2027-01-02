@@ -14,6 +14,7 @@ import { formatDays } from '../lib/dateTime';
 import { useI18n } from '../lib/i18n';
 import { sessionFetch } from '../lib/sessionFetch';
 import { IntegrationCard } from './IntegrationCard';
+import { Badge } from './ui/Badge';
 import { Notice } from './ui/Notice';
 import { Switch } from './ui/Switch';
 
@@ -189,6 +190,11 @@ export function TelegramSettings({
       id="telegram"
       title={t('pages.settings.telegram.title')}
       description={t('pages.settings.telegram.description')}
+      badge={
+        saved.problem && (
+          <Badge variant="warning">{t('pages.settings.telegram.problemTitle')}</Badge>
+        )
+      }
       isConfigured={saved.tokenConfigured}
       enabled={saved.settings.enabled}
       disabled={isSaving}

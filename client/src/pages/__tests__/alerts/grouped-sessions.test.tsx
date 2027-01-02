@@ -10,7 +10,7 @@ import * as api from '../../../lib/api';
 import { QUICK_FILTERS_STORAGE_KEY } from '../../../lib/quickFilters';
 import type { AlertSession, AlertSessionsResponse } from '../../../types';
 import { Alerts } from '../../Alerts';
-import { installControlledIntersectionObserver, setRefreshSignalMock } from './harness';
+import { installControlledIntersectionObserver, installDefaultExternalLinks, setRefreshSignalMock } from './harness';
 
 function session(overrides: Partial<AlertSession> & { ip?: string } = {}): AlertSession {
   const { ip = '45.138.12.51', ...rest } = overrides;
@@ -281,6 +281,40 @@ describe('Alerts page grouped sessions', () => {
       'aria-expanded',
       'true',
     );
+  });
+
+  test('links the scenarios of a session', async () => {
+    installDefaultExternalLinks();
+    vi.mocked(api.fetchAlertSessionsPaginated).mockResolvedValue(sessionsResponse([session()]));
+    renderAlerts('/alerts?group=ip');
+
+    const row = (await screen.findByText('38 alert(s) over <1m')).closest('tr')!;
+    const links = await within(row).findAllByRole('link', { name: 'Open in CrowdSec Hub' });
+    expect(links.map((link) => link.getAttribute('href')?.split('/').at(-1))).toEqual([
+      'vpatch-git-config',
+      'vpatch-env-access',
+      'vpatch-laravel',
+      'appsec-vpatch',
+    ]);
+  });
+
+  test('lists the links of all scenarios of a session in one menu in the compact phone view', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query === '(width < 40rem)',
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    installDefaultExternalLinks();
+    vi.mocked(api.fetchAlertSessionsPaginated).mockResolvedValue(sessionsResponse([session()]));
+    renderAlerts('/alerts?group=ip');
+
+    const row = (await screen.findByRole('button', { name: 'Expand session 45.138.12.51' })).closest('tr')!;
+    await userEvent.click(await within(row).findByRole('button', { name: 'External links' }));
+    const items = screen.getAllByRole('menuitem');
+    expect(items).toHaveLength(4);
+    expect(items[0]).toHaveTextContent('crowdsecurity/vpatch-git-config');
+    expect(items[0].getAttribute('href')).toMatch(/\/vpatch-git-config$/);
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
   test('marks decision totals that only cover part of a large session', async () => {

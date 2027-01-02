@@ -19,6 +19,7 @@ import {
   type ExportValue,
 } from './export-values';
 import type { InstanceAccess } from './instance-access';
+import { getLongestLookback } from './lookback';
 import {
   getAlertListFilters,
   getDecisionListFilters,
@@ -50,6 +51,7 @@ const FILTER_PARAMETERS = [
   'simulation',
   'alert_id',
   'include_expired',
+  'expires_within',
   'hide_duplicates',
 ];
 const AUDIT_FILTER_MAX_LENGTH = 500;
@@ -89,6 +91,8 @@ export interface FilteredExportRouteOptions {
  * The cache can change in between, so an ID must never come to name another instance's row.
  */
 interface ExportSource<Id> {
+  /** How far back the history of the exported instances goes. */
+  lookback: string;
   ids: () => Promise<Id[]>;
   values: (ids: Id[], fields: string[]) => Promise<ExportValue[][]>;
 }
@@ -149,6 +153,14 @@ export function registerFilteredExportRoutes(options: FilteredExportRouteOptions
     acquirePublishedRevisionRead,
   } = options;
 
+  const lookbackOf = (filters: Pick<AlertListFilters, 'instanceId' | 'scopeInstanceIds'>) =>
+    getLongestLookback(
+      config,
+      filters.instanceId === 'all'
+        ? (filters.scopeInstanceIds ?? config.instances.map(({ id }) => id))
+        : [filters.instanceId],
+    ).period;
+
   /** Checks the filters like the list route does, and returns what to read, or the error response. */
   const alertSource = (context: HonoContext): ExportSource<AlertExportKey> | Response => {
     const filters = instanceAccess.scopeFilters(
@@ -163,6 +175,7 @@ export function registerFilteredExportRoutes(options: FilteredExportRouteOptions
     );
     if (!search.ok) return context.json(toSearchErrorResponse(search.error), 400);
     return {
+      lookback: lookbackOf(filters),
       ids: () => options.queryAlertExportKeys(filters, search.ast),
       values: async (ids, fields) => {
         const getters = fields.map(
@@ -188,6 +201,7 @@ export function registerFilteredExportRoutes(options: FilteredExportRouteOptions
     );
     if (!search.ok) return context.json(toSearchErrorResponse(search.error), 400);
     return {
+      lookback: lookbackOf(filters),
       ids: () =>
         options.queryDecisionExportIds(
           filters,
@@ -268,7 +282,7 @@ export function registerFilteredExportRoutes(options: FilteredExportRouteOptions
         async function* json(): AsyncGenerator<string, void, void> {
           const header = {
             exported_at: now.toISOString(),
-            lookback: config.lookbackPeriod,
+            lookback: source.lookback,
             filters,
             fields,
           };

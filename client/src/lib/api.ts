@@ -1,3 +1,5 @@
+import { BACKGROUND_READ_HEADER } from '../../../shared/contracts';
+import type { CtiHintResponse, CtiLookup } from '../../../shared/cti';
 import type { DismissedFinding } from '../../../shared/statistics';
 import type {
   AddDecisionRequest,
@@ -22,6 +24,7 @@ import type {
   DecisionListItem,
   FacetField,
   FacetResponse,
+  IpInspection,
   InstanceEntityRef,
   ManualDecisionScenarioSettings,
   MultiInstanceOperationResponse,
@@ -41,6 +44,7 @@ import type {
   UpdateManualDecisionScenariosRequest,
   UpdateManualDecisionDefaultDurationRequest,
   UpdateManualRefreshSettingRequest,
+  UpdateIpInspectorSettingRequest,
   UpsertNotificationChannelRequest,
   UpsertNotificationRuleRequest,
 } from '../types';
@@ -200,6 +204,7 @@ export async function fetchDecisionsPaginated(
   page: number,
   pageSize = 50,
   filters?: Record<string, string>,
+  options: { background?: boolean } = {},
 ): Promise<PaginatedResponse<DecisionListItem>> {
   const params = new URLSearchParams({ page: String(page), page_size: String(pageSize) });
   for (const [key, value] of Object.entries(filters ?? {})) {
@@ -207,7 +212,7 @@ export async function fetchDecisionsPaginated(
   }
   return fetchJson<PaginatedResponse<DecisionListItem>>(
     `/api/decisions?${params.toString()}`,
-    undefined,
+    options.background ? { headers: { [BACKGROUND_READ_HEADER]: '1' } } : undefined,
     'Failed to fetch decisions',
   );
 }
@@ -334,6 +339,12 @@ export async function fetchAlertsForStats(): Promise<StatsAlert[]> {
   );
 }
 
+// Names this tab to the server, which cancels statistics a tab no longer shows. It only has to
+// differ between tabs. crypto.randomUUID is not available when the app is served over plain HTTP.
+const dashboardClientId = Array.from({ length: 2 }, () =>
+  Math.random().toString(36).slice(2).padEnd(10, '0'),
+).join('');
+
 export async function fetchDashboardStats(
   filters?: Record<string, string>,
   init?: RequestInit,
@@ -345,7 +356,7 @@ export async function fetchDashboardStats(
   const query = params.toString();
   return fetchJson<DashboardStatsResponse>(
     `/api/dashboard/stats${query ? `?${query}` : ''}`,
-    init,
+    { ...init, headers: { 'X-Dashboard-Client': dashboardClientId } },
     'Failed to fetch dashboard statistics',
   );
 }
@@ -562,6 +573,39 @@ export async function fetchAllowlistEntries(
   );
 }
 
+export function inspectIp(
+  ip: string,
+  instance: string,
+  signal: AbortSignal,
+): Promise<IpInspection> {
+  return fetchJson<IpInspection>(
+    `/api/ip-inspector?${new URLSearchParams({ ip, instance })}`,
+    { signal, cache: 'no-store' },
+    'Failed to inspect IP',
+  );
+}
+
+/** Can use up CTI quota, so it is not repeated on a refresh. */
+export function lookupCti(ip: string, signal: AbortSignal): Promise<CtiLookup> {
+  return fetchJson<CtiLookup>(
+    `/api/cti?${new URLSearchParams({ ip })}`,
+    { signal, cache: 'no-store' },
+    'Failed to look up IP in CrowdSec CTI',
+  );
+}
+
+export function fetchCtiHint(signal: AbortSignal): Promise<CtiHintResponse> {
+  return fetchJson<CtiHintResponse>(
+    '/api/cti/hint',
+    { signal, cache: 'no-store' },
+    'Failed to load the CTI hint',
+  );
+}
+
+export async function dismissCtiHint(): Promise<void> {
+  await sendJson('/api/cti/hint', { method: 'DELETE' }, 'Failed to dismiss the CTI hint');
+}
+
 export async function checkAllowlist(
   value: string,
   instanceScope: string,
@@ -573,7 +617,15 @@ export async function checkAllowlist(
   );
 }
 
-export async function fetchConfig(): Promise<ConfigResponse> {
+/** With `fresh`, does not reuse a recent or running read, which may be older than a change the server announced. */
+export async function fetchConfig({
+  fresh = false,
+}: { fresh?: boolean } = {}): Promise<ConfigResponse> {
+  if (fresh) {
+    const url = apiUrl('/api/config');
+    inFlightGetRequests.delete(url);
+    recentGetResponses.delete(url);
+  }
   return fetchJson<ConfigResponse>('/api/config', undefined, 'Failed to fetch config');
 }
 
@@ -661,6 +713,21 @@ export async function updateManualRefreshSetting(data: UpdateManualRefreshSettin
       body: JSON.stringify(data),
     },
     'Failed to update manual refresh setting',
+  );
+}
+
+export async function updateIpInspectorSetting(data: UpdateIpInspectorSettingRequest): Promise<{
+  success: boolean;
+  ip_inspector_enabled: boolean;
+}> {
+  return sendJson(
+    '/api/config/ip-inspector',
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    },
+    'Failed to update IP Inspector setting',
   );
 }
 

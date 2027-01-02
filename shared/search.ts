@@ -2514,6 +2514,48 @@ function parseIpAddress(value: string): ParsedIpAddress | null {
   return parsed === null ? null : { version: 4, bits: 32, value: parsed };
 }
 
+// Inspector lookups are strict: unlike free-text search, an address can never
+// match a substring. Convert a dotted IPv6 tail into its two 16-bit groups.
+function inspectorAddress(value: string): ParsedIpAddress | null {
+  if (!value || value.length > 45) return null;
+  if (value.includes('.')) {
+    const start = value.lastIndexOf(':') + 1;
+    const tail = value.slice(start);
+    if (!/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(tail)) return null;
+    if (start) {
+      const ip = parseIpv4Address(tail);
+      if (ip === null) return null;
+      value = value.slice(0, start) + (ip >> 16n).toString(16) + ':' + (ip & 65535n).toString(16);
+    }
+  }
+  return parseIpAddress(value);
+}
+
+export function isInspectorIp(value: string): boolean {
+  return inspectorAddress(value) !== null;
+}
+
+/** SQLite visits many decisions for one address. Parse that address only once per lookup. */
+export function createDecisionIpMatcher() {
+  let previous = '';
+  let ip: ParsedIpAddress | null = null;
+  return (value: unknown, address: unknown): number => {
+    if (typeof value !== 'string' || typeof address !== 'string') return 0;
+    if (previous !== address) {
+      previous = address;
+      ip = inspectorAddress(address);
+    }
+    if (!ip || !value) return 0;
+    const slash = value.indexOf('/');
+    const base = inspectorAddress(slash < 0 ? value : value.slice(0, slash));
+    if (!base || base.version !== ip.version) return 0;
+    if (slash < 0) return Number(base.value === ip.value);
+    const prefix = value.slice(slash + 1);
+    if (!/^\d{1,3}$/.test(prefix) || Number(prefix) > base.bits) return 0;
+    return Number(cidrContainsIp({ ...base, prefix: Number(prefix) }, ip));
+  };
+}
+
 function parseIpv4Address(value: string): bigint | null {
   const parts = value.split('.');
   if (parts.length !== 4) {
@@ -2625,7 +2667,7 @@ function compareDateValue(
   }
 }
 
-function parseSearchDateValue(
+export function parseSearchDateValue(
   value: string,
   dateOptions: SearchDateOptions = {},
 ): ParsedDateRange | null {
@@ -2660,6 +2702,15 @@ function parseSearchDateValue(
       end: getDateHourBoundaryTimestamp(nextParts, dateOptions),
       precision: 'hour',
     };
+  }
+
+  // datetime-local supplies wall time without an offset. An explicit offset
+  // or Z already identifies an instant and must not be adjusted again.
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(trimmedValue)) {
+    const wallTime = Date.parse(`${trimmedValue}Z`);
+    if (!Number.isFinite(wallTime)) return null;
+    const timestamp = resolveWallTime(wallTime, dateOptions);
+    return { start: timestamp, end: timestamp, precision: 'instant' };
   }
 
   const timestamp = Date.parse(trimmedValue);
@@ -2743,15 +2794,7 @@ function getDateOnlyBoundaryTimestamp(
   dateOptions: SearchDateOptions,
 ): number {
   const wallTime = Date.UTC(parts.year, parts.month - 1, parts.day, 0, 0, 0, 0);
-  if (dateOptions.timeZone && isUsableTimeZone(dateOptions.timeZone)) {
-    return zonedWallTimeToTimestamp(wallTime, dateOptions.timeZone);
-  }
-
-  if (Number.isFinite(dateOptions.timezoneOffsetMinutes)) {
-    return wallTime + Number(dateOptions.timezoneOffsetMinutes) * 60_000;
-  }
-
-  return wallTime;
+  return resolveWallTime(wallTime, dateOptions);
 }
 
 function getDateHourBoundaryTimestamp(
@@ -2759,6 +2802,10 @@ function getDateHourBoundaryTimestamp(
   dateOptions: SearchDateOptions,
 ): number {
   const wallTime = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, 0, 0, 0);
+  return resolveWallTime(wallTime, dateOptions);
+}
+
+function resolveWallTime(wallTime: number, dateOptions: SearchDateOptions): number {
   if (dateOptions.timeZone && isUsableTimeZone(dateOptions.timeZone)) {
     return zonedWallTimeToTimestamp(wallTime, dateOptions.timeZone);
   }

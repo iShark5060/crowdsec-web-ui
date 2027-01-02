@@ -7,6 +7,7 @@ import { useToast } from '../contexts/useToast';
 import { useHistoryBackedOverlay } from '../lib/historyOverlay';
 import { useI18n } from '../lib/i18n';
 import { BackToTop } from './BackToTop';
+import { BlockedAlertDeletionsNotice } from './BlockedAlertDeletionsNotice';
 import { LapiStatus } from './LapiStatus';
 import { LastRefresh, RefreshControls } from './RefreshControls';
 import { Sidebar } from './Sidebar';
@@ -80,6 +81,8 @@ export function Layout() {
         return t('pages.alerts.title');
       case '/decisions':
         return t('pages.decisions.title');
+      case '/ip-inspector':
+        return t('pages.ipInspector.title');
       case '/allowlists':
         return t('pages.allowlists.title');
       case '/metrics':
@@ -110,14 +113,14 @@ export function Layout() {
 
       <main
         data-scroll-container
-        className={`relative isolate z-0 w-full flex-1 overflow-auto transition-[padding] duration-300 ease-in-out ${isMenuOpen ? 'lg:pl-[360px] lg:max-2xl:pl-[272px]' : 'lg:pl-16'} ${isMenuOpen ? 'touch-none overflow-hidden lg:touch-auto lg:overflow-auto' : ''}`}
+        className={`${isDashboard ? 'flex flex-col' : ''} relative isolate z-0 w-full flex-1 overflow-auto transition-[padding] duration-300 ease-in-out ${isMenuOpen ? 'lg:pl-[360px] lg:max-2xl:pl-[272px]' : 'lg:pl-16'} ${isMenuOpen ? 'touch-none overflow-hidden lg:touch-auto lg:overflow-auto' : ''}`}
       >
         <div
           ref={pageTopRef}
           className="pointer-events-none absolute top-80 left-0 h-px w-px"
           aria-hidden="true"
         />
-        <header className="acrylic sticky top-0 z-30 flex min-h-14 items-center gap-x-3 border-b px-4 py-2 max-[380px]:px-2 max-sm:gap-x-1.5 sm:min-h-[67px] lg:px-7">
+        <header className="acrylic sticky top-0 z-30 flex min-h-14 shrink-0 items-center gap-x-3 border-b px-4 py-2 max-[380px]:px-2 max-sm:gap-x-1.5 sm:min-h-[67px] lg:px-7">
           <button
             onClick={toggleMenu}
             className="-ml-2 rounded-lg p-2 hover:bg-gray-100 lg:hidden dark:hover:bg-gray-700"
@@ -141,7 +144,10 @@ export function Layout() {
             )}
           </div>
         </header>
-        <div className="p-4 lg:p-7 lg:[@media(max-height:850px)]:py-3">
+        <div
+          className={`${isDashboard ? 'flex flex-1 flex-col' : ''} p-4 lg:p-7 lg:[@media(max-height:850px)]:py-3`}
+        >
+          {(isDashboard || location.pathname === '/alerts') && <BlockedAlertDeletionsNotice />}
           {showsSyncWarning && <SyncIncompleteNotice />}
           <Outlet />
         </div>

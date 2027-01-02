@@ -307,9 +307,9 @@ test('logs a stalled maintenance phase while it is still running', async () => {
   thread.on('message', (message: { phase?: string }) => {
     if (message.phase === stalledPhase) phaseReached();
   });
-  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
   const stillRunning = () =>
-    log.mock.calls.filter(([line]) => String(line).includes(`${stalledPhase} still running`)).length;
+    warn.mock.calls.filter(([line]) => String(line).includes(`${stalledPhase} still running`)).length;
 
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const rebuild = client.rebuildSearchIndexes();

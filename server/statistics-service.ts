@@ -16,7 +16,8 @@ import {
   type StatisticsResponse,
   type StatisticsSettings,
 } from '../shared/statistics';
-import { parseLookbackToMs, resolveManagedSettingSource, type RuntimeConfig } from './config';
+import { getInstanceLookback } from './app/lookback';
+import { resolveManagedSettingSource, type RuntimeConfig } from './config';
 import type { CrowdsecDatabase } from './database';
 import {
   acknowledgeStatisticsBatch,
@@ -538,10 +539,7 @@ export class StatisticsService {
             coverageFrom: Object.fromEntries(
               config.instances.map((instance) => {
                 const floor = new Date(
-                  Date.now() -
-                    (instance.sync.lookbackPeriod
-                      ? parseLookbackToMs(instance.sync.lookbackPeriod)
-                      : config.lookbackMs),
+                  Date.now() - getInstanceLookback(config, instance.id).ms,
                 ).toISOString();
                 const start = [
                   this.coverageFrom[instance.id],

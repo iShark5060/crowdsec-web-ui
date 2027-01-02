@@ -1,9 +1,11 @@
 import { act, screen } from '@testing-library/react';
 import { afterEach, beforeEach, vi } from 'vitest';
 
+import { DEFAULT_EXTERNAL_LINKS } from '../../../../../shared/external-links';
 import { compileAlertSearch } from '../../../../../shared/search';
 import * as api from '../../../lib/api';
-import { type I18nContextValue, type TranslationValues } from '../../../lib/i18n';
+import { resetExternalLinksCache } from '../../../lib/externalLinks';
+import { I18nContext, type I18nContextValue, type TranslationValues } from '../../../lib/i18n';
 import en from '../../../locales/en.json';
 import type { ConfigResponse, DecisionListItem, PaginatedResponse, SlimAlert } from '../../../types';
 
@@ -261,6 +263,29 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+/** Serves the links every installation starts with. */
+function installDefaultExternalLinks() {
+  resetExternalLinksCache();
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL) =>
+      String(input).includes('/api/external-links')
+        ? Response.json({
+            links: DEFAULT_EXTERNAL_LINKS.map((link) => ({
+              ...link,
+              description: null,
+              time_padding_minutes: 15,
+              instance_ids: null,
+              enabled: true,
+              created_at: '',
+              updated_at: '',
+            })),
+          })
+        : Response.json({ error: 'not found' }, { status: 404 }),
+    ),
+  );
+}
+
 function installControlledIntersectionObserver() {
   const callbacks: Array<() => void> = [];
 
@@ -315,6 +340,7 @@ function setRefreshSignalMock(value: number): void {
 }
 
 export {
+  installDefaultExternalLinks,
   largeDecisionList,
   setLastUpdatedMock,
   refreshSignalMock,

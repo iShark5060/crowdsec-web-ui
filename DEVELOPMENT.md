@@ -11,7 +11,7 @@ Contributor setup, build metadata, verification, and implementation notes for Cr
 | Tool     | Version                                 |
 | -------- | --------------------------------------- |
 | Node.js  | 26                                      |
-| pnpm     | `12.30.1`                               |
+| pnpm     | `12.31.0`                               |
 | CrowdSec | A reachable LAPI for normal development |
 
 ### Install dependencies
@@ -39,6 +39,7 @@ pnpm run geoip:data
 - Sync fills only fields CrowdSec left empty and records each filled field in `geo_source`, for example `{ latitude: 'ip-database' }` or `{ cn: 'instance' }`. Copying enrichment between alerts of the same IP only uses fields CrowdSec supplied.
 - CrowdSec data always takes precedence: decisions of an alert with a CrowdSec country or coordinates are not looked up, database coordinates are dropped when they lie in another country than CrowdSec named, and allowlist map entries use CrowdSec's location of the same address from cached alerts first. Server tests use a disabled geolocator, so local downloads never change their results.
 - DB-IP Lite data is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) and must be credited where it is shown; the world map links to DB-IP while these databases are in use.
+- `server/ip-geolocation.ts` also reads GeoLite2 and IP2Location LITE files that users provide; neither is downloaded or bundled. IP2Location LITE is licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) and credited on the world map while in use. Its files report GeoLite2 database types, so they are recognized by file name. A provider that must be credited needs an entry in `IpGeolocationAttribution` and in the credit line of `WorldMapCard`.
 
 ## Local Configuration
 
@@ -138,7 +139,7 @@ These values apply when building a local production bundle or container image.
 | Variable                  | Default                         | Purpose                                             |
 | ------------------------- | ------------------------------- | --------------------------------------------------- |
 | `BACKEND_URL`             | `http://localhost:3000`         | Vite proxy target for `/api`.                       |
-| `CROWDSEC_MTLS_IMAGE`     | `crowdsecurity/crowdsec:v1.8.1` | Image used by the CrowdSec mTLS smoke test.         |
+| `CROWDSEC_MTLS_IMAGE`     | `crowdsecurity/crowdsec:v1.8.3` | Image used by the CrowdSec mTLS smoke test.         |
 | `CROWDSEC_MTLS_KEEP`      | `0`                             | Set to `1` to retain the disposable test container. |
 | `CROWDSEC_MTLS_CONTAINER` | Generated                       | Override the disposable container name.             |
 
@@ -205,6 +206,7 @@ When changing this flow, cover persistence/query synchronization in `client/src/
 - Queued deletions are unfinished user requests that LAPI cannot reconstruct. The sync worker cannot read `state.db`, so queued alert IDs are mirrored into the cache table `alert_deletion_tombstones`, which is rebuilt from the queue on every start.
 - `getMeta`/`setMeta` route by key: keys listed in `STATE_SETTING_KEYS` or starting with `auth_` or `branding_` go to `state.settings`, everything else to `meta`. Add every new durable setting there, or it is lost with the cache.
 - Only the main process attaches `state.db`. The sync worker opens the cache alone (`statePath: null`), so its long write transactions never lock the state file, and query workers read only `cache.db`.
+- A refresh holds the sync worker's queue while it waits for LAPI. Main-process writes that touch only `state.db` therefore use `writeState` and complete at once; anything that writes `cache.db` must go through `syncWorker.runExclusive`, or it blocks the event loop on the worker's lock.
 - On the first start after upgrading, durable tables and settings are copied from a legacy `crowdsec.db` into `state.db`, after which `crowdsec.db` is deleted and the cache is rebuilt by a full synchronization.
 
 ### Synchronization

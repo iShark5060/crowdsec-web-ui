@@ -29,6 +29,8 @@ import type {
   UpsertNotificationChannelRequest,
   UpsertNotificationRuleRequest,
 } from '../shared/contracts';
+import { validateDiscordHiddenFields } from '../shared/discord';
+import { createDecisionIpMatcher } from '../shared/search';
 import { isUnspecifiedSourceAddress } from '../shared/source';
 import { formatUpdateTargetVersion } from '../shared/update-tag';
 import { getAppName } from './branding';
@@ -49,6 +51,7 @@ import type { NotificationOutboundGuard } from './notifications/outbound-guard';
 import {
   UNMIGRATED_MQTT_DESTINATION,
   getNotificationProvider,
+  getNotificationProviderTypes,
   type NotificationProviderContext,
   type NotificationProviderPayload,
 } from './notifications/providers';
@@ -59,8 +62,18 @@ import type { UpdateChecker } from './update-check';
 import { formatDateTime } from './utils/date-time';
 
 const NOTIFICATION_WRITE_BATCH_SIZE = 100;
+const CVE_LOOKUP_TIMEOUT_MS = 10_000;
+/** How long no CVE is looked up after NVD failed or refused a request. */
+const CVE_LOOKUP_PAUSE_MS = 5 * 60_000;
+/** NVD counts requests in a rolling window of 30 seconds. */
+const CVE_RATE_LIMIT_PAUSE_MS = 30_000;
+/** No further lookup starts once an evaluation of a rule has spent this long; the next one continues. */
+const CVE_LOOKUP_BUDGET_MS = 10_000;
+const UNLISTED_CVE_RETRY_MS = 60 * 60_000;
+/** How long a lookup without a date puts a CVE behind the others. */
+const UNDATED_CVE_MEMORY_MS = 24 * 60 * 60_000;
 /** Destinations that send through an integration, which can be turned off in Settings. */
-const INTEGRATION_CHANNEL_TYPES: NotificationChannelType[] = ['mqtt', 'telegram'];
+const INTEGRATION_CHANNEL_TYPES: NotificationChannelType[] = ['mqtt', 'telegram', 'discord'];
 
 type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 type RuleConfigInput = NotificationRuleConfig | Record<string, AlertMetaValue>;
@@ -68,11 +81,15 @@ type RuleConfigInput = NotificationRuleConfig | Record<string, AlertMetaValue>;
 export interface NotificationServiceOptions {
   database: CrowdsecDatabase;
   queryWorker?: Pick<DatabaseQueryWorker, 'all' | 'get'>;
+  /** Runs writes to state.db. */
   writeDatabase?: DatabaseWrite;
+  /** Runs writes to cache.db, which the sync helper writes too. */
+  writeCache?: DatabaseWrite;
   fetchImpl?: FetchLike;
   publishMqtt?: NotificationProviderContext['publishMqtt'];
   /** Why an MQTT topic cannot be used by a destination, or null if it can. */
   checkMqttTopic?: (topic: string) => string | null;
+  sendDiscord?: NotificationProviderContext['sendDiscord'];
   sendTelegram?: NotificationProviderContext['sendTelegram'];
   /** Why nothing is sent to destinations of a type, because their integration is turned off, or null if it is on. */
   describeTurnedOff?: (type: NotificationChannelType) => string | null;
@@ -91,6 +108,14 @@ export interface NotificationServiceOptions {
   dateFormat?: DateFormat;
   instanceAware?: boolean;
   instances?: ReadonlyArray<{ id: string; name: string }>;
+  /** When each instance was last read from its LAPI, or null if it was not. */
+  getInstancesSyncedAt?: () => ReadonlyMap<string, string | null>;
+}
+
+/** Where a rule that reports single records starts to look, for all instances and for those it can start later for. */
+interface RecordWindow {
+  start: Date;
+  instanceStarts: ReadonlyMap<string, Date>;
 }
 
 interface NotificationCandidate {
@@ -100,6 +125,8 @@ interface NotificationCandidate {
   metadata: Record<string, AlertMetaValue>;
   incidentStartedAt?: string;
   severity?: NotificationSeverity;
+  /** Set when different records share the key: a record this long after the last one is a new incident. */
+  recurrence?: { recordedAt: number; afterMs: number };
 }
 
 interface NotificationIncidentState {
@@ -151,11 +178,15 @@ export interface NotificationService {
   evaluateRules: (now?: Date) => Promise<void>;
 }
 
+/** Incidents and history could not be saved, which affects every rule. */
+class NotificationWriteError extends Error {}
+
 export function createNotificationService(
   options: NotificationServiceOptions,
 ): NotificationService {
   const database = options.database;
   const writeDatabase: DatabaseWrite = options.writeDatabase ?? (async (operation) => operation());
+  const writeCache: DatabaseWrite = options.writeCache ?? (async (operation) => operation());
   const queryWorker = options.queryWorker || {
     all: async <T>(sql: string, params: unknown[] = []) =>
       database.db.prepare(sql).all(...params) as T[],
@@ -178,6 +209,15 @@ export function createNotificationService(
   const instanceOrder = new Map(
     (options.instances || []).map((instance, index) => [instance.id, index]),
   );
+  const previousEvaluations = new Map<
+    string,
+    { at: number; readThrough: Map<string, number>; lastRecordedAt: Map<string, number> }
+  >();
+  // Evaluations hold up the cache refresh, so they must not wait for NVD again and again.
+  let cveLookupsPausedUntil = 0;
+  const unlistedCves = new Map<string, number>();
+  /** When a CVE was last looked up without getting its date, because the lookup failed or NVD does not list it. */
+  const undatedCves = new Map<string, number>();
 
   return {
     listSettings,
@@ -320,6 +360,7 @@ export function createNotificationService(
       saveRule(rule);
       if (shouldResetIncidentState(existing, rule)) {
         database.deleteNotificationIncidentsByRule(id);
+        previousEvaluations.delete(id);
       }
     });
     return rule;
@@ -599,6 +640,10 @@ export function createNotificationService(
 
   async function evaluateRules(now = new Date()): Promise<void> {
     const rules = loadRules().filter((rule) => rule.enabled);
+    const enabledRuleIds = new Set(rules.map((rule) => rule.id));
+    for (const id of previousEvaluations.keys()) {
+      if (!enabledRuleIds.has(id)) previousEvaluations.delete(id);
+    }
     if (rules.length === 0) {
       return;
     }
@@ -607,98 +652,175 @@ export function createNotificationService(
     const activeChannels = loadChannels(false).filter(
       (channel) => channel.enabled && !options.describeTurnedOff?.(channel.type),
     );
-    const timestamp = now.toISOString();
     const t = getServerTranslator(database);
     for (const rule of rules) {
-      if (rule.type === 'crowdsec-update' && !crowdsecUpdateChecker) continue;
-      const crowdsecObservations =
-        rule.type === 'crowdsec-update' ? (await crowdsecUpdateChecker?.()) || [] : null;
-      const candidates = dedupeCandidates(
-        crowdsecObservations
-          ? evaluateCrowdsecUpdateRule(rule, crowdsecObservations, t)
-          : await evaluateRule(rule, now, t),
-      );
-      const activeIncidents = loadActiveIncidents(rule.id);
-      const candidateKeys = new Set(candidates.map((candidate) => candidate.dedupeKey));
-      const unknownPrefixes =
-        crowdsecObservations
-          ?.filter((observation) => observation.updateAvailable === null)
-          .map((observation) => crowdsecUpdateIncidentPrefix(observation)) || [];
-
-      const writes: Array<() => void> = [];
-
-      for (const incident of activeIncidents.values()) {
-        if (
-          !candidateKeys.has(incident.incidentKey) &&
-          !unknownPrefixes.some((prefix) => incident.incidentKey.startsWith(prefix))
-        ) {
-          writes.push(() => {
-            database.resolveNotificationIncident(rule.id, incident.incidentKey, timestamp);
-            if (rule.type === 'application-update' || rule.type === 'crowdsec-update') {
-              database.deleteNotificationByRuleAndDedupeKey(rule.id, incident.incidentKey);
-            }
-          });
-        }
+      try {
+        await evaluateAndNotify(rule, now, activeChannels, t);
+      } catch (error) {
+        // What cannot be recorded is sent again next time, so do not send for the other rules as well.
+        if (error instanceof NotificationWriteError) throw error;
+        console.error(`Failed to evaluate notification rule "${rule.name}":`, error);
       }
+    }
+  }
 
-      for (const candidate of candidates) {
-        const existingIncident = activeIncidents.get(candidate.dedupeKey);
-        if (existingIncident) {
-          writes.push(() =>
-            database.upsertNotificationIncident({
-              $rule_id: rule.id,
-              $incident_key: existingIncident.incidentKey,
-              $first_seen_at: existingIncident.firstSeenAt,
-              $last_seen_at: timestamp,
-              $resolved_at: null,
-            }),
-          );
-          continue;
-        }
+  async function evaluateAndNotify(
+    rule: NotificationRule,
+    now: Date,
+    activeChannels: NotificationChannel[],
+    t: Translator,
+  ): Promise<void> {
+    const timestamp = now.toISOString();
+    if (rule.type === 'crowdsec-update' && !crowdsecUpdateChecker) return;
+    // Taken before the records are read: a sync that ends in between may add some that are missed here.
+    const readThrough = getReadThrough(rule.id, now);
+    const crowdsecObservations =
+      rule.type === 'crowdsec-update' ? (await crowdsecUpdateChecker?.()) || [] : null;
+    // Incidents this evaluation cannot decide on. They stay as they are, or they would be reported again.
+    const undecidedKeys = new Set<string>();
+    const matches = crowdsecObservations
+      ? evaluateCrowdsecUpdateRule(rule, crowdsecObservations, t)
+      : await evaluateRule(rule, now, t, undecidedKeys);
+    const activeIncidents = loadActiveIncidents(rule.id);
+    const recurrences = findRecurrences(
+      matches,
+      activeIncidents,
+      previousEvaluations.get(rule.id)?.lastRecordedAt,
+    );
+    const candidates = dedupeCandidates(matches).map(
+      (candidate) => recurrences.repeated.get(candidate.dedupeKey) || candidate,
+    );
+    const candidateKeys = new Set(candidates.map((candidate) => candidate.dedupeKey));
+    const unknownPrefixes =
+      crowdsecObservations
+        ?.filter((observation) => observation.updateAvailable === null)
+        .map((observation) => crowdsecUpdateIncidentPrefix(observation)) || [];
 
-        const deliveries: NotificationDeliveryResult[] = [];
-        const candidateSeverity = candidate.severity || rule.severity;
-        for (const channel of activeChannels.filter((item) => rule.channel_ids.includes(item.id))) {
-          const delivery = await sendToChannel(channel, candidate, candidateSeverity, rule);
-          // Like a destination that is disabled itself, one whose integration is turned off does not count.
-          if (delivery.status !== 'skipped') deliveries.push(delivery);
-        }
+    const writes: Array<() => void> = [];
 
-        // Later evaluations do not resend, so a failed or missing delivery has to stay unread in the app.
-        const markRead =
-          rule.mark_read_on_delivery &&
-          deliveries.length > 0 &&
-          deliveries.every((delivery) => delivery.status === 'delivered');
-        const incidentStartedAt = candidate.incidentStartedAt || timestamp;
+    for (const incident of activeIncidents.values()) {
+      if (
+        !candidateKeys.has(incident.incidentKey) &&
+        !undecidedKeys.has(incident.incidentKey) &&
+        !unknownPrefixes.some((prefix) => incident.incidentKey.startsWith(prefix))
+      ) {
         writes.push(() => {
-          database.insertNotification({
-            $id: crypto.randomUUID(),
-            $created_at: timestamp,
-            $updated_at: timestamp,
-            $rule_id: rule.id,
-            $rule_name: rule.name,
-            $rule_type: rule.type,
-            $severity: candidateSeverity,
-            $title: candidate.title,
-            $message: candidate.message,
-            $read_at: markRead ? timestamp : null,
-            $metadata_json: JSON.stringify(candidate.metadata),
-            $deliveries_json: JSON.stringify(deliveries),
-            $dedupe_key: candidate.dedupeKey,
-          });
+          database.resolveNotificationIncident(rule.id, incident.incidentKey, timestamp);
+          if (rule.type === 'application-update' || rule.type === 'crowdsec-update') {
+            database.deleteNotificationByRuleAndDedupeKey(rule.id, incident.incidentKey);
+          }
+        });
+      }
+    }
+
+    for (const candidate of candidates) {
+      const existingIncident = activeIncidents.get(candidate.dedupeKey);
+      if (existingIncident && !recurrences.repeated.has(candidate.dedupeKey)) {
+        writes.push(() =>
           database.upsertNotificationIncident({
             $rule_id: rule.id,
-            $incident_key: candidate.dedupeKey,
-            $first_seen_at: incidentStartedAt,
+            $incident_key: existingIncident.incidentKey,
+            $first_seen_at: existingIncident.firstSeenAt,
             $last_seen_at: timestamp,
             $resolved_at: null,
-          });
-        });
-        // Record sent notifications promptly so a crash cannot resend a large backlog.
-        if (writes.length >= NOTIFICATION_WRITE_BATCH_SIZE) await flushWrites(writes);
+          }),
+        );
+        continue;
       }
-      await flushWrites(writes);
+
+      const candidateSeverity = candidate.severity || rule.severity;
+      // Sent at the same time, so a destination that times out does not hold back the others.
+      // MQTT destinations share a broker and its client ID, which only one connection can use, so they take turns.
+      let mqttTurn: Promise<unknown> = Promise.resolve();
+      const results = await Promise.all(
+        activeChannels
+          .filter((channel) => rule.channel_ids.includes(channel.id))
+          .map((channel) => {
+            const send = () => sendToChannel(channel, candidate, candidateSeverity, rule);
+            if (channel.type !== 'mqtt') return send();
+            const delivery = mqttTurn.then(send);
+            mqttTurn = delivery;
+            return delivery;
+          }),
+      );
+      // Like a destination that is disabled itself, one whose integration is turned off does not count.
+      const deliveries: NotificationDeliveryResult[] = results.filter(
+        (delivery) => delivery.status !== 'skipped',
+      );
+
+      // Later evaluations do not resend, so a failed or missing delivery has to stay unread in the app.
+      const markRead =
+        rule.mark_read_on_delivery &&
+        deliveries.length > 0 &&
+        deliveries.every((delivery) => delivery.status === 'delivered');
+      const incidentStartedAt = candidate.incidentStartedAt || timestamp;
+      writes.push(() => {
+        database.insertNotification({
+          $id: crypto.randomUUID(),
+          $created_at: timestamp,
+          $updated_at: timestamp,
+          $rule_id: rule.id,
+          $rule_name: rule.name,
+          $rule_type: rule.type,
+          $severity: candidateSeverity,
+          $title: candidate.title,
+          $message: candidate.message,
+          $read_at: markRead ? timestamp : null,
+          $metadata_json: JSON.stringify(candidate.metadata),
+          $deliveries_json: JSON.stringify(deliveries),
+          $dedupe_key: candidate.dedupeKey,
+        });
+        database.upsertNotificationIncident({
+          $rule_id: rule.id,
+          $incident_key: candidate.dedupeKey,
+          $first_seen_at: incidentStartedAt,
+          $last_seen_at: timestamp,
+          $resolved_at: null,
+        });
+      });
+      // Record sent notifications promptly so a crash cannot resend a large backlog.
+      if (writes.length >= NOTIFICATION_WRITE_BATCH_SIZE) await flushWrites(writes);
     }
+    await flushWrites(writes);
+    previousEvaluations.set(rule.id, {
+      at: now.getTime(),
+      readThrough,
+      lastRecordedAt: recurrences.lastRecordedAt,
+    });
+  }
+
+  // Rules that report single records look back one window before their previous evaluation.
+  // Evaluations follow refreshes, which can be further apart than the window, above all
+  // while the application is idle. The overlap covers records that were created before the
+  // previous evaluation but reached the cache after it; incidents keep them from repeating.
+  // Every instance has its own start. An evaluation also follows the syncs of the other instances and
+  // failed ones, and must not move past the records that an instance has yet to deliver.
+  function getRecordWindow(ruleId: string, windowMinutes: number, now: Date): RecordWindow {
+    const previous = previousEvaluations.get(ruleId);
+    const startFrom = (reference = now.getTime()) =>
+      new Date(Math.min(now.getTime(), reference) - windowMinutes * 60_000);
+    const instanceStarts = new Map(
+      [...(previous?.readThrough ?? [])].map(([id, reference]) => [id, startFrom(reference)]),
+    );
+    if (instanceStarts.size === 0) return { start: startFrom(previous?.at), instanceStarts };
+    return {
+      start: new Date(Math.min(...[...instanceStarts.values()].map(Number))),
+      instanceStarts,
+    };
+  }
+
+  /** Up to when the records of each instance are known after this evaluation. Never goes back, or resolved incidents would be reported again. */
+  function getReadThrough(ruleId: string, now: Date): Map<string, number> {
+    const previous = previousEvaluations.get(ruleId)?.readThrough;
+    return new Map(
+      [...(options.getInstancesSyncedAt?.() ?? [])].map(([id, syncedAt]) => [
+        id,
+        Math.max(
+          previous?.get(id) ?? now.getTime(),
+          syncedAt ? Math.min(Date.parse(syncedAt), now.getTime()) : 0,
+        ),
+      ]),
+    );
   }
 
   // state.db commits are fully synced, so incident and history updates share bounded
@@ -707,13 +829,53 @@ export function createNotificationService(
   async function flushWrites(writes: Array<() => void>): Promise<void> {
     while (writes.length > 0) {
       const batch = writes.splice(0, NOTIFICATION_WRITE_BATCH_SIZE);
-      await writeDatabase(() =>
-        database.transaction<void>(() => {
-          for (const write of batch) write();
-        })(undefined),
-      );
+      try {
+        await writeDatabase(() =>
+          database.transaction<void>(() => {
+            for (const write of batch) write();
+          })(undefined),
+        );
+      } catch (error) {
+        throw new NotificationWriteError(error instanceof Error ? error.message : String(error), {
+          cause: error,
+        });
+      }
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
+  }
+
+  // Evaluations can be so far apart that a record still keeps its incident open when the next
+  // one with the same key arrives. The time between the records tells whether it is a new
+  // incident. `known` holds the latest record per key as of the previous evaluation; without
+  // it, after a restart, the time of that evaluation stands in.
+  function findRecurrences(
+    candidates: NotificationCandidate[],
+    activeIncidents: Map<string, NotificationIncidentState>,
+    known?: Map<string, number>,
+  ): { repeated: Map<string, NotificationCandidate>; lastRecordedAt: Map<string, number> } {
+    const repeated = new Map<string, NotificationCandidate>();
+    const latest = new Map<string, number>();
+    const records = candidates
+      .flatMap((candidate) =>
+        candidate.recurrence ? [{ candidate, ...candidate.recurrence }] : [],
+      )
+      .sort((left, right) => left.recordedAt - right.recordedAt);
+    for (const { candidate, recordedAt, afterMs } of records) {
+      const key = candidate.dedupeKey;
+      const incident = activeIncidents.get(key);
+      // An incident starts with the record it reported, which an interrupted evaluation may not have remembered.
+      const previous =
+        latest.get(key) ??
+        (incident
+          ? Math.max(
+              known?.get(key) ?? Date.parse(incident.lastSeenAt),
+              Date.parse(incident.firstSeenAt),
+            )
+          : recordedAt);
+      if (incident && recordedAt - previous >= afterMs) repeated.set(key, candidate);
+      latest.set(key, Math.max(previous, recordedAt));
+    }
+    return { repeated, lastRecordedAt: latest };
   }
 
   function dedupeCandidates(candidates: NotificationCandidate[]): NotificationCandidate[] {
@@ -750,18 +912,15 @@ export function createNotificationService(
 
   function loadActiveIncidents(ruleId: string): Map<string, NotificationIncidentState> {
     return new Map(
-      database
-        .listNotificationIncidentsByRule(ruleId)
-        .filter((row) => row.resolved_at == null)
-        .map((row) => [
-          String(row.incident_key),
-          {
-            incidentKey: String(row.incident_key),
-            firstSeenAt: String(row.first_seen_at),
-            lastSeenAt: String(row.last_seen_at),
-            resolvedAt: row.resolved_at == null ? null : String(row.resolved_at),
-          } satisfies NotificationIncidentState,
-        ]),
+      database.listActiveNotificationIncidents(ruleId).map((row) => [
+        String(row.incident_key),
+        {
+          incidentKey: String(row.incident_key),
+          firstSeenAt: String(row.first_seen_at),
+          lastSeenAt: String(row.last_seen_at),
+          resolvedAt: row.resolved_at == null ? null : String(row.resolved_at),
+        } satisfies NotificationIncidentState,
+      ]),
     );
   }
 
@@ -881,6 +1040,9 @@ export function createNotificationService(
       );
     }
     if (type === 'mqtt' && existing?.config.brokerUrl) throw new Error(UNMIGRATED_MQTT_DESTINATION);
+    const hiddenFieldsError =
+      type === 'discord' ? validateDiscordHiddenFields(input.config?.hiddenFields) : null;
+    if (hiddenFieldsError) throw new Error(hiddenFieldsError);
     const config = provider.normalizeConfig(input.config, existing?.config);
     const validationError =
       provider.validateConfig(config) ??
@@ -947,6 +1109,7 @@ export function createNotificationService(
     rule: NotificationRule,
     now: Date,
     t: Translator,
+    undecidedKeys?: Set<string>,
   ): Promise<NotificationCandidate[]> {
     if (rule.type === 'alert-spike') {
       return evaluateAlertSpikeRule(rule, now, t);
@@ -966,7 +1129,7 @@ export function createNotificationService(
     if (rule.type === 'ip-ban') {
       return evaluateIpBanRule(rule, now, t);
     }
-    return evaluateNewCveRule(rule, now, t);
+    return evaluateNewCveRule(rule, now, t, undecidedKeys);
   }
 
   function evaluateCrowdsecUpdateRule(
@@ -1114,11 +1277,11 @@ export function createNotificationService(
     t: Translator,
   ): Promise<NotificationCandidate[]> {
     const config = normalizeRuleConfig('new-alert-decision', rule.config);
-    const windowStart = new Date(now.getTime() - config.window_minutes * 60_000);
+    const window = getRecordWindow(rule.id, config.window_minutes, now);
     const candidates: NotificationCandidate[] = [];
 
     if (config.event_type === 'alert' || config.event_type === 'both') {
-      for (const alert of await getAlertsBetween(windowStart, now, config.filters)) {
+      for (const alert of await getAlertsBetween(window, now, config.filters)) {
         const alertId = String(alert.id);
         const instanceId = String(
           (alert as AlertRecord & { instance_id?: string }).instance_id || 'default',
@@ -1171,7 +1334,7 @@ export function createNotificationService(
     }
 
     if (config.event_type === 'decision' || config.event_type === 'both') {
-      for (const decision of await getDecisionsBetween(windowStart, now, config.filters)) {
+      for (const decision of await getDecisionsBetween(window, now, config.filters)) {
         const createdAt = String(decision.created_at || '');
 
         const decisionId = String(decision.id);
@@ -1229,6 +1392,7 @@ export function createNotificationService(
     rule: NotificationRule,
     now: Date,
     t: Translator,
+    undecidedKeys?: Set<string>,
   ): Promise<NotificationCandidate[]> {
     const config = normalizeRuleConfig('new-cve', rule.config);
     const alerts = await getAlertsBetween(
@@ -1247,9 +1411,17 @@ export function createNotificationService(
     }
 
     const candidates: NotificationCandidate[] = [];
-    for (const [cveId, matchedAlerts] of matches.entries()) {
-      const publishedAt = await getCvePublishedAt(cveId);
+    forgetOldCveLookups();
+    // A failed lookup pauses all of them, and NVD allows only a few at a time. So new CVEs go first, then
+    // the ones that waited longest since their last lookup.
+    const orderedMatches = [...matches].sort(
+      ([left], [right]) => (undatedCves.get(left) ?? 0) - (undatedCves.get(right) ?? 0),
+    );
+    const lookupsEndAt = Date.now() + CVE_LOOKUP_BUDGET_MS;
+    for (const [cveId, matchedAlerts] of orderedMatches) {
+      const publishedAt = await getCvePublishedAt(cveId, lookupsEndAt);
       if (!publishedAt) {
+        undecidedKeys?.add(`cve:${cveId}`);
         continue;
       }
 
@@ -1290,8 +1462,8 @@ export function createNotificationService(
     t: Translator,
   ): Promise<NotificationCandidate[]> {
     const config = normalizeRuleConfig('ip-ban', rule.config);
-    const windowStart = new Date(now.getTime() - config.window_minutes * 60_000);
-    return (await getDecisionsBetween(windowStart, now, config.filters, { activeAt: now }))
+    const window = getRecordWindow(rule.id, config.window_minutes, now);
+    return (await getDecisionsBetween(window, now, config.filters, { activeAt: now }))
       .filter((decision) => normalizeDecisionType(decision) === 'ban')
       .map((decision) => {
         const decisionId = String(decision.id);
@@ -1319,6 +1491,13 @@ export function createNotificationService(
             }),
             incidentStartedAt:
               typeof decision.created_at === 'string' ? decision.created_at : undefined,
+            recurrence:
+              typeof decision.created_at === 'string'
+                ? {
+                    recordedAt: Date.parse(decision.created_at),
+                    afterMs: config.window_minutes * 60_000,
+                  }
+                : undefined,
             metadata: {
               decision_id: decisionId,
               value,
@@ -1330,6 +1509,7 @@ export function createNotificationService(
               alert_id: alertId,
               created_at: typeof decision.created_at === 'string' ? decision.created_at : null,
               stop_at: stopAt,
+              simulated: decision.simulated === true,
               filters: toMetaRecord(config.filters),
             },
           },
@@ -1522,7 +1702,7 @@ export function createNotificationService(
   }
 
   async function getAlertsBetween(
-    start: Date,
+    start: Date | RecordWindow,
     end: Date,
     filters?: NotificationFilter,
   ): Promise<AlertRecord[]> {
@@ -1534,8 +1714,8 @@ export function createNotificationService(
         `
         SELECT ${ALERT_RECORD_COLUMNS}
         FROM alerts
-        WHERE ${condition.sql}${lastId === null ? '' : ' AND id > ?'}
-        ORDER BY id ASC
+        WHERE ${condition.sql}${lastId === null ? '' : ' AND alerts.id > ?'}
+        ORDER BY alerts.id ASC
         LIMIT 1000
       `,
         lastId === null ? condition.params : [...condition.params, lastId],
@@ -1545,13 +1725,14 @@ export function createNotificationService(
         const alert = alertFromRow(row);
         if (matchesAlertFilters(alert, filters)) alerts.push(alert);
       }
-      lastId = Number(rows[rows.length - 1].id);
+      // The selected `id` is the upstream ID as text; paging needs the integer key.
+      lastId = Number(rows[rows.length - 1].internal_id);
     }
     return alerts;
   }
 
   async function getDecisionsBetween(
-    start: Date,
+    start: Date | RecordWindow,
     end: Date,
     filters?: NotificationFilter,
     options: { activeAt?: Date } = {},
@@ -1588,13 +1769,20 @@ export function createNotificationService(
 
   function buildNotificationDataCondition(
     table: 'alerts' | 'decisions',
-    start: Date,
+    from: Date | RecordWindow,
     end: Date,
     filters?: NotificationFilter,
     activeAt?: Date,
   ): { sql: string; params: unknown[] } {
     const clauses = ['created_at >= ?', 'created_at < ?'];
+    const { start, instanceStarts } =
+      from instanceof Date ? { start: from, instanceStarts: new Map<string, Date>() } : from;
     const params: unknown[] = [start.toISOString(), end.toISOString()];
+    for (const [instanceId, instanceStart] of instanceStarts) {
+      if (instanceStart <= start) continue;
+      clauses.push('NOT (instance_id = ? AND created_at < ?)');
+      params.push(instanceId, instanceStart.toISOString());
+    }
     if (filters?.include_simulated !== true) clauses.push('simulated = 0');
     if (filters?.scenario) {
       clauses.push(
@@ -1609,11 +1797,24 @@ export function createNotificationService(
       params.push(`%${escapeSqlLike(filters.target.toLowerCase())}%`);
     }
     if (filters?.values && filters.values.length > 0) {
-      const valueColumn = table === 'alerts' ? 'source_ip' : 'value';
+      const valueColumn = table === 'alerts' ? 'TRIM(source_ip)' : 'TRIM(value)';
+      // Counts have no second check, so this has to select the same rows as `matchesIpRangeFilters`.
       clauses.push(
-        `(${filters.values.map(() => `matches_ip_search_value(${valueColumn}, ?) = 1`).join(' OR ')})`,
+        `(${filters.values
+          .map((value) => {
+            const equal = `${valueColumn} = ? COLLATE NOCASE`;
+            if (value.includes('/'))
+              return `(${equal} OR decision_covers_ip(?, ${valueColumn}) = 1)`;
+            // An IPv6 address can be written in several ways.
+            if (value.includes(':'))
+              return `(${equal} OR (INSTR(${valueColumn}, ':') > 0 AND decision_covers_ip(?, ${valueColumn}) = 1))`;
+            return equal;
+          })
+          .join(' OR ')})`,
       );
-      params.push(...filters.values);
+      params.push(
+        ...filters.values.flatMap((value) => (/[/:]/.test(value) ? [value, value] : [value])),
+      );
     }
     if (filters?.countries && filters.countries.length > 0) {
       const placeholders = filters.countries.map(() => '?').join(', ');
@@ -1635,12 +1836,28 @@ export function createNotificationService(
     return value.replace(/[\\%_]/g, (character) => `\\${character}`);
   }
 
-  async function getCvePublishedAt(cveId: string): Promise<Date | null> {
+  function forgetOldCveLookups(): void {
+    const now = Date.now();
+    for (const [cveId, retryAt] of unlistedCves) if (retryAt <= now) unlistedCves.delete(cveId);
+    for (const [cveId, askedAt] of undatedCves)
+      if (askedAt + UNDATED_CVE_MEMORY_MS <= now) undatedCves.delete(cveId);
+  }
+
+  async function getCvePublishedAt(cveId: string, lookupsEndAt: number): Promise<Date | null> {
     const cached = database.getCveCacheEntry(cveId);
     if (cached?.published_at) {
       return new Date(String(cached.published_at));
     }
+    const now = Date.now();
+    if (
+      now >= lookupsEndAt ||
+      now < cveLookupsPausedUntil ||
+      now < (unlistedCves.get(cveId) ?? 0)
+    ) {
+      return null;
+    }
 
+    let pauseMs = CVE_LOOKUP_PAUSE_MS;
     try {
       const response = await fetchImpl(
         `https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=${encodeURIComponent(cveId)}`,
@@ -1649,25 +1866,33 @@ export function createNotificationService(
             Accept: 'application/json',
             'User-Agent': 'crowdsec-web-ui',
           },
+          signal: AbortSignal.timeout(CVE_LOOKUP_TIMEOUT_MS),
         },
       );
-      if (!response.ok) {
-        return null;
+      if (response.status === 403 || response.status === 429) pauseMs = CVE_RATE_LIMIT_PAUSE_MS;
+      if (!response.ok && response.status !== 404) {
+        throw new Error(`NVD responded with status ${response.status}`);
       }
 
-      const payload = (await response.json()) as {
-        vulnerabilities?: Array<{ cve?: { published?: string } }>;
-      };
-      const published = payload.vulnerabilities?.[0]?.cve?.published;
+      const payload = response.ok
+        ? ((await response.json()) as { vulnerabilities?: Array<{ cve?: { published?: string } }> })
+        : null;
+      const published = payload?.vulnerabilities?.[0]?.cve?.published;
       if (!published) {
+        unlistedCves.set(cveId, Date.now() + UNLISTED_CVE_RETRY_MS);
+        undatedCves.set(cveId, Date.now());
         return null;
       }
+      unlistedCves.delete(cveId);
+      undatedCves.delete(cveId);
 
-      await writeDatabase(() =>
+      await writeCache(() =>
         database.upsertCveCacheEntry(cveId, published, new Date().toISOString()),
       );
       return new Date(published);
     } catch (error) {
+      cveLookupsPausedUntil = Date.now() + pauseMs;
+      undatedCves.set(cveId, Date.now());
       console.error(`Failed to resolve ${cveId} from NVD:`, error);
       return null;
     }
@@ -1714,6 +1939,7 @@ export function createNotificationService(
       await provider.send(channel, payload, {
         fetchImpl: options.fetchImpl || outboundGuard.fetch,
         publishMqtt: options.publishMqtt,
+        sendDiscord: options.sendDiscord,
         sendTelegram: options.sendTelegram,
         assertHostAllowed: outboundGuard.assertHostAllowed,
         assertUrlAllowed: outboundGuard.assertUrlAllowed,
@@ -2033,16 +2259,8 @@ function extractCveIds(alert: AlertRecord): string[] {
 }
 
 function normalizeChannelType(value: unknown): NotificationChannelType {
-  if (
-    value === 'apprise' ||
-    value === 'ntfy' ||
-    value === 'gotify' ||
-    value === 'email' ||
-    value === 'mqtt' ||
-    value === 'telegram' ||
-    value === 'webhook'
-  )
-    return value;
+  const type = getNotificationProviderTypes().find((candidate) => candidate === value);
+  if (type) return type;
   throw new Error('Invalid notification channel type');
 }
 
@@ -2137,116 +2355,24 @@ function isValidIpOrCidr(value: string): boolean {
   return Number.isInteger(numericPrefix) && numericPrefix >= 0 && numericPrefix <= maxPrefix;
 }
 
+/** Whether an address or range covers an address, in any notation. The same as `decision_covers_ip` in SQL. */
+const coversIp = createDecisionIpMatcher();
+
 function matchesIpRangeFilters(value: string, filters: string[]): boolean {
-  const normalizedValue = value.trim();
+  const normalizedValue = value.trim().toLowerCase();
   if (!normalizedValue) {
     return false;
   }
 
   for (const filter of filters) {
-    if (normalizedValue === filter) {
+    if (normalizedValue === filter.toLowerCase()) {
       return true;
     }
-    if (
-      filter.includes('/') &&
-      !normalizedValue.includes('/') &&
-      cidrContainsIp(filter, normalizedValue)
-    ) {
+    if (coversIp(filter, normalizedValue) === 1) {
       return true;
     }
   }
   return false;
-}
-
-function cidrContainsIp(cidr: string, value: string): boolean {
-  const [networkAddress, prefixText] = cidr.split('/');
-  const version = isIP(networkAddress || '');
-  if (version === 0 || isIP(value) !== version) {
-    return false;
-  }
-  const ipVersion = version === 4 ? 4 : 6;
-  const prefix = Number(prefixText);
-  const bits = ipVersion === 4 ? 32 : 128;
-  const network = parseIpAddress(networkAddress || '', ipVersion);
-  const address = parseIpAddress(value, ipVersion);
-  if (
-    network === null ||
-    address === null ||
-    !Number.isInteger(prefix) ||
-    prefix < 0 ||
-    prefix > bits
-  ) {
-    return false;
-  }
-
-  const hostBits = BigInt(bits - prefix);
-  const mask =
-    hostBits === BigInt(bits) ? 0n : ((1n << BigInt(bits)) - 1n) ^ ((1n << hostBits) - 1n);
-  return (network & mask) === (address & mask);
-}
-
-function parseIpAddress(value: string, version: 4 | 6): bigint | null {
-  return version === 4 ? parseIpv4Address(value) : parseIpv6Address(value);
-}
-
-function parseIpv4Address(value: string): bigint | null {
-  const parts = value.split('.');
-  if (parts.length !== 4) {
-    return null;
-  }
-  let result = 0n;
-  for (const part of parts) {
-    if (!/^\d+$/.test(part)) {
-      return null;
-    }
-    const octet = Number(part);
-    if (!Number.isInteger(octet) || octet < 0 || octet > 255) {
-      return null;
-    }
-    result = (result << 8n) + BigInt(octet);
-  }
-  return result;
-}
-
-function parseIpv6Address(value: string): bigint | null {
-  const normalized = value.toLowerCase();
-  const [leftText, rightText, extraText] = normalized.split('::');
-  if (extraText !== undefined) {
-    return null;
-  }
-
-  const leftParts = splitIpv6Parts(leftText || '');
-  const rightParts = rightText === undefined ? [] : splitIpv6Parts(rightText || '');
-  if (!leftParts || !rightParts) {
-    return null;
-  }
-
-  const missingParts = 8 - leftParts.length - rightParts.length;
-  if (rightText === undefined ? missingParts !== 0 : missingParts < 1) {
-    return null;
-  }
-
-  const parts = [...leftParts, ...Array.from({ length: missingParts }, () => 0), ...rightParts];
-  if (parts.length !== 8) {
-    return null;
-  }
-
-  return parts.reduce((result, part) => (result << 16n) + BigInt(part), 0n);
-}
-
-function splitIpv6Parts(value: string): number[] | null {
-  if (!value) {
-    return [];
-  }
-  const parts = value.split(':');
-  const parsed: number[] = [];
-  for (const part of parts) {
-    if (!/^[0-9a-f]{1,4}$/.test(part)) {
-      return null;
-    }
-    parsed.push(Number.parseInt(part, 16));
-  }
-  return parsed;
 }
 
 function shouldResetIncidentState(existing: NotificationRule, next: NotificationRule): boolean {

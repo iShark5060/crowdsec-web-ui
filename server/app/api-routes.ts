@@ -1,3 +1,5 @@
+import { isIP } from 'node:net';
+
 import type { Hono } from 'hono';
 
 import type {
@@ -10,6 +12,7 @@ import type {
   BulkDeleteRequest,
   CleanupByIpRequest,
   ConfigResponse,
+  IpInspection,
   ManualDecisionLookupRequest,
   ManualDecisionLookupResponse,
   CrowdsecMetricsResponse,
@@ -22,6 +25,7 @@ import type {
   UpdateManualDecisionScenariosRequest,
   UpdateManualDecisionDefaultDurationRequest,
   UpdateManualRefreshSettingRequest,
+  UpdateIpInspectorSettingRequest,
   UpdateMetricsSidebarPreferenceRequest,
   UpdateAllowlistsSidebarPreferenceRequest,
   UpdateStatisticsSidebarPreferenceRequest,
@@ -43,6 +47,13 @@ import type { PrometheusSample } from '../metrics';
 import type { DatabaseQueryWorker } from '../query-worker-client';
 import type { AllowlistService } from './allowlists';
 import type { InstanceAccess } from './instance-access';
+import { inspectDecisions } from './ip-inspector';
+import {
+  createLookbackCondition,
+  getInstanceLookback,
+  getLongestLookback,
+  getLookbackCutoffs,
+} from './lookback';
 import type { DashboardStatsFilters } from './types';
 
 type HonoContext = any;
@@ -61,6 +72,7 @@ type AnyError = Error & {
 export interface ApiRouteState {
   refreshIntervalMs: number;
   manualRefreshEnabled: boolean;
+  ipInspectorEnabled: boolean;
   metricsSidebarVisible: boolean;
   allowlistsSidebarVisible: boolean;
   statisticsSidebarVisible: boolean;
@@ -76,8 +88,6 @@ export interface ApiRouteState {
   lastDashboardStatsFilters: DashboardStatsFilters | null;
   lastDashboardStatsRequestedAt: number;
   historicalInstanceSyncPending: Set<string>;
-  nextRefreshAt: string | null;
-  cacheRefreshPromise: Promise<void> | null;
   initializationPromise: Promise<unknown> | null;
   bootstrapPromise: Promise<unknown> | null;
 }
@@ -117,6 +127,7 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
   const state = dependencies.state;
   const instanceAccess = dependencies.instanceAccess;
   const {
+    acquirePublishedRevisionRead,
     ALERT_FACET_FIELDS,
     DECISION_FACET_FIELDS,
     analyticsQueryWorker,
@@ -137,13 +148,13 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
     database,
     deleteAlertsByIds,
     deleteAlertsByRefs,
+    getBlockedAlertDeletions,
     deleteDecisionFromLapi,
     deleteDecisionsByIds,
     deleteEntriesByIpOnInstance,
     enrichAlertLocations,
     enrichDecisionLocations,
     ensureAuth,
-    ensureBootstrapReady,
     ensureCanManageEnforcement,
     ensureCanDeleteDecision,
     ensureCanManageSettings,
@@ -192,28 +203,31 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
     readUpdateCheckOverrides,
     resetReconcileWindowState,
     refreshFullHistory,
-    refreshLatestWindow,
+    withRefreshesPaused,
+    refreshInstance,
+    refreshScheduler,
+    applyRefreshInterval,
     removeDeletedDecisionsFromCache,
     resolveOperationInstances,
     runNotificationEvaluation,
+    withoutNotificationEvaluation,
     saveLanguagePreference,
     saveManualDecisionScenarios,
     saveManualDecisionDefaultDuration,
     saveMetricsSidebarVisible,
     saveAllowlistsSidebarVisible,
     saveStatisticsSidebarVisible,
+    saveIpInspectorEnabled,
     savePersistedConfig,
-    startRefreshScheduler,
     syncStatus,
     syncInstanceDelta,
     syncWorker,
+    writeState,
     summarizeCrowdsecMetrics,
     toDecisionListItem,
     toFailure,
     toSearchErrorResponse,
     toSlimAlert,
-    updateCache,
-    updateCacheDelta,
     validateInstanceEntityRefs,
     warmDashboardStatsCache,
     withAlertTargetSummary,
@@ -351,8 +365,15 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
 
         const inInstanceScope = legacyListInstanceFilter(context);
         if (!inInstanceScope) return context.json(UNKNOWN_INSTANCE, 404);
-        const since = new Date(Date.now() - config.lookbackMs).toISOString();
-        const alerts = hydrateAlertsBatch(database.getAlertRowsSince(since))
+        const cutoffs = getLookbackCutoffs(config, visibleInstanceIds(context), Date.now());
+        const alertRows = database.getAlertRowsSince(new Date(cutoffs.oldest).toISOString());
+        const alerts = hydrateAlertsBatch(
+          cutoffs.isMixed
+            ? alertRows.filter(
+                (row) => Date.parse(String(row.created_at)) >= cutoffs.of(row.instance_id),
+              )
+            : alertRows,
+        )
           .map((alert: AlertRecord) => applySimulationModeToAlert(alert, config.simulationsEnabled))
           .filter((alert: AlertRecord | null): alert is AlertRecord => alert !== null)
           .filter((alert: AlertRecord) => inInstanceScope(alert.instance_id))
@@ -692,9 +713,18 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
         const inInstanceScope = legacyListInstanceFilter(context);
         if (!inInstanceScope) return context.json(UNKNOWN_INSTANCE, 404);
         const now = new Date().toISOString();
-        const since = new Date(Date.now() - config.lookbackMs).toISOString();
+        const cutoffs = getLookbackCutoffs(config, visibleInstanceIds(context), Date.now());
         const rows = (
-          includeExpired ? database.getDecisionsSince(since, now) : database.getActiveDecisions(now)
+          includeExpired
+            ? database
+                .getDecisionsSince(new Date(cutoffs.oldest).toISOString(), now)
+                .filter(
+                  (row) =>
+                    !cutoffs.isMixed ||
+                    Date.parse(String(row.created_at)) >= cutoffs.of(row.instance_id) ||
+                    String(row.stop_at) > now,
+                )
+            : database.getActiveDecisions(now)
         ).filter((row) => inInstanceScope(row.instance_id));
 
         // Alerts are looked up by internal ID: instances can reuse upstream alert IDs.
@@ -987,6 +1017,14 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
           ),
         }
       : {}),
+    ...(config.ipInspectorEnabledManaged
+      ? {
+          ip_inspector_enabled: resolveManagedSettingSource(
+            config.configEnvironmentOverrides,
+            'ui.ipInspectorEnabled',
+          ),
+        }
+      : {}),
     ...(config.manualDecisionDefaultDuration
       ? {
           manual_decision_default_duration: resolveManagedSettingSource(
@@ -1044,6 +1082,7 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
     icon: instance.icon,
     lapi_status: lapiClients.get(instance.id)!.getStatus(),
     sync_status: { ...(instanceSyncStatuses.get(instance.id) || syncStatus) },
+    lookback_hours: lookbackHours(getInstanceLookback(config, instance.id).period),
     prometheus: instance.prometheus.map((endpoint) => ({
       id: endpoint.id,
       name: endpoint.name,
@@ -1054,27 +1093,38 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
   });
 
   app.get(`${config.basePath}/api/config`, ensureAuth, (context) => {
-    const hours = lookbackHours(config.lookbackPeriod);
     // Users limited to some instances learn nothing about the others, not even that they exist.
     const limited = instanceAccess.scope(context) !== null;
     const instances: RuntimeConfig['instances'] = instanceAccess.allowed(context);
+    const lookback = getLongestLookback(
+      config,
+      instances.map((instance) => instance.id),
+    );
+    const hours = lookbackHours(lookback.period);
+    const permissions = dashboardAuth.getPermissions(context);
     const payload: ConfigResponse = {
       statistics: dependencies.statistics.configuration(),
-      lookback_period: config.lookbackPeriod,
+      lookback_period: lookback.period,
       lookback_hours: hours,
       lookback_days: Math.max(1, Math.round(hours / 24)),
       refresh_interval: state.refreshIntervalMs,
       manual_refresh_enabled: state.manualRefreshEnabled,
       managed_settings: managedConfigSettings,
+      ip_inspector_enabled: state.ipInspectorEnabled,
       current_interval_name: getIntervalName(state.refreshIntervalMs),
       lapi_status: limited ? lapiClients.get(instances[0].id)!.getStatus() : lapiClient.getStatus(),
-      instances: instances.map(instanceSummary),
+      instances: instances.map((instance) => ({
+        ...instanceSummary(instance),
+        ...(permissions.can_manage_enforcement
+          ? { blocked_alert_deletions: getBlockedAlertDeletions(instance.id) }
+          : {}),
+      })),
       aggregate_lapi_status: limited ? aggregateLapiStatus(instances) : aggregateLapiStatus(),
       sync_status: limited
         ? aggregateHistoricalSyncStatus(instances)
         : aggregateHistoricalSyncStatus(),
       cache_last_update: state.cacheRefreshCompletedAt,
-      next_refresh_at: state.nextRefreshAt,
+      next_refresh_at: refreshScheduler.getNextRefreshAt(instances.map((instance) => instance.id)),
       simulations_enabled: config.simulationsEnabled,
       machine_features_enabled: true,
       origin_features_enabled: true,
@@ -1091,7 +1141,7 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
       manual_decision_default_duration: state.manualDecisionDefaultDuration,
       ...(config.deploymentMode === 'load-test' ? { deployment_mode: config.deploymentMode } : {}),
       ...(config.loadTestProfile ? { load_test_profile: config.loadTestProfile } : {}),
-      permissions: dashboardAuth.getPermissions(context),
+      permissions,
     };
 
     return context.json(payload);
@@ -1278,11 +1328,11 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
       }
 
       if (userId) {
-        await syncWorker.runExclusive(() =>
+        await writeState(() =>
           database.setUserPreference(userId, 'allowlists_sidebar_visible', String(body.visible)),
         );
       } else {
-        await syncWorker.runExclusive(() => saveAllowlistsSidebarVisible(database, body.visible));
+        await writeState(() => saveAllowlistsSidebarVisible(database, body.visible));
         state.allowlistsSidebarVisible = body.visible;
       }
 
@@ -1306,11 +1356,11 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
       }
 
       if (userId) {
-        await syncWorker.runExclusive(() =>
+        await writeState(() =>
           database.setUserPreference(userId, 'statistics_sidebar_visible', String(body.visible)),
         );
       } else {
-        await syncWorker.runExclusive(() => saveStatisticsSidebarVisible(database, body.visible));
+        await writeState(() => saveStatisticsSidebarVisible(database, body.visible));
         state.statisticsSidebarVisible = body.visible;
       }
 
@@ -1333,11 +1383,11 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
 
       const userId = preferenceUserId(context);
       if (userId) {
-        await syncWorker.runExclusive(() =>
+        await writeState(() =>
           database.setUserPreference(userId, 'metrics_sidebar_visible', String(body.visible)),
         );
       } else {
-        await syncWorker.runExclusive(() => saveMetricsSidebarVisible(database, body.visible));
+        await writeState(() => saveMetricsSidebarVisible(database, body.visible));
         state.metricsSidebarVisible = body.visible;
       }
 
@@ -1389,7 +1439,7 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
           );
         }
 
-        await syncWorker.runExclusive(() => saveManualDecisionScenarios(database, scenarios));
+        await writeState(() => saveManualDecisionScenarios(database, scenarios));
         state.manualDecisionScenarios = scenarios;
         console.log(`Manual decision scenarios updated: ${scenarios.join(', ') || '(none)'}`);
 
@@ -1430,7 +1480,7 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
           );
         }
 
-        await syncWorker.runExclusive(() => saveManualDecisionDefaultDuration(database, duration));
+        await writeState(() => saveManualDecisionDefaultDuration(database, duration));
         state.manualDecisionDefaultDuration = duration;
         console.log(`Manual decision default duration updated: ${duration}`);
 
@@ -1466,10 +1516,8 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
       const nextInterval = parseRefreshInterval(interval);
       const previous = getIntervalName(state.refreshIntervalMs);
       state.refreshIntervalMs = nextInterval;
-      await syncWorker.runExclusive(() =>
-        savePersistedConfig(database, { refresh_interval_ms: nextInterval }),
-      );
-      startRefreshScheduler();
+      await writeState(() => savePersistedConfig(database, { refresh_interval_ms: nextInterval }));
+      applyRefreshInterval();
       console.log(`Refresh interval changed: ${previous} -> ${interval} (${nextInterval}ms)`);
 
       return context.json({
@@ -1477,12 +1525,34 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
         old_interval: previous,
         new_interval: interval,
         new_interval_ms: nextInterval,
-        next_refresh_at: state.nextRefreshAt,
+        next_refresh_at: refreshScheduler.getNextRefreshAt(visibleInstanceIds(context)),
         message: `Refresh interval updated to ${interval}`,
       });
     } catch (error: any) {
       console.error('Error updating refresh interval:', error.message);
       return context.json({ error: 'Failed to update refresh interval' }, 500);
+    }
+  });
+
+  app.put(`${config.basePath}/api/config/ip-inspector`, ensureAuth, async (context) => {
+    const readOnlyResponse = ensureCanManageSettings(context);
+    if (readOnlyResponse) return readOnlyResponse;
+    if (config.ipInspectorEnabledManaged) return managedByConfigResponse(context, 'IP Inspector');
+
+    try {
+      const body = await context.req.json<UpdateIpInspectorSettingRequest>();
+      if (typeof body.enabled !== 'boolean') {
+        return context.json({ error: 'enabled must be a boolean' }, 400);
+      }
+
+      await syncWorker.runExclusive(() => saveIpInspectorEnabled(database, body.enabled));
+      state.ipInspectorEnabled = body.enabled;
+      console.log(`IP Inspector ${body.enabled ? 'enabled' : 'disabled'}`);
+
+      return context.json({ success: true, ip_inspector_enabled: body.enabled });
+    } catch (error: any) {
+      console.error('Error updating IP Inspector setting:', error.message);
+      return context.json({ error: 'Failed to update IP Inspector setting' }, 500);
     }
   });
 
@@ -1499,7 +1569,7 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
       }
 
       state.manualRefreshEnabled = body.enabled;
-      await syncWorker.runExclusive(() =>
+      await writeState(() =>
         savePersistedConfig(database, {
           manual_refresh_enabled: state.manualRefreshEnabled,
         }),
@@ -1516,9 +1586,11 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
     }
   });
 
-  // Set for the whole manual refresh, including the refreshes of secondary instances,
-  // which the shared cache refresh promise does not track.
+  // Set for a whole manual refresh of all its instances, and while the cache is cleared. A scheduled
+  // refresh does not count: the manual one waits for it.
   let manualRefreshInProgress = false;
+  const isRefreshInProgress = () =>
+    Boolean(manualRefreshInProgress || state.initializationPromise || state.bootstrapPromise);
 
   app.post(`${config.basePath}/api/cache/refresh`, ensureAuth, async (context) => {
     if (!state.manualRefreshEnabled) {
@@ -1541,12 +1613,7 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
     if (body.mode !== 'delta' && body.mode !== 'latest' && body.mode !== 'full') {
       return context.json({ error: 'mode must be one of: delta, latest, full' }, 400);
     }
-    if (
-      manualRefreshInProgress ||
-      state.cacheRefreshPromise ||
-      state.initializationPromise ||
-      state.bootstrapPromise
-    ) {
+    if (isRefreshInProgress()) {
       return context.json(
         { error: 'A cache refresh is already in progress', code: 'REFRESH_IN_PROGRESS' },
         409,
@@ -1586,27 +1653,13 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
     }
 
     // The instances the user can see, each with the requested mode. An explicit refresh notifies
-    // pages even without new data, and does not join a scheduled sync that is already running.
-    let secondaryRefreshed = false;
+    // pages even without new data, and does not join a scheduled one that is already running.
     const failures = await Promise.all(
       instanceIds.map(async (instanceId) => {
-        let message: string | null;
-        if (instanceId === primaryInstance.id) {
-          try {
-            if (mode === 'delta')
-              await updateCache({ throwOnError: true, reconcile: false, publishUnchanged: true });
-            else await refreshLatestWindow();
-            message = null;
-          } catch (error: any) {
-            message = error?.message || 'Cache refresh failed';
-          }
-        } else {
-          message = await syncInstanceDelta(instanceId, {
-            explicit: true,
-            latestWindow: mode === 'latest',
-          });
-          if (message === null) secondaryRefreshed = true;
-        }
+        const message: string | null = await refreshInstance(instanceId, {
+          explicit: true,
+          latestWindow: mode === 'latest',
+        });
         if (message === null) return null;
         const name =
           config.instances.find((instance) => instance.id === instanceId)?.name ?? instanceId;
@@ -1614,8 +1667,6 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
         return config.instances.length > 1 ? `${name}: ${message}` : message;
       }),
     );
-    // The primary's refresh evaluates the rules itself; new alerts of another instance need this run.
-    if (secondaryRefreshed) await runNotificationEvaluation('manual refresh');
     const errors = failures.filter((failure): failure is string => failure !== null);
     if (errors.length > 0) return context.json({ error: errors.join('; ') }, 502);
     return context.json({ success: true, mode, completed_at: state.cacheRefreshCompletedAt });
@@ -1631,7 +1682,7 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
       }
 
       const userId = preferenceUserId(context);
-      await syncWorker.runExclusive(() => {
+      await writeState(() => {
         if (userId) database.setUserPreference(userId, 'language', normalizedLanguage);
         // The instance-wide language is used for notification texts, so only administrators change it.
         if (!userId || dashboardAuth.getPermissions(context).can_manage_settings) {
@@ -1655,8 +1706,7 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
       return context.json({ error: 'Invalid theme preference' }, 400);
     }
     const userId = preferenceUserId(context);
-    if (userId)
-      await syncWorker.runExclusive(() => database.setUserPreference(userId, 'theme', theme));
+    if (userId) await writeState(() => database.setUserPreference(userId, 'theme', theme));
     return context.json({ success: true, theme });
   });
 
@@ -1932,24 +1982,37 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
     const readOnlyResponse = ensureCanManageEnforcement(context);
     if (readOnlyResponse) return readOnlyResponse;
 
+    // Clearing the cache under a running import would remove what it has stored so far.
+    if (isRefreshInProgress()) {
+      return context.json(
+        { error: 'A cache refresh is already in progress', code: 'REFRESH_IN_PROGRESS' },
+        409,
+      );
+    }
+
+    manualRefreshInProgress = true;
     try {
       console.log('Manual cache clear requested');
-      // Stop deltas from persisting a watermark for data that is being removed.
-      state.syncWatermarkEligible.clear();
-      await syncWorker.clearSyncData();
-      await resetReconcileWindowState();
-      state.cache.isInitialized = false;
-      state.cache.isComplete = false;
-      state.cache.lastUpdate = null;
-      for (const instance of config.instances) {
-        state.initialHistorySyncs.add(instance.id);
-        state.instanceLastUpdates.set(instance.id, null);
-        state.instanceCoverage.set(instance.id, null);
-      }
-      state.cacheRefreshCompletedAt = null;
-      state.staleDashboardStatsResponseCache.clear();
-      invalidateDashboardStatsCache();
-      await ensureBootstrapReady('manual cache clear');
+      await withRefreshesPaused(async (loadHistory: (source: string) => Promise<boolean>) => {
+        await withoutNotificationEvaluation(async () => {
+          // Stop deltas from persisting a watermark for data that is being removed.
+          state.syncWatermarkEligible.clear();
+          await syncWorker.clearSyncData();
+          await resetReconcileWindowState();
+          state.cache.isInitialized = false;
+        });
+        state.cache.isComplete = false;
+        state.cache.lastUpdate = null;
+        for (const instance of config.instances) {
+          state.initialHistorySyncs.add(instance.id);
+          state.instanceLastUpdates.set(instance.id, null);
+          state.instanceCoverage.set(instance.id, null);
+        }
+        state.cacheRefreshCompletedAt = null;
+        state.staleDashboardStatsResponseCache.clear();
+        invalidateDashboardStatsCache();
+        await loadHistory('manual cache clear');
+      });
 
       return context.json({
         success: true,
@@ -1959,6 +2022,8 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
     } catch (error: any) {
       console.error('Error clearing cache:', error.message);
       return context.json({ error: 'Failed to clear cache' }, 500);
+    } finally {
+      manualRefreshInProgress = false;
     }
   });
 
@@ -1973,7 +2038,8 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
         await prepareReadCache('stats alerts request');
 
         const where = createSqlWhere();
-        where.add('created_at >= ?', new Date(Date.now() - config.lookbackMs).toISOString());
+        const lookback = createLookbackCondition(config, visibleInstanceIds(context), Date.now());
+        where.add(lookback.sql, ...lookback.params);
         if (!config.simulationsEnabled) {
           where.add('simulated = 0');
         }
@@ -2040,11 +2106,8 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
 
         const now = new Date().toISOString();
         const where = createSqlWhere();
-        where.add(
-          '(created_at >= ? OR stop_at > ?)',
-          new Date(Date.now() - config.lookbackMs).toISOString(),
-          now,
-        );
+        const lookback = createLookbackCondition(config, visibleInstanceIds(context), Date.now());
+        where.add(`(${lookback.sql}) OR stop_at > ?`, ...lookback.params, now);
         if (!config.simulationsEnabled) {
           where.add('simulated = 0');
         }
@@ -2089,6 +2152,72 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
       }
     },
   );
+
+  // Read the decision snapshot without holding a publication lock across live LAPI requests.
+  app.get(`${config.basePath}/api/ip-inspector`, ensureAuth, async (context) => {
+    if (!state.ipInspectorEnabled)
+      return context.json(
+        { error: 'IP Inspector is disabled', code: 'IP_INSPECTOR_DISABLED' },
+        403,
+      );
+    const ip = context.req.query('ip')?.trim() || '';
+    if (ip.includes('%') || !isIP(ip))
+      return context.json({ error: 'A single IPv4 or IPv6 address is required' }, 400);
+    const instances = instanceAccess.resolve(context, context.req.query('instance'));
+    if (!instances?.length) return context.json(UNKNOWN_INSTANCE, 404);
+
+    try {
+      await prepareOnDemandRefresh(context);
+      await prepareReadCache('IP inspector');
+      const readSnapshot = async () => {
+        const release = await acquirePublishedRevisionRead();
+        try {
+          const decisions = await inspectDecisions(
+            analyticsQueryWorker,
+            instances.map(({ id }) => id),
+            ip,
+            config.simulationsEnabled,
+          );
+          return instances.map(({ id, name, icon }) => {
+            const syncedThrough = state.instanceCoverage.get(id) ?? null;
+            const sync = instanceSyncStatuses.get(id);
+            return {
+              instance_id: id,
+              instance_name: name,
+              instance_icon: icon,
+              synced_through: syncedThrough,
+              incomplete:
+                !syncedThrough ||
+                !state.cache.isInitialized ||
+                state.historicalInstanceSyncPending.has(id) ||
+                (sync?.state === 'idle' && !state.cache.isComplete) ||
+                sync?.isSyncing === true ||
+                sync?.state === 'partial' ||
+                sync?.state === 'failed' ||
+                !lapiClients.get(id)!.getStatus().isConnected,
+              decisions: decisions.get(id) ?? [],
+            };
+          });
+        } finally {
+          release();
+        }
+      };
+      const [snapshot, checks] = await Promise.all([
+        readSnapshot(),
+        allowlistService.checkValue(instances, ip),
+      ]);
+      const results = snapshot.map((instance, index) => {
+        const { status, allowlisted, reason } = checks.results[index];
+        return { ...instance, allowlist: { status, allowlisted, reason } };
+      });
+      context.header('Cache-Control', 'private, no-store');
+      return context.json({ ip, instances: results } satisfies IpInspection);
+    } catch (error) {
+      if (error instanceof QueryWorkerTimeoutError)
+        return context.json({ error: 'IP inspection timed out' }, 504);
+      return context.json({ error: 'Failed to inspect IP' }, 500);
+    }
+  });
 
   // Lets the Statistics page show which listed values already received a manual decision.
   // Like the statistics routes, it reads the cache as it is: an on-demand LAPI refresh per lookup would make
@@ -2160,7 +2289,12 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
           getDashboardStatsFilters(context, config.timeZone),
         );
         if (!filters) return context.json(UNKNOWN_INSTANCE, 404);
-        noteDashboardStatsRequest(filters);
+        // Tabs identify themselves, so that changing the filters in one never cancels another's statistics.
+        const clientId = (context.req.header('x-dashboard-client') || '').slice(0, 64);
+        noteDashboardStatsRequest(
+          filters,
+          `${dashboardAuth.getSession(context)?.userId ?? ''}:${clientId}`,
+        );
         state.lastDashboardStatsFilters = { ...filters };
         state.lastDashboardStatsRequestedAt = Date.now();
         const initialScopePending =
@@ -2295,15 +2429,16 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
               scenario,
             );
             upstreamAdded = true;
-            if (instance.id === primaryInstance.id)
-              await updateCacheDelta({ publishUnchanged: true });
-            else await syncInstanceDelta(instance.id);
+            const syncError: string | null = await syncInstanceDelta(instance.id, {
+              explicit: true,
+            });
             targetOutcomes.set(instance.id, 'success');
             return {
               instance_id: instance.id,
               instance_name: instance.name,
               success: true,
               result,
+              ...(syncError ? { sync_error: syncError } : {}),
             };
           } catch (error: any) {
             targetOutcomes.set(instance.id, upstreamAdded ? 'partial' : 'failure');
@@ -2347,7 +2482,11 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
       });
       if (succeeded > 0) void runNotificationEvaluation('manual decision add');
       if (results.length === 1 && body.scope === undefined && results[0].success) {
-        return context.json({ message: 'Decision added (via Alert)', result: results[0].result });
+        return context.json({
+          message: 'Decision added (via Alert)',
+          result: results[0].result,
+          ...(results[0].sync_error ? { sync_error: results[0].sync_error } : {}),
+        });
       }
       return context.json(payload, succeeded === results.length ? 200 : succeeded > 0 ? 207 : 502);
     };
@@ -2448,15 +2587,16 @@ export function registerApiRoutes(dependencies: ApiRouteDependencies): void {
               scenario,
             );
             upstreamAdded = true;
-            if (instance.id === primaryInstance.id)
-              await updateCacheDelta({ publishUnchanged: true });
-            else await syncInstanceDelta(instance.id);
+            const syncError: string | null = await syncInstanceDelta(instance.id, {
+              explicit: true,
+            });
             targetOutcomes.set(instance.id, 'success');
             return {
               instance_id: instance.id,
               instance_name: instance.name,
               success: true,
               result,
+              ...(syncError ? { sync_error: syncError } : {}),
             };
           } catch (error: any) {
             targetOutcomes.set(instance.id, upstreamAdded ? 'partial' : 'failure');

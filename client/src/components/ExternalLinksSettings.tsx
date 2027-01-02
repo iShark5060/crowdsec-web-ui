@@ -3,6 +3,7 @@ import {
   GripVertical,
   Link2,
   Plus,
+  RotateCcw,
   SquarePen,
   Trash2,
 } from 'lucide-react';
@@ -12,15 +13,18 @@ import Sortable from 'sortablejs';
 import {
   DEFAULT_EXTERNAL_LINK_TIME_PADDING_MINUTES,
   EXTERNAL_LINK_PLACEHOLDERS,
+  EXTERNAL_LINK_PLACES,
   EXTERNAL_LINK_SAMPLE_VALUES,
   MAX_EXTERNAL_LINK_DESCRIPTION_LENGTH,
   MAX_EXTERNAL_LINK_NAME_LENGTH,
   MAX_EXTERNAL_LINK_TIME_PADDING_MINUTES,
   MAX_EXTERNAL_LINK_URL_LENGTH,
+  defaultExternalLinkInput,
   expandExternalLinkUrl,
+  isDefaultExternalLinkEdited,
   validateExternalLink,
-  type ExternalLinkAppliesTo,
   type ExternalLinkInput,
+  type ExternalLinkPlace,
   type ExternalLinkPlaceholder,
 } from '../../../shared/external-links';
 import {
@@ -28,6 +32,7 @@ import {
   deleteExternalLink,
   refreshExternalLinks,
   reorderExternalLinks,
+  setExternalLinkEnabled,
   translateExternalLinkError,
   updateExternalLink,
   useExternalLinksState,
@@ -37,12 +42,17 @@ import { useI18n } from '../lib/i18n';
 import { cn } from '../lib/utils';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/Card';
 import { Modal } from './ui/Modal';
+import { Switch } from './ui/Switch';
 import { InstanceScopeFields, type ScopableInstance } from './UsersSettings';
 
-const APPLIES_TO_KEYS: Record<ExternalLinkAppliesTo, string> = {
-  all: 'components.externalLinks.appliesToAll',
-  alerts: 'components.externalLinks.appliesToAlerts',
-  decisions: 'components.externalLinks.appliesToDecisions',
+const PLACE_KEYS: Record<ExternalLinkPlace, string> = {
+  alerts: 'components.externalLinks.placeAlerts',
+  decisions: 'components.externalLinks.placeDecisions',
+  ip_inspector: 'pages.ipInspector.title',
+  source: 'tableColumns.source',
+  location: 'pages.alerts.location',
+  as: 'tableColumns.as',
+  scenario: 'tableColumns.scenario',
 };
 
 interface ExternalLinksSettingsProps {
@@ -58,8 +68,7 @@ interface LinkDraft {
   name: string;
   url: string;
   description: string;
-  showOnAlerts: boolean;
-  showOnDecisions: boolean;
+  places: ExternalLinkPlace[];
   timePadding: string;
   instanceIds: string[] | null;
 }
@@ -77,8 +86,7 @@ const EMPTY_DRAFT: LinkDraft = {
   name: '',
   url: '',
   description: '',
-  showOnAlerts: true,
-  showOnDecisions: true,
+  places: ['alerts', 'decisions'],
   timePadding: String(DEFAULT_EXTERNAL_LINK_TIME_PADDING_MINUTES),
   instanceIds: null,
 };
@@ -88,29 +96,20 @@ function toDraft(link: ExternalLink): LinkDraft {
     name: link.name,
     url: link.url,
     description: link.description ?? '',
-    showOnAlerts: link.applies_to !== 'decisions',
-    showOnDecisions: link.applies_to !== 'alerts',
+    places: link.places,
     timePadding: String(link.time_padding_minutes),
     instanceIds: link.instance_ids,
   };
 }
 
 // An empty or partial number is sent as is, so the shared check rejects it like the server does.
-// Neither box gives no value, which the shared check rejects.
-function appliesTo(draft: LinkDraft): ExternalLinkAppliesTo | null {
-  if (draft.showOnAlerts && draft.showOnDecisions) return 'all';
-  if (draft.showOnAlerts) return 'alerts';
-  if (draft.showOnDecisions) return 'decisions';
-  return null;
-}
-
 function toInput(draft: LinkDraft): Record<keyof ExternalLinkInput, unknown> {
   const padding = draft.timePadding.trim();
   return {
     name: draft.name,
     url: draft.url,
     description: draft.description,
-    applies_to: appliesTo(draft),
+    places: draft.places,
     time_padding_minutes: /^\d+$/.test(padding) ? Number(padding) : padding,
     instance_ids: draft.instanceIds,
   };
@@ -123,7 +122,7 @@ function moveItem<T>(items: T[], fromIndex: number, toIndex: number): T[] {
   return next;
 }
 
-/** Settings tab that manages the external links offered on alerts and decisions. */
+/** Settings tab that manages the external links. */
 export function ExternalLinksSettings({
   canManage,
   instances,
@@ -142,6 +141,9 @@ export function ExternalLinksSettings({
   const [saving, setSaving] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<ExternalLink | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [pendingReset, setPendingReset] = useState<ExternalLink | null>(null);
+  const [resetting, setResetting] = useState(false);
+  const [togglingId, setTogglingId] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const focusIdRef = useRef<string | null>(null);
   const urlRef = useRef<HTMLTextAreaElement>(null);
@@ -173,7 +175,8 @@ export function ExternalLinksSettings({
       );
       await refreshExternalLinks();
     } finally {
-      setDraggedOrder(null);
+      // A newer order stays until it is confirmed itself.
+      setDraggedOrder((current) => (current === next ? null : current));
     }
   };
   const saveOrderRef = useRef(saveOrder);
@@ -304,11 +307,43 @@ export function ExternalLinksSettings({
     }
   };
 
+  const toggleEnabled = async (link: ExternalLink, enabled: boolean) => {
+    setTogglingId(link.id);
+    try {
+      await setExternalLinkEnabled(link.id, enabled);
+    } catch (error) {
+      showToast(
+        translateExternalLinkError(error, t) || t('components.externalLinks.saveFailed'),
+        'danger',
+      );
+    } finally {
+      setTogglingId(null);
+    }
+  };
+
+  const confirmReset = async () => {
+    const original = pendingReset && defaultExternalLinkInput(pendingReset.id);
+    if (!original) return;
+    setResetting(true);
+    try {
+      const reset = await updateExternalLink(pendingReset.id, original);
+      showToast(t('components.externalLinks.updated', { name: reset.name }), 'success');
+      setPendingReset(null);
+    } catch (error) {
+      showToast(
+        translateExternalLinkError(error, t) || t('components.externalLinks.saveFailed'),
+        'danger',
+      );
+    } finally {
+      setResetting(false);
+    }
+  };
+
   const instanceNames = (ids: string[]) =>
     ids.map((id) => instances.find((instance) => instance.id === id)?.name ?? id).join(', ');
 
   const draft = editing?.draft;
-  const appliesToMissing = draft ? appliesTo(draft) === null : false;
+  const placesMissing = draft?.places.length === 0;
   // Offers the instance choice with several instances, or to widen a link limited before others were removed.
   const showInstances = instances.length > 1 || (draft?.instanceIds ?? null) !== null;
   const previewUrl = draft?.url.trim()
@@ -317,7 +352,7 @@ export function ExternalLinksSettings({
 
   return (
     <Card className="overflow-visible">
-      <CardHeader className="flex flex-wrap items-start justify-between gap-4">
+      <CardHeader className="flex flex-wrap items-start justify-between gap-4 sm:flex-nowrap">
         <div className="min-w-0">
           <CardTitle>{t('components.externalLinks.title')}</CardTitle>
           <CardDescription>{t('components.externalLinks.description')}</CardDescription>
@@ -326,7 +361,7 @@ export function ExternalLinksSettings({
           type="button"
           onClick={() => openEditor(null)}
           disabled={!canManage}
-          className={cn(primaryButtonClass, 'h-8 px-3')}
+          className={cn(primaryButtonClass, 'ms-auto h-8 shrink-0 px-3')}
         >
           <Plus className="h-4 w-4" aria-hidden="true" />
           {t('components.externalLinks.add')}
@@ -368,13 +403,16 @@ export function ExternalLinksSettings({
                     <GripVertical size={16} aria-hidden="true" />
                   </button>
                 )}
-                <div className="min-w-0 flex-1">
+                <div className={cn('min-w-0 flex-1', !link.enabled && 'opacity-50')}>
                   <div className="flex flex-wrap items-center gap-2">
                     <ExternalLinkIcon
                       className="text-primary-600 dark:text-primary-400 h-4 w-4 shrink-0"
                       aria-hidden="true"
                     />
-                    <span className="truncate text-sm font-medium text-gray-900 dark:text-gray-100">
+                    <span
+                      id={`external-link-name-${link.id}`}
+                      className="truncate text-sm font-medium text-gray-900 dark:text-gray-100"
+                    >
                       {link.name}
                     </span>
                   </div>
@@ -390,7 +428,7 @@ export function ExternalLinksSettings({
                     {link.url}
                   </p>
                   <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                    {t(APPLIES_TO_KEYS[link.applies_to])}
+                    {link.places.map((place) => t(PLACE_KEYS[place])).join(', ')}
                     {' · '}
                     {t('components.externalLinks.summaryPadding', {
                       minutes: link.time_padding_minutes,
@@ -405,6 +443,12 @@ export function ExternalLinksSettings({
                 </div>
                 {canManage && (
                   <div className="flex shrink-0 items-center gap-1">
+                    <Switch
+                      checked={link.enabled}
+                      onCheckedChange={(enabled) => void toggleEnabled(link, enabled)}
+                      ariaLabelledBy={`external-link-name-${link.id}`}
+                      disabled={togglingId === link.id}
+                    />
                     <button
                       type="button"
                       onClick={() => openEditor(link)}
@@ -414,18 +458,31 @@ export function ExternalLinksSettings({
                     >
                       <SquarePen className="h-4 w-4" aria-hidden="true" />
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => setPendingDelete(link)}
-                      className={cn(
-                        iconButtonClass,
-                        'hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/30 dark:hover:text-red-400',
-                      )}
-                      title={t('components.externalLinks.delete')}
-                      aria-label={t('components.externalLinks.deleteNamed', { name: link.name })}
-                    >
-                      <Trash2 className="h-4 w-4" aria-hidden="true" />
-                    </button>
+                    {defaultExternalLinkInput(link.id) ? (
+                      <button
+                        type="button"
+                        onClick={() => setPendingReset(link)}
+                        disabled={!isDefaultExternalLinkEdited(link)}
+                        className={iconButtonClass}
+                        title={t('components.externalLinks.reset')}
+                        aria-label={t('components.externalLinks.resetNamed', { name: link.name })}
+                      >
+                        <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setPendingDelete(link)}
+                        className={cn(
+                          iconButtonClass,
+                          'hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/30 dark:hover:text-red-400',
+                        )}
+                        title={t('components.externalLinks.delete')}
+                        aria-label={t('components.externalLinks.deleteNamed', { name: link.name })}
+                      >
+                        <Trash2 className="h-4 w-4" aria-hidden="true" />
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -548,50 +605,49 @@ export function ExternalLinksSettings({
               </p>
             </div>
 
-            <fieldset className="space-y-2" aria-describedby="external-link-applies-to-help">
-              <legend className={labelClass}>{t('components.externalLinks.appliesTo')}</legend>
+            <fieldset className="space-y-2" aria-describedby="external-link-places-help">
+              <legend className={labelClass}>{t('components.externalLinks.places')}</legend>
               <div className="flex flex-wrap gap-x-6 gap-y-2 pt-1">
-                {(
-                  [
-                    ['showOnAlerts', 'alerts', 'components.externalLinks.appliesToAlertsOption'],
-                    [
-                      'showOnDecisions',
-                      'decisions',
-                      'components.externalLinks.appliesToDecisionsOption',
-                    ],
-                  ] as const
-                ).map(([field, id, label]) => (
+                {EXTERNAL_LINK_PLACES.map((place) => (
                   <label
-                    key={id}
-                    htmlFor={`external-link-applies-to-${id}`}
+                    key={place}
+                    htmlFor={`external-link-place-${place}`}
                     className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200"
                   >
                     <input
-                      id={`external-link-applies-to-${id}`}
+                      id={`external-link-place-${place}`}
                       type="checkbox"
-                      checked={draft[field]}
-                      onChange={(event) => updateDraft({ [field]: event.target.checked })}
+                      checked={draft.places.includes(place)}
+                      onChange={(event) =>
+                        updateDraft({
+                          places: EXTERNAL_LINK_PLACES.filter((candidate) =>
+                            candidate === place
+                              ? event.target.checked
+                              : draft.places.includes(candidate),
+                          ),
+                        })
+                      }
                       disabled={saving}
                       className="text-primary-600 focus:ring-primary-500 h-4 w-4 rounded border-gray-300"
                     />
-                    <span>{t(label)}</span>
+                    <span>{t(PLACE_KEYS[place])}</span>
                   </label>
                 ))}
               </div>
-              {appliesToMissing ? (
+              {placesMissing ? (
                 <p
-                  id="external-link-applies-to-help"
+                  id="external-link-places-help"
                   className="text-xs text-red-600 dark:text-red-400"
                   role="alert"
                 >
-                  {t('components.externalLinks.error.invalidAppliesTo')}
+                  {t('components.externalLinks.error.invalidPlaces')}
                 </p>
               ) : (
                 <p
-                  id="external-link-applies-to-help"
+                  id="external-link-places-help"
                   className="text-xs text-gray-500 dark:text-gray-400"
                 >
-                  {t('components.externalLinks.appliesToHelp')}
+                  {t('components.externalLinks.placesHelp')}
                 </p>
               )}
             </fieldset>
@@ -654,13 +710,46 @@ export function ExternalLinksSettings({
               </button>
               <button
                 type="submit"
-                disabled={saving || appliesToMissing}
+                disabled={saving || placesMissing}
                 className={primaryButtonClass}
               >
                 {saving ? t('common.saving') : t('common.save')}
               </button>
             </div>
           </form>
+        )}
+      </Modal>
+
+      <Modal
+        isOpen={pendingReset !== null}
+        onClose={() => !resetting && setPendingReset(null)}
+        title={t('components.externalLinks.reset')}
+      >
+        {pendingReset && (
+          <div className="space-y-5">
+            <p className="text-sm text-gray-700 dark:text-gray-200">
+              {t('components.externalLinks.resetConfirm', { name: pendingReset.name })}
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingReset(null)}
+                disabled={resetting}
+                className={secondaryButtonClass}
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                onClick={() => void confirmReset()}
+                disabled={resetting}
+                className={primaryButtonClass}
+              >
+                <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                {t('common.reset')}
+              </button>
+            </div>
+          </div>
         )}
       </Modal>
 

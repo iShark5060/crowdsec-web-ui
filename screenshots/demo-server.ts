@@ -60,9 +60,59 @@ cs_parsing_time_seconds_count{source="/var/log/nginx/access.log",type="nginx"} 9
 cs_parsing_time_seconds_sum{source="/var/log/nginx/access.log",type="nginx"} 13.812
 `;
 
+// Synthetic CrowdSec CTI report for the IP Inspector. The demo never contacts CrowdSec.
+const demoCtiPrefix = 'https://cti.api.crowdsec.net/v2/smoke/';
+function createDemoCtiReport(ip: string) {
+  const daysAgo = (days: number) =>
+    new Date(Date.now() - days * 24 * 60 * 60 * 1_000).toISOString();
+  return {
+    ip,
+    reputation: 'malicious',
+    background_noise_score: 7,
+    reverse_dns: 'scanner.example.net',
+    behaviors: [
+      {
+        name: 'ssh:bruteforce',
+        label: 'SSH Bruteforce',
+        description: 'IP has been reported for performing brute force on ssh services.',
+      },
+      {
+        name: 'http:scan',
+        label: 'HTTP Scan',
+        description:
+          'IP has been reported for performing actions related to HTTP vulnerability scanning and discovery.',
+      },
+      {
+        name: 'http:crawl',
+        label: 'HTTP Crawl',
+        description: 'IP has been reported for performing aggressive crawling of web applications.',
+      },
+    ],
+    classifications: {
+      false_positives: [],
+      classifications: [
+        {
+          name: 'profile:insecure_services',
+          label: 'Dangerous Services Exposed',
+          description: 'IP exposes dangerous services.',
+        },
+        {
+          name: 'proxy:vpn',
+          label: 'VPN',
+          description: 'IP exposes a VPN service or is being flagged as one.',
+        },
+      ],
+    },
+    history: { first_seen: daysAgo(214), last_seen: daysAgo(0.1) },
+    scores: { overall: { total: 4 } },
+    cves: ['CVE-2021-41773'],
+  };
+}
+
 const config = createRuntimeConfig(
   {
     ...process.env,
+    CONFIG_CTI_API_KEY: 'screenshot-cti-key',
     PORT: String(port),
     CROWDSEC_USER: 'screenshot-machine',
     CROWDSEC_PASSWORD: 'screenshot-password',
@@ -154,6 +204,22 @@ function createDemoAllowlists(instanceId: string) {
   return allowlists;
 }
 
+// The cache stores decisions apart from their alerts. LAPI returns them together, and a refresh
+// deletes the decisions missing from its response.
+function readDemoAlerts(instanceId: string) {
+  const decisions = database
+    .getAllDecisions()
+    .filter((decision) => decision.instance_id === instanceId);
+  return database
+    .getAllAlerts()
+    .map((row) => JSON.parse(row.raw_data) as { id: string | number; instance_id?: string })
+    .filter((alert) => alert.instance_id === instanceId)
+    .map((alert) => ({
+      ...alert,
+      decisions: decisions.filter((decision) => String(decision.alert_id) === String(alert.id)),
+    }));
+}
+
 function createFakeLapiClient(instanceId: string) {
   return {
     hasAuthConfig: () => true,
@@ -168,18 +234,9 @@ function createFakeLapiClient(instanceId: string) {
     }),
     heartbeat: async () => {},
     sendUsageMetrics: async () => {},
-    fetchAlerts: async () =>
-      database
-        .getAllAlerts()
-        .map((row) => JSON.parse(row.raw_data) as { instance_id?: string })
-        .filter((alert) => alert.instance_id === instanceId),
-    getAlertById: async (alertId: string | number) => {
-      const alert = database
-        .getAllAlerts()
-        .map((row) => JSON.parse(row.raw_data) as { id: string | number; instance_id?: string })
-        .find((item) => item.instance_id === instanceId && String(item.id) === String(alertId));
-      return alert || null;
-    },
+    fetchAlerts: async () => readDemoAlerts(instanceId),
+    getAlertById: async (alertId: string | number) =>
+      readDemoAlerts(instanceId).find((alert) => String(alert.id) === String(alertId)) || null,
     addDecision: async () => ({ message: 'Decision added for screenshot demo' }),
     fetchAllowlists: async () => createDemoAllowlists(instanceId),
     // Exact matches are enough for the demo; LAPI also matches addresses inside ranges.
@@ -226,7 +283,12 @@ const controller = createApp({
     new Response(demoPrometheusMetrics, {
       headers: { 'content-type': 'text/plain; version=0.0.4' },
     }),
-  notificationFetchImpl: async () => new Response('ok', { status: 200 }),
+  notificationFetchImpl: async (url) =>
+    String(url).startsWith(demoCtiPrefix)
+      ? Response.json(
+          createDemoCtiReport(decodeURIComponent(String(url).slice(demoCtiPrefix.length))),
+        )
+      : new Response('ok', { status: 200 }),
   mqttOpen: async () => ({
     publish: async () => {},
     subscribe: async () => () => {},

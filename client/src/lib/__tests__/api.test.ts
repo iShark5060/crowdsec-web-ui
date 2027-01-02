@@ -180,6 +180,9 @@ describe('api helpers', () => {
     expect(String(fetchMock.mock.calls[0]?.[0])).not.toContain('country=');
     expect(String(fetchMock.mock.calls[1]?.[0])).toContain('/api/decisions?page=3&page_size=10&ip=1.2.3.4');
     expect(String(fetchMock.mock.calls[1]?.[0])).not.toContain('target=');
+    expect(new Headers(fetchMock.mock.calls[1]?.[1]?.headers).has('X-Background-Read')).toBe(false);
+    await fetchDecisionsPaginated(1, 50, {}, { background: true });
+    expect(new Headers(fetchMock.mock.calls.at(-1)?.[1]?.headers).get('X-Background-Read')).toBe('1');
     expect(String(fetchMock.mock.calls[2]?.[0])).toContain('/api/notifications?page=4&page_size=20');
   });
 
@@ -387,6 +390,20 @@ describe('api helpers', () => {
     await addDecisions({ values: ['1.2.3.4'] });
     await expect(fetchDecisions()).resolves.toEqual([decision]);
     expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  test('fetchDashboardStats identifies this tab with the same ID on every request', async () => {
+    const fetchMock = vi.fn(async (_input: Parameters<typeof fetch>[0], _init?: Parameters<typeof fetch>[1]) =>
+      Response.json({ totals: {} }),
+    );
+    mockFetch(fetchMock);
+
+    await fetchDashboardStats({ country: 'DE' });
+    await fetchDashboardStats({ country: 'FR' }, { signal: new AbortController().signal });
+
+    const ids = fetchMock.mock.calls.map(([, init]) => new Headers(init?.headers).get('X-Dashboard-Client'));
+    expect(ids[0]).toMatch(/^[a-z0-9]{8,64}$/);
+    expect(ids[1]).toBe(ids[0]);
   });
 
   test('fetchDashboardStats handles empty filters and explicit request init', async () => {

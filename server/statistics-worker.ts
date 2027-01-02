@@ -6,7 +6,7 @@ import type { StatisticsOutboxRow } from './statistics-capture';
 import { StatisticsStore, type ConsolidationContext } from './statistics-store';
 
 const options = JSON.parse(process.argv[2]);
-installTimestampedConsole();
+installTimestampedConsole(process.argv[3]);
 process.once('disconnect', () => process.exit(0));
 try {
   setPriority(0, 10);

@@ -52,7 +52,8 @@ export async function collectDashboardData(options: {
   queryWorker: Pick<DatabaseQueryWorker, 'all'>;
   publishing: Pick<MqttPublishing, 'alerts' | 'decisions' | 'topLists'>;
   instanceIds: string[];
-  lookbackMs: number;
+  /** SQL that keeps the alerts within the lookback of their instance. */
+  createLookback: (now: number) => { sql: string; params: string[] };
   simulationsEnabled: boolean;
 }): Promise<DashboardData> {
   const { queryWorker, publishing, instanceIds } = options;
@@ -61,7 +62,7 @@ export async function collectDashboardData(options: {
     `instance_id IN (${instanceIds.map(() => '?').join(', ')})`,
     ...(options.simulationsEnabled ? [] : ['simulated = 0']),
   ].join(' AND ');
-  const since = new Date(now - options.lookbackMs).toISOString();
+  const lookback = options.createLookback(now);
 
   const count = async (from: string, params: unknown[], label: string): Promise<DashboardCount> => {
     const rows = await queryWorker.all<{ simulated: number; count: number }>(
@@ -79,13 +80,13 @@ export async function collectDashboardData(options: {
       `
       SELECT ${value} AS value, ${label} AS label, COUNT(*) AS count
       FROM alerts
-      WHERE created_at >= ? AND ${scope}
+      WHERE ${lookback.sql} AND ${scope}
       GROUP BY 1
       HAVING value IS NOT NULL AND value NOT IN (${['', ...ignored].map(() => '?').join(', ')})
       ORDER BY count DESC, value ASC
       LIMIT ${TOP_LIST_SIZE}
     `,
-      [since, ...instanceIds, '', ...ignored],
+      [...lookback.params, ...instanceIds, '', ...ignored],
       { label: `MQTT top ${list}` },
     );
     return rows.map((row) => ({
@@ -98,7 +99,7 @@ export async function collectDashboardData(options: {
   // One after the other, so that requests of open pages can go in between.
   const data: DashboardData = { top: {} };
   if (publishing.alerts)
-    data.alerts = await count('alerts WHERE created_at >= ?', [since], 'MQTT alert count');
+    data.alerts = await count(`alerts WHERE ${lookback.sql}`, lookback.params, 'MQTT alert count');
   if (publishing.decisions) {
     // Like the Decisions page, this counts an address once per instance.
     data.decisions = await count(

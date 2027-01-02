@@ -5,7 +5,11 @@ import path from 'path';
 import BetterSqlite3 from 'better-sqlite3';
 
 import type { AlertDecision, AlertRecord } from '../shared/contracts';
-import { matchesIpSearchValue } from '../shared/search';
+import {
+  DEFAULT_EXTERNAL_LINKS,
+  DEFAULT_EXTERNAL_LINK_TIME_PADDING_MINUTES,
+} from '../shared/external-links';
+import { createDecisionIpMatcher, matchesIpSearchValue } from '../shared/search';
 import {
   ALERT_RECORD_COLUMNS,
   DECISION_RECORD_COLUMNS,
@@ -76,8 +80,12 @@ const STATE_SETTING_KEYS = new Set([
   'manual_decision_default_duration',
   'refresh_interval_ms',
   'manual_refresh_enabled',
+  'ip_inspector_enabled',
+  'discord_settings',
   'telegram_settings',
   'mqtt_settings',
+  'cti_settings',
+  'cti_hint_dismissed',
 ]);
 const STATE_SETTING_PREFIXES = ['auth_', 'branding_'];
 const DECISION_DUPLICATE_RANK_VERSION = '2';
@@ -612,6 +620,7 @@ export class CrowdsecDatabase {
   private readonly listNotificationIdsStatement: any;
   private readonly insertNotificationStatement: any;
   private readonly listNotificationIncidentsByRuleStatement: any;
+  private readonly listActiveNotificationIncidentsStatement: any;
   private readonly upsertNotificationIncidentStatement: any;
   private readonly resolveNotificationIncidentStatement: any;
   private readonly deleteNotificationIncidentsByRuleStatement: any;
@@ -1129,6 +1138,14 @@ export class CrowdsecDatabase {
       SELECT rule_id, incident_key, first_seen_at, last_seen_at, resolved_at
       FROM notification_incidents
       WHERE rule_id = $rule_id
+      ORDER BY incident_key ASC
+    `);
+    // Resolved incidents are kept, so a rule collects far more of them than active ones. The partial
+    // index holds only the active ones, by rule.
+    this.listActiveNotificationIncidentsStatement = this.stateQuery(`
+      SELECT rule_id, incident_key, first_seen_at, last_seen_at, resolved_at
+      FROM notification_incidents
+      WHERE resolved_at IS NULL AND rule_id = $rule_id
       ORDER BY incident_key ASC
     `);
     this.upsertNotificationIncidentStatement = this.stateQuery(`
@@ -1750,28 +1767,40 @@ export class CrowdsecDatabase {
     return (this.countDecisionsStatement.get() as CountRow).count;
   }
 
-  deleteOldAlerts(cutoff: string, limit = Infinity, now = new Date().toISOString()): number {
+  /** `instanceCutoffs` replaces the cutoff for instances with another lookback. */
+  deleteOldAlerts(
+    cutoff: string,
+    limit = Infinity,
+    now = new Date().toISOString(),
+    instanceCutoffs: Record<string, string> = {},
+  ): number {
     let changes = 0;
     let remaining = limit;
-    // Alerts whose decisions are still active stay cached past the lookback,
-    // so those decisions keep their alert. They are removed once they expire.
-    const selectOldAlerts = this.db.prepare(`
-      SELECT id FROM alerts
-      WHERE created_at < ?
-        AND NOT EXISTS (
-          SELECT 1 FROM decisions
-          WHERE decisions.alert_id = alerts.id AND decisions.stop_at > ?
-        )
-      LIMIT ?
-    `);
-    while (remaining > 0) {
-      const ids = (selectOldAlerts.all(cutoff, now, Math.min(900, remaining)) as IdRow[]).map(
-        (row) => String(row.id),
-      );
-      if (ids.length === 0) break;
-      remaining -= ids.length;
-      changes += this.deleteAlertRows(ids);
-      this.deleteAlertSearchIndexes(ids);
+    for (const { sql, params } of createRetentionConditions(
+      'created_at',
+      cutoff,
+      instanceCutoffs,
+    )) {
+      // Alerts whose decisions are still active stay cached past the lookback,
+      // so those decisions keep their alert. They are removed once they expire.
+      const selectOldAlerts = this.db.prepare(`
+        SELECT id FROM alerts
+        WHERE ${sql}
+          AND NOT EXISTS (
+            SELECT 1 FROM decisions
+            WHERE decisions.alert_id = alerts.id AND decisions.stop_at > ?
+          )
+        LIMIT ?
+      `);
+      while (remaining > 0) {
+        const ids = (selectOldAlerts.all(...params, now, Math.min(900, remaining)) as IdRow[]).map(
+          (row) => String(row.id),
+        );
+        if (ids.length === 0) break;
+        remaining -= ids.length;
+        changes += this.deleteAlertRows(ids);
+        this.deleteAlertSearchIndexes(ids);
+      }
     }
     return changes;
   }
@@ -2020,52 +2049,68 @@ export class CrowdsecDatabase {
     }) as DecisionWithInternalAlertRow[];
   }
 
-  deleteOldDecisions(cutoff: string, limit?: number): number {
+  /** `instanceCutoffs` replaces the cutoff for instances with another lookback. */
+  deleteOldDecisions(
+    cutoff: string,
+    limit?: number,
+    instanceCutoffs: Record<string, string> = {},
+  ): number {
+    const conditions = createRetentionConditions('stop_at', cutoff, instanceCutoffs);
     if (limit !== undefined) {
-      const deleteBatch = this.db.transaction((threshold: string) => {
-        const ids = (
-          this.db
-            .prepare('SELECT id FROM decisions WHERE stop_at < ? LIMIT ?')
-            .all(threshold, limit) as IdRow[]
-        ).map((row) => String(row.id));
+      const deleteBatch = this.db.transaction(() => {
+        const ids: string[] = [];
+        for (const { sql, params } of conditions) {
+          if (ids.length >= limit) break;
+          ids.push(
+            ...(
+              this.db
+                .prepare(`SELECT id FROM decisions WHERE ${sql} LIMIT ?`)
+                .all(...params, limit - ids.length) as IdRow[]
+            ).map((row) => String(row.id)),
+          );
+        }
         if (ids.length > 0 && !this.skipDeferredSearchIndexWrite())
           this.deleteDecisionSearchIndexes(ids);
         return runChunkedIdMutation(this.db, 'DELETE FROM decisions WHERE id IN', ids);
       });
-      return deleteBatch(cutoff);
+      return deleteBatch();
     }
 
-    const cleanup = this.db.transaction((threshold: string) => {
-      if (this.searchIndexAvailable && !this.skipDeferredSearchIndexWrite()) {
-        this.db
-          .prepare(`
+    const cleanup = this.db.transaction(() =>
+      conditions.reduce((changes, { sql, params }) => {
+        if (this.searchIndexAvailable && !this.skipDeferredSearchIndexWrite()) {
+          this.db
+            .prepare(`
           DELETE FROM decisions_fts
           WHERE rowid IN (
             SELECT search_rows.fts_rowid
             FROM decision_fts_rows AS search_rows
             JOIN decisions ON decisions.id = search_rows.decision_id
-            WHERE decisions.stop_at < ?
+            WHERE ${sql}
           )
         `)
-          .run(threshold);
-        this.db
-          .prepare(`
+            .run(...params);
+          this.db
+            .prepare(`
           DELETE FROM decision_fts_rows
           WHERE decision_id IN (
             SELECT id
             FROM decisions
-            WHERE stop_at < ?
+            WHERE ${sql}
           )
         `)
-          .run(threshold);
-      }
+            .run(...params);
+        }
 
-      return this.db.prepare('DELETE FROM decisions WHERE stop_at < ?').run(threshold).changes;
-    });
+        return (
+          changes + this.db.prepare(`DELETE FROM decisions WHERE ${sql}`).run(...params).changes
+        );
+      }, 0),
+    );
 
     // Rows older than the retention cutoff have already expired, so removing
     // them cannot change duplicate ranking among active decisions.
-    return cleanup(cutoff);
+    return cleanup();
   }
 
   deleteDecision(id: string | number): void {
@@ -2516,6 +2561,23 @@ export class CrowdsecDatabase {
       ORDER BY requested_at, alert_id
     `)
       .all() as PendingAlertDeletionRow[];
+  }
+
+  /** How many alert deletions of an instance are pending, and when the newest of them was requested. */
+  summarizePendingAlertDeletions(instanceId: string): {
+    count: number;
+    last_requested_at: string | null;
+  } {
+    // Queue keys are the instance, a NUL and the upstream ID, so this range covers one instance.
+    return this.db
+      .prepare(`
+      SELECT COUNT(*) AS count, MAX(requested_at) AS last_requested_at FROM pending_alert_deletions
+      WHERE completed_at IS NULL AND alert_id > ? AND alert_id < ?
+    `)
+      .get(`${instanceId}\u0000`, `${instanceId}\u0001`) as {
+      count: number;
+      last_requested_at: string | null;
+    };
   }
 
   markAlertDeletionDecisionsExpired(
@@ -3783,6 +3845,10 @@ export class CrowdsecDatabase {
     return this.listNotificationIncidentsByRuleStatement.all({ $rule_id: ruleId }) as JsonRow[];
   }
 
+  listActiveNotificationIncidents(ruleId: string): JsonRow[] {
+    return this.listActiveNotificationIncidentsStatement.all({ $rule_id: ruleId }) as JsonRow[];
+  }
+
   upsertNotificationIncident(params: {
     $rule_id: string;
     $incident_key: string;
@@ -4045,6 +4111,28 @@ export class CrowdsecDatabase {
   }
 }
 
+/**
+ * Conditions that together select the rows past the retention period of their instance: one per
+ * instance with a cutoff of its own, and one for all others.
+ */
+function createRetentionConditions(
+  column: 'created_at' | 'stop_at',
+  cutoff: string,
+  instanceCutoffs: Record<string, string>,
+): Array<{ sql: string; params: string[] }> {
+  const own = Object.entries(instanceCutoffs);
+  return [
+    {
+      sql: `${column} < ?${own.length > 0 ? ` AND instance_id NOT IN (${own.map(() => '?').join(', ')})` : ''}`,
+      params: [cutoff, ...own.map(([id]) => id)],
+    },
+    ...own.map(([id, ownCutoff]) => ({
+      sql: `instance_id = ? AND ${column} < ?`,
+      params: [id, ownCutoff],
+    })),
+  ];
+}
+
 function runChunkedIdMutation(
   db: Database,
   statementPrefix: string,
@@ -4200,6 +4288,7 @@ function pragmaString(database: Database, name: string): string {
 
 function registerDatabaseFunctions(database: Database): void {
   try {
+    database.function?.('decision_covers_ip', { deterministic: true }, createDecisionIpMatcher());
     database.function?.(
       'matches_ip_search_value',
       { deterministic: true },
@@ -4538,6 +4627,7 @@ function createStateSchema(db: Database, schema: string, fresh: boolean): void {
     );
     CREATE INDEX IF NOT EXISTS ${schema}.idx_notification_incidents_rule_id ON notification_incidents(rule_id);
     CREATE INDEX IF NOT EXISTS ${schema}.idx_notification_incidents_resolved_at ON notification_incidents(resolved_at);
+    CREATE INDEX IF NOT EXISTS ${schema}.idx_notification_incidents_active ON notification_incidents(rule_id, incident_key) WHERE resolved_at IS NULL;
 
     CREATE TABLE IF NOT EXISTS ${schema}.saved_search_filters (
       id TEXT PRIMARY KEY,
@@ -4590,7 +4680,8 @@ function createStateSchema(db: Database, schema: string, fresh: boolean): void {
       name TEXT NOT NULL,
       url TEXT NOT NULL,
       description TEXT,
-      applies_to TEXT NOT NULL DEFAULT 'all',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      places_json TEXT NOT NULL DEFAULT '["alerts","decisions"]',
       time_padding_minutes INTEGER NOT NULL,
       instance_ids_json TEXT,
       created_at TEXT NOT NULL,
@@ -4631,6 +4722,36 @@ function createStateSchema(db: Database, schema: string, fresh: boolean): void {
   if (!notificationRuleColumns.includes('mark_read_on_delivery')) {
     db.exec(
       `ALTER TABLE ${schema}.notification_rules ADD COLUMN mark_read_on_delivery INTEGER NOT NULL DEFAULT 0`,
+    );
+  }
+  // places_json replaced applies_to, which stays behind unused in databases that had it.
+  const externalLinkColumns = (
+    db.prepare(`PRAGMA ${schema}.table_info(external_links)`).all() as Array<{ name: string }>
+  ).map((column) => column.name);
+  if (!externalLinkColumns.includes('places_json')) {
+    db.exec(`
+      ALTER TABLE ${schema}.external_links ADD COLUMN places_json TEXT NOT NULL DEFAULT '["alerts","decisions"]';
+      UPDATE ${schema}.external_links SET places_json = json_array(applies_to) WHERE applies_to IN ('alerts', 'decisions');
+    `);
+  }
+  if (!externalLinkColumns.includes('enabled')) {
+    db.exec(`ALTER TABLE ${schema}.external_links ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1`);
+  }
+  // Every installation has the default links; the ones already there keep their changes.
+  const now = new Date().toISOString();
+  const insertDefaultLink = db.prepare(`
+    INSERT OR IGNORE INTO ${schema}.external_links (id, sort_order, name, url, places_json, time_padding_minutes, created_at, updated_at)
+    SELECT ?, COALESCE(MAX(sort_order), -1) + 1, ?, ?, ?, ?, ?, ? FROM ${schema}.external_links
+  `);
+  for (const link of DEFAULT_EXTERNAL_LINKS) {
+    insertDefaultLink.run(
+      link.id,
+      link.name,
+      link.url,
+      JSON.stringify(link.places),
+      DEFAULT_EXTERNAL_LINK_TIME_PADDING_MINUTES,
+      now,
+      now,
     );
   }
   // Only new installations enable authentication by default; migrated ones keep their previous state.

@@ -14,6 +14,9 @@ import { getBasePath } from './lib/basePath';
 import { normalizeLanguagePreference, useI18n } from './lib/i18n';
 import { isSignedOutPath, normalizeThemeMode, ThemeContext, useTheme } from './lib/theme';
 
+const IpInspector = lazy(async () => ({
+  default: (await import('./pages/IpInspector')).IpInspector,
+}));
 const Statistics = lazy(async () => ({ default: (await import('./pages/Statistics')).Statistics }));
 const Dashboard = lazy(async () => ({ default: (await import('./pages/Dashboard')).Dashboard }));
 const Alerts = lazy(async () => ({ default: (await import('./pages/Alerts')).Alerts }));
@@ -106,6 +109,14 @@ function ProtectedAppShell() {
             element={
               <Suspense fallback={<RouteFallback />}>
                 <Dashboard />
+              </Suspense>
+            }
+          />
+          <Route
+            path="ip-inspector"
+            element={
+              <Suspense fallback={<RouteFallback />}>
+                <IpInspector />
               </Suspense>
             }
           />

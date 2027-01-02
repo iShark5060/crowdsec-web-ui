@@ -12,6 +12,7 @@ describe('configuration overrides', () => {
     ['allowlistsSidebarVisible', 'CONFIG_UI_ALLOWLISTS_SIDEBAR_VISIBLE'],
     ['metricsSidebarVisible', 'CONFIG_UI_METRICS_SIDEBAR_VISIBLE'],
     ['statisticsSidebarVisible', 'CONFIG_UI_STATISTICS_SIDEBAR_VISIBLE'],
+    ['ipInspectorEnabled', 'CONFIG_UI_IP_INSPECTOR_ENABLED'],
   ] as const;
 
   test.each(sidebarSettings)('defaults %s visibility on without managing it', (setting) => {
@@ -229,6 +230,86 @@ describe('configuration overrides', () => {
           createRuntimeConfigImpl({ CONFIG_SERVER_HOSTNAME: hostname }, { defaultConfigFile: generatedConfigFile }),
         ).toThrow(/Invalid server\.hostname value/);
       }
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test('applies and validates CONFIG_SERVER_LOG_LEVEL', () => {
+    const generatedConfigFile = createMissingConfigPath();
+    createRuntimeConfigImpl({}, { defaultConfigFile: generatedConfigFile });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      expect(createRuntimeConfigImpl({}, { defaultConfigFile: generatedConfigFile }).logLevel).toBe('info');
+      for (const [value, expected] of [
+        ['info', 'info'],
+        ['warn', 'warn'],
+        [' ERROR ', 'error'],
+      ]) {
+        expect(
+          createRuntimeConfigImpl({ CONFIG_SERVER_LOG_LEVEL: value }, { defaultConfigFile: generatedConfigFile })
+            .logLevel,
+        ).toBe(expected);
+      }
+      expect(() =>
+        createRuntimeConfigImpl({ CONFIG_SERVER_LOG_LEVEL: 'verbose' }, { defaultConfigFile: generatedConfigFile }),
+      ).toThrow(ConfigurationLoadError);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test.each([
+    ['logLevel', 'verbose', 'server.logLevel must be one of: info, warn, error.'],
+    ['hostname', 'bad host', 'Invalid server.hostname value "bad host".'],
+  ])('never writes an invalid server.%s to the config file', (key, value, message) => {
+    const name = key === 'logLevel' ? 'CONFIG_SERVER_LOG_LEVEL' : 'CONFIG_SERVER_HOSTNAME';
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      for (const override of [{ [name]: value }, { CONFIG_SERVER: `{${key}: ${value}}` }]) {
+        const newFile = createMissingConfigPath();
+        expect(() => createRuntimeConfigImpl(override, { defaultConfigFile: newFile })).toThrow(message);
+        expect(existsSync(newFile)).toBe(false);
+
+        const existingFile = createMissingConfigPath();
+        createRuntimeConfigImpl({}, { defaultConfigFile: existingFile });
+        const saved = readFileSync(existingFile, 'utf8');
+        let error: unknown;
+        try {
+          createRuntimeConfigImpl(
+            { ...override, CONFIG_PERSIST_OVERRIDES: 'true' },
+            { defaultConfigFile: existingFile },
+          );
+        } catch (caught) {
+          error = caught;
+        }
+        expect(error).toBeInstanceOf(ConfigurationLoadError);
+        expect((error as Error).message).toContain(message);
+        expect(readFileSync(existingFile, 'utf8')).toBe(saved);
+        expect(createRuntimeConfigImpl({}, { defaultConfigFile: existingFile })).toMatchObject({
+          logLevel: 'info',
+          hostname: undefined,
+        });
+      }
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test('ignores server variables without the CONFIG_ prefix', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const undocumented = { SERVER_LOG_LEVEL: 'debug', SERVER_HOSTNAME: 'bad host' };
+    try {
+      expect(createRuntimeConfigImpl(undocumented, { defaultConfigFile: createMissingConfigPath() })).toMatchObject({
+        logLevel: 'info',
+        hostname: undefined,
+      });
+      expect(
+        createRuntimeConfigImpl(
+          { ...undocumented, CONFIG_SERVER_LOG_LEVEL: 'warn', CONFIG_SERVER_HOSTNAME: 'crowdsec.example.com' },
+          { defaultConfigFile: createMissingConfigPath() },
+        ),
+      ).toMatchObject({ logLevel: 'warn', hostname: 'crowdsec.example.com' });
     } finally {
       log.mockRestore();
     }
@@ -711,6 +792,54 @@ instances:
       /index 0 is missing for auth\.oidc\.adminGroups.*zero-based and contiguous.*CONFIG_AUTH_OIDC_ADMIN_GROUPS_0/i,
     );
     expect(existsSync(generatedConfigFile)).toBe(false);
+  });
+
+  test('keeps the Discord bot optional and supports managed tokens and secret files', () => {
+    const configFile = createMissingConfigPath();
+    const token = 'discord.fake_token.for-tests';
+    const defaults = createRuntimeConfigImpl({}, { defaultConfigFile: configFile });
+    expect(defaults.discordBotToken).toBeUndefined();
+    const base = readFileSync(configFile, 'utf8');
+    expect(parseYaml(base).discord).toBeUndefined();
+    writeFileSync(configFile, `${base}\ndiscord:\n  botToken: { env: MY_BOT }\n`);
+    expect(createRuntimeConfigImpl({ CONFIG_FILE: configFile, MY_BOT: token }).discordBotToken).toBe(token);
+    const override = createRuntimeConfigImpl({
+      CONFIG_FILE: configFile,
+      CONFIG_DISCORD_BOT_TOKEN_FILE: createTempSecret(token),
+    });
+    expect(override.discordBotToken).toBe(token);
+    expect(override.configEnvironmentOverrides).toContainEqual({
+      name: 'CONFIG_DISCORD_BOT_TOKEN_FILE',
+      path: ['discord', 'botToken'],
+    });
+    expect(() => createRuntimeConfigImpl({ CONFIG_FILE: configFile, CONFIG_DISCORD_BOT_TOKEN: 'invalid' })).toThrow(
+      'discord.botToken',
+    );
+  });
+
+  test('keeps the CTI API key optional and reads it from YAML, the environment and secret files', () => {
+    const configFile = createMissingConfigPath();
+    expect(createRuntimeConfigImpl({}, { defaultConfigFile: configFile }).ctiApiKey).toBeUndefined();
+    const base = readFileSync(configFile, 'utf8');
+    expect(base).toMatch(/# cti:/);
+    expect(parseYaml(base).cti).toBeUndefined();
+    writeFileSync(configFile, `${base}\ncti:\n  apiKey: { env: MY_CTI }\n`);
+    expect(createRuntimeConfigImpl({ CONFIG_FILE: configFile, MY_CTI: 'yaml-key' }).ctiApiKey).toBe('yaml-key');
+    expect(createRuntimeConfigImpl({ CONFIG_FILE: configFile, CONFIG_CTI_API_KEY: 'env-key' }).ctiApiKey).toBe(
+      'env-key',
+    );
+    const override = createRuntimeConfigImpl({
+      CONFIG_FILE: configFile,
+      CONFIG_CTI_API_KEY_FILE: createTempSecret('file-key\n'),
+    });
+    expect(override.ctiApiKey).toBe('file-key');
+    expect(override.configEnvironmentOverrides).toContainEqual({
+      name: 'CONFIG_CTI_API_KEY_FILE',
+      path: ['cti', 'apiKey'],
+    });
+    expect(() => createRuntimeConfigImpl({ CONFIG_FILE: configFile, CONFIG_CTI_API_KEY: 'two words' })).toThrow(
+      'cti.apiKey',
+    );
   });
 
   test('reads Telegram settings from YAML and environment overrides, and sets nothing by default', () => {

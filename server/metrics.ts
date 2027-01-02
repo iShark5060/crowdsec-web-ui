@@ -472,7 +472,10 @@ function aggregateParserNodes(samples: PrometheusSample[]): CrowdsecMetricsParse
     const source = sample.labels.source || 'unknown';
     const type = sample.labels.type || 'unknown';
     const acquisType = sample.labels.acquis_type || null;
-    const key = `${sample.source_id || ''}\u0000${name}\u0000${stage}\u0000${source}\u0000${type}\u0000${acquisType || ''}`;
+    // CrowdSec labels each counter with the event's current stage, not the node's. When a nested node
+    // has `onsuccess: next_stage`, the parent's hit and its result end up under different stages, so
+    // stages are merged (as cscli does) and the earliest one is reported.
+    const key = `${sample.source_id || ''}\u0000${name}\u0000${source}\u0000${type}\u0000${acquisType || ''}`;
     let accumulator = nodes.get(key);
     if (!accumulator) {
       accumulator = {
@@ -487,6 +490,8 @@ function aggregateParserNodes(samples: PrometheusSample[]): CrowdsecMetricsParse
         parsedKo: 0,
       };
       nodes.set(key, accumulator);
+    } else if (stage < accumulator.stage) {
+      accumulator.stage = stage;
     }
     return accumulator;
   };
@@ -991,7 +996,8 @@ export async function fetchCrowdsecMetricsSamples(
     throw error;
   } finally {
     clearTimeout(timeout);
-    await dispatcher?.close();
+    // Closing would wait for the body of an error response, which nobody reads.
+    await dispatcher?.destroy();
   }
 }
 
